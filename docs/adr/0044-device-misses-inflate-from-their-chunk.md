@@ -48,6 +48,10 @@ end (`Blocks::decode_fetched`, `Blocks::decode_part`):
   heads against the restart array it has decoded (`heads_hold`, in
   `lend_prefix`, so a cache lend's decode that runs to the end checks
   them too). A table that fails is `CorruptBlock`.
+- The stream below the chunk the seek lands in is walked by its token
+  headers, decoding nothing, and every point there is checked
+  (`compress::points_reach`). A table that fails goes to the whole
+  inflate, which reports it.
 - A decode that keeps no whole grain (a chunk whose point lies in the
   block's last grain) is dropped, and the block is inflated whole, so
   that the buffer holds it.
@@ -124,22 +128,28 @@ KiB with eight, with and without a scan pool):
   the answers are the same as before in all 24 rows.
 - **RAM.** None. Every future on the ESP32-S3 profile is the size it
   was, and the peak stays 114,176 bytes.
-- **Trust.** A seek that lands past chunk 0 decodes from its chunk's
-  point to the block's end. Every point that decode reaches is checked
-  as a whole decode checks it (the stream's offset and the output's at a
-  token's start, no match reaching below it), and at the end every head
-  is checked against the restart array the decode has just made
-  (`heads_hold`). Only the points below its chunk go unchecked. They
-  steer the head search's probes, and a probe one misleads sends the
-  search to a lower chunk, never past the key: the chunk the search
-  ends on, and the one above it, are decoded from points the main
-  decode checks. So over a table a writer got wrong, under a valid CRC,
-  the seek answers as the intact block does or is `CorruptBlock`. Where
-  main said `CorruptBlock` because a point below the chunk was off, it
-  may now answer, rightly. The bytes it decodes are CRC-checked bytes:
-  nothing writes the scratch between the CRC check and the decode, which
-  is synchronous. RAM flips are not involved: nothing is kept but the
-  decoded grains, as after a whole inflate.
+- **Trust.** None given up. A whole inflate checks a block's table in
+  three parts, and a seek that lands past chunk 0 checks all three:
+  - the points below its chunk: the stream below the chunk's point is
+    walked by its token headers, decoding nothing (`points_reach`, the
+    walk the writer's `points_hold` makes), and each point there must
+    be where a token starts, with no match after it reaching below it;
+  - the chunk's own point and those above it: the walk ends exactly at
+    the chunk's point, and the decode from there checks each later
+    point it reaches;
+  - the heads: checked against the restart array the decode has made
+    (`heads_hold`).
+
+  So a table a writer got wrong, under a valid CRC, is `CorruptBlock` to
+  the seek exactly when a whole inflate refuses it; the refusal goes
+  through the whole path, which reports it. Otherwise the seek answers
+  as the intact block does. The walk reads only the CRC-checked image:
+  nothing writes the scratch between the CRC check and the decode,
+  which is synchronous. RAM flips are not involved: nothing is kept but
+  the decoded grains, as after a whole inflate. A cached seek's partial
+  read (ADR-0040) still trusts the points below its chunk: there the
+  stream below is not checked against the cache's sums, so a walk of it
+  would vouch for nothing.
 - **Tests.**
   - `scan::tests::prefix`:
     - a seek over a device read lands in the chunk a lend's search
@@ -154,7 +164,13 @@ KiB with eight, with and without a scan pool):
       start; one past it answers as the intact block or is
       `CorruptBlock`, and the completion after it refuses the table;
     - a head moved onto a parseable entry inside another entry's value
-      is `CorruptBlock` to every seek it would have misled.
+      is `CorruptBlock` to every seek it would have misled;
+    - a point moved into a value whose bytes parse as tokens, so that a
+      decode from it falls back into step with the stream, is
+      `CorruptBlock` wherever a whole inflate refuses the block, over
+      several hundred such blocks.
+  - `compress::tests`: the walk to a point agrees with a checked decode
+    of the stream below it, over clean and damaged chunked streams.
   - `tests/entry_points.rs`: forward scans of pages of 1, 10 and 100
     from 38 starts, uncached and through a two-block cache, with and
     without a pool, and of 3 entries from a start between every two of
@@ -190,4 +206,4 @@ KiB with eight, with and without a scan pool):
   [ADR-0040](0040-entry-points-in-compressed-blocks.md).
 - `src/scan.rs`: `Blocks::load_with`, `decode_fetched`, `decode_part`,
   `lend_prefix`, `heads_hold`, `REST`; `src/sstable.rs`:
-  `read_data_image`.
+  `read_data_image`; `src/compress.rs`: `points_reach`.
