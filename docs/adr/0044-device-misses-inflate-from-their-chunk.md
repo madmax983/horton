@@ -13,7 +13,7 @@ reads the block, checks its CRC and inflates the whole stream into its
 buffer, then searches it. Over the full key range of the host store at
 1 M keys, most seeks read their data block from the device, and that
 inflate is a tenth of the seek (`Inflate::run`, 20,400 instructions of
-199,800, `docs/THROUGHPUT.md` step 27).
+199,800 after `docs/THROUGHPUT.md` step 27, measured for step 28).
 
 A seek is different from a point read in one way: its cursor reads on.
 The steps after the seek, in later calls, may need any part of the
@@ -55,7 +55,9 @@ end (`Blocks::decode_fetched`, `Blocks::decode_part`):
   and the kept decode (`Resume`), as after a cache lend. No later step
   over the block needs the cache or the device: a step reads grains the
   buffer holds.
-- Every other device read is inflated whole, as before: a raw block, a
+- Every other read a scan or compaction makes from the device is
+  inflated whole, as before (a point read decodes only its key's chunk,
+  `lookup_image`, since ADR-0040): a raw block, a
   block with no table (every block under 8 KiB, so all of the
   firmware's 4 KiB blocks, and every block an older build wrote), a
   reverse scan, a cursor's crossing into its next block, compaction.
@@ -190,7 +192,7 @@ KiB with eight, with and without a scan pool):
     starts at the block's start and runs to its end, so it is the whole
     inflate.
 
-- **Review.** Two rounds of independent reviewers by dimension, each
+- **Review.** Three rounds of independent reviewers by dimension, each
   finding checked by a skeptic. Round 1 (state, trust, tests) found
   two:
   - A seek whose chunk's entry point lies in the block's last 256-byte
@@ -216,7 +218,11 @@ KiB with eight, with and without a scan pool):
   - No test reached the heads check on a cached decode, and ADR-0040
     still listed a point read's device read among the whole decodes.
 
-  Each fix has a test that fails without it.
+  Each fix has a test that fails without it. Round 3 (the final code,
+  and the docs against it) found no code defect; both test suites pass,
+  and each mutant named above fails a test. It found sentences that
+  said every other device read inflates whole, where a point read's
+  does not; they are corrected.
 
 ## References
 

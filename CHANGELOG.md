@@ -218,9 +218,10 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   points from the device, a cache miss, searches its heads and decodes
   from the chunk it lands in to the block's end, where it inflated the
   whole block before. Nothing is left for a later step to fetch, so no
-  device read is added. Every other device read inflates whole as
-  before, and the firmware's 4 KiB blocks, which carry no table, do not
-  change. In the host store at 1 M keys a seek over the full key range
+  device read is added. Every other scan or compaction read from the
+  device inflates whole as before (a point read already decoded only
+  its key's chunk), and the firmware's 4 KiB blocks, which carry no
+  table, do not change. In the host store at 1 M keys a seek over the full key range
   takes 3.5% fewer instructions for a page of one, 2.6% for ten and
   0.5% for a hundred (docs/THROUGHPUT.md, step 28; level in wall
   clock, within the noise), with the same

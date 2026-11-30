@@ -1624,8 +1624,8 @@ steps find the rest of the block in its buffer, so nothing more is read.
 That is the design's point: three prototypes were measured, and the two
 that decoded less added device reads or kept an unchecked image in RAM
 (ADR-0044, and [Levers not pulled](#levers-not-pulled)). Every other
-device read inflates whole as before; the firmware's 4 KiB blocks carry
-no table and do not change.
+read a scan or compaction makes from the device inflates whole as
+before; the firmware's 4 KiB blocks carry no table and do not change.
 
 Instructions per op (callgrind, one reader, a second pass; 20 K seeks,
 100 K reads, scans read every key; the store with tables of step 27):
