@@ -232,18 +232,118 @@ fn a_too_small_buffer_errors_and_a_retry_loses_nothing() {
     block_on(sa.seek(b"", None, u64::MAX)).unwrap();
     block_on(sb.seek(b"", None, u64::MAX)).unwrap();
     let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 10], [0u8; 256], [0u8; 1024]);
-    {
+    let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
+    assert!(matches!(
+        block_on(diff.next()),
+        Err(Error::BufferTooSmall { .. })
+    ));
+    let (mut lk2, mut lv2, mut rk2, mut rv2) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+    let mut diff = diff
+        .with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2)
+        .ok()
+        .unwrap();
+    let d = block_on(diff.next()).unwrap().unwrap();
+    assert_eq!(own(&d), Owned::OnlyLeft(b"k".to_vec(), vec![7u8; 100]));
+}
+
+/// Issue 61: the left side read `k` before the right side failed. The
+/// new buffers must keep that entry.
+#[test]
+fn a_right_side_retry_keeps_the_buffered_left_entry() {
+    for same in [false, true] {
+        let (mut a, mut b) = (fresh(), fresh());
+        put(&mut a, b"k", if same { &[7u8; 100] } else { b"new" });
+        put(&mut b, b"k", &[7u8; 100]);
+        let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
+        block_on(sa.seek(b"", None, u64::MAX)).unwrap();
+        block_on(sb.seek(b"", None, u64::MAX)).unwrap();
+        let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 10]);
         let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
         assert!(matches!(
             block_on(diff.next()),
             Err(Error::BufferTooSmall { .. })
         ));
+        let (mut lk2, mut lv2, mut rk2, mut rv2) =
+            ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+        let mut diff = diff
+            .with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2)
+            .ok()
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(d) = block_on(diff.next()).unwrap() {
+            got.push(own(&d));
+        }
+        if same {
+            assert!(got.is_empty(), "{got:?}");
+        } else {
+            assert_eq!(
+                got,
+                vec![Owned::Differs(
+                    b"k".to_vec(),
+                    b"new".to_vec(),
+                    vec![7u8; 100]
+                )]
+            );
+        }
     }
-    // Same scans, bigger buffer: the entry is still there.
-    let mut big = [0u8; 1024];
-    let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut big, &mut rk, &mut rv);
+}
+
+/// The mirror case: call one yields left `a`. Call two buffers right
+/// `b`, then the left side fails on `c`. The right entry must stay.
+#[test]
+fn a_left_side_retry_keeps_the_buffered_right_entry() {
+    let (mut a, mut b) = (fresh(), fresh());
+    put(&mut a, b"a", b"x");
+    put(&mut a, b"c", &[7u8; 100]);
+    put(&mut b, b"b", b"y");
+    let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
+    block_on(sa.seek(b"", None, u64::MAX)).unwrap();
+    block_on(sb.seek(b"", None, u64::MAX)).unwrap();
+    let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 10], [0u8; 256], [0u8; 1024]);
+    let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
     let d = block_on(diff.next()).unwrap().unwrap();
-    assert_eq!(own(&d), Owned::OnlyLeft(b"k".to_vec(), vec![7u8; 100]));
+    assert_eq!(own(&d), Owned::OnlyLeft(b"a".to_vec(), b"x".to_vec()));
+    assert!(matches!(
+        block_on(diff.next()),
+        Err(Error::BufferTooSmall { .. })
+    ));
+    let (mut lk2, mut lv2, mut rk2, mut rv2) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+    let mut diff = diff
+        .with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2)
+        .ok()
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(d) = block_on(diff.next()).unwrap() {
+        got.push(own(&d));
+    }
+    assert_eq!(
+        got,
+        vec![
+            Owned::OnlyRight(b"b".to_vec(), b"y".to_vec()),
+            Owned::OnlyLeft(b"c".to_vec(), vec![7u8; 100]),
+        ]
+    );
+}
+
+/// New buffers too small for a held entry: the call fails and gives the
+/// old `Diff` back, unchanged.
+#[test]
+fn with_buffers_refuses_buffers_too_small_for_a_held_entry() {
+    let (mut a, mut b) = (fresh(), fresh());
+    put(&mut a, b"k", &[7u8; 100]);
+    put(&mut b, b"k", &[8u8; 100]);
+    let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
+    block_on(sa.seek(b"", None, u64::MAX)).unwrap();
+    block_on(sb.seek(b"", None, u64::MAX)).unwrap();
+    let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 10]);
+    let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
+    assert!(block_on(diff.next()).is_err());
+    let (mut lk2, mut lv2, mut rk2, mut rv2) = ([0u8; 256], [0u8; 50], [0u8; 256], [0u8; 1024]);
+    let Err(mut diff) = diff.with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2) else {
+        panic!("a 100-byte value fits 50 bytes");
+    };
+    // Still failing, still holding the left entry.
+    assert!(block_on(diff.next()).is_err());
 }
 
 /// The whole anti-entropy loop: fingerprint buckets find the bucket

@@ -16,6 +16,10 @@
 //!
 //! Memory is four caller-owned buffers (a key and a value per side); the
 //! deltas borrow from them until the next call.
+//!
+//! After an error, retry on the same [`Diff`]. To retry with larger
+//! buffers, call [`Diff::with_buffers`]. Do not build a new [`Diff`] over
+//! the same sources: it loses any entry that a source already gave.
 
 use core::cmp::Ordering;
 use core::future::Future;
@@ -161,14 +165,54 @@ where
         }
     }
 
+    /// Moves the join to new buffers and keeps the entries it holds.
+    ///
+    /// Use it after an error, to retry with larger buffers. Size the new
+    /// buffers as for [`Diff::new`].
+    ///
+    /// # Errors
+    ///
+    /// Gives `self` back, unchanged, when a new buffer is too small for
+    /// the entry the join holds in the old one.
+    #[allow(clippy::result_large_err)] // `Err` hands the join back.
+    pub fn with_buffers<'n>(
+        self,
+        left_key: &'n mut [u8],
+        left_val: &'n mut [u8],
+        right_key: &'n mut [u8],
+        right_val: &'n mut [u8],
+    ) -> Result<Diff<'n, A, B>, Self>
+    where
+        'a: 'n,
+    {
+        if !fits(self.l, self.lk, self.lv, left_key, left_val)
+            || !fits(self.r, self.rk, self.rv, right_key, right_val)
+        {
+            return Err(self);
+        }
+        copy(self.l, self.lk, self.lv, left_key, left_val);
+        copy(self.r, self.rk, self.rv, right_key, right_val);
+        Ok(Diff {
+            left: self.left,
+            right: self.right,
+            lk: left_key,
+            lv: left_val,
+            rk: right_key,
+            rv: right_val,
+            l: self.l,
+            r: self.r,
+        })
+    }
+
     /// The next difference, or `Ok(None)` when both sides are exhausted.
     ///
     /// # Errors
     ///
     /// Whatever either source reports (for a [`Scan`],
     /// [`Error::BufferTooSmall`] and friends). Neither side advances past
-    /// an entry it failed to yield, so a retry, with larger buffers if
-    /// need be, loses nothing.
+    /// an entry it failed to yield. A retry on this [`Diff`], with
+    /// larger buffers from [`Diff::with_buffers`] if need be, loses
+    /// nothing.
     pub async fn next(&mut self) -> Result<Option<Delta<'_>>, A::Error> {
         loop {
             if matches!(self.l, Head::Need) {
@@ -228,6 +272,22 @@ enum Step {
     Left(usize, usize),
     Right(usize, usize),
     Both(usize, usize, usize),
+}
+
+/// Whether the held entry of `h` fits the new buffers.
+const fn fits(h: Head, k: &[u8], v: &[u8], nk: &[u8], nv: &[u8]) -> bool {
+    match h {
+        Head::Have(kl, vl) => kl <= nk.len() && vl <= nv.len() && kl <= k.len() && vl <= v.len(),
+        _ => true,
+    }
+}
+
+/// Copies the held entry of `h` into the new buffers.
+fn copy(h: Head, k: &[u8], v: &[u8], nk: &mut [u8], nv: &mut [u8]) {
+    if let Head::Have(kl, vl) = h {
+        nk[..kl].copy_from_slice(&k[..kl]);
+        nv[..vl].copy_from_slice(&v[..vl]);
+    }
 }
 
 const fn head(entry: Option<(usize, usize)>) -> Head {

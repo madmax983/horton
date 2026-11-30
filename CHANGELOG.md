@@ -477,6 +477,12 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
 
 ### Fixed
 
+- **A `Diff` retry with larger buffers keeps the held entries**
+  (ADR-0041, issue #61). A new `Diff` over the same sources lost an
+  entry that one side had read before the other side failed. The
+  repair then deleted a key that both replicas hold. Use the new
+  `Diff::with_buffers` to retry; it copies the held entries.
+
 - **A step after a failed seek yields no stale cursor.** A forward seek
   counted a table's cursor slot before reading the cursor into place,
   so a seek that failed there (a device error on the index block) left
