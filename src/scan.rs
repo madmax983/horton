@@ -1058,8 +1058,13 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
     /// part way through a cache lend added device reads, where the cache
     /// had dropped the cold copy or the lends kept it at others' cost.
     ///
+    /// The decode checks every entry point it reaches and, at the end,
+    /// that the heads are restarts ([`heads_hold`]); only the points below
+    /// its chunk, which steer the search's probes, go unchecked, and a
+    /// probe misled by one sends the search lower, never past the key.
+    ///
     /// `None` when the block is raw, carries no table (every block under
-    /// 8 KiB), cannot keep a decode, or the decode did not settle; the
+    /// 8 KiB), cannot keep a decode, kept nothing, or did not settle; the
     /// caller then inflates it whole, and that path reports any damage.
     fn decode_part<E, R>(
         &mut self,
@@ -1091,10 +1096,15 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
             &mut crc_checked,
             f,
         )?;
-        if valid != 0 {
-            self.loaded(bid, valid);
-            self.split().1.resume = resume;
+        // Nothing to keep (a chunk whose entry point lies in the block's
+        // last grain, or an error): the whole inflate keeps the block, and
+        // reports. Kept empty, the cursor's next step would read the
+        // device again (review of ADR-0044).
+        if valid == 0 {
+            return None;
         }
+        self.loaded(bid, valid);
+        self.split().1.resume = resume;
         Some(parsed)
     }
 
@@ -2295,6 +2305,13 @@ fn lend_prefix_in<E, R, const BLOCK: usize, const POINTS: bool>(
         Err(()) => return corrupt(check),
     }
     let dp = kept.inflate.done();
+    // A decode begun past chunk 0 that reached the block's end holds the
+    // restart array: its heads are checked against it, as a whole decode
+    // checks them (review of ADR-0044: a head moved onto an entry inside
+    // a value sent a device read's seek past keys).
+    if lo > 0 && dp >= body_end && !heads_hold(data, lo, table) {
+        return corrupt(check);
+    }
     if (dp < body_end || lo > 0)
         && let Some(resume) = Resume::of(&kept.inflate, clen, next, lo)
     {
@@ -2313,6 +2330,19 @@ fn lend_prefix_in<E, R, const BLOCK: usize, const POINTS: bool>(
         Ok(true) | Err(()) => corrupt(check),
         Ok(false) => None,
     }
+}
+
+/// Whether every head of `table` is a restart of the block decoded into
+/// `data` from token offset `lo` to its end: the restart array must lie
+/// wholly in what was decoded, never in bytes below `lo` the buffer
+/// does not hold.
+fn heads_hold<const BLOCK: usize>(data: &[u8; BLOCK], lo: usize, table: &[u8]) -> bool {
+    let body_end = BLOCK - sstable::CRC_LEN;
+    let rcount = usize::from(u16::from_le_bytes([data[body_end - 2], data[body_end - 1]]));
+    body_end
+        .checked_sub(2 + 2 * rcount)
+        .is_some_and(|rstart| rstart >= lo)
+        && crate::points::points_are_restarts(&data[..body_end], table)
 }
 
 /// The token offset of chunk `c`'s entry point: where a decode begun
@@ -6177,14 +6207,21 @@ mod tests {
                     super::super::Take::Prefix,
                     &mut |b, g| seek_block::<(), B, 64>(b, start, u64::MAX, 7, g),
                 );
+                let head = |h: &super::Head<64>| (key_of(h).to_vec(), h.seq, h.off, h.next);
                 match got {
                     Err(crate::Error::CorruptBlock { id: 7 }) => corrupt += 1,
-                    Ok(_) if !start.is_empty() => assert_ne!(
-                        blocks.current().valid,
-                        super::full::<B>(),
-                        "a seek read from the device over a wrong table decoded the block \
-                         whole and believed it"
-                    ),
+                    // Past chunk 0 every point the decode reaches, and every
+                    // head, is checked: only an answer the intact block gives.
+                    Ok(got) if !start.is_empty() => {
+                        let want: R<(usize, Option<super::Head<64>>)> =
+                            seek_block::<(), B, 64>(logical, start, u64::MAX, 7, &mut Gate::Open);
+                        assert_eq!(
+                            got.1.as_ref().map(head),
+                            want.unwrap().1.as_ref().map(head),
+                            "a seek read from the device over a wrong table answered wrongly"
+                        );
+                        assert_ne!(blocks.current().valid, super::full::<B>());
+                    }
                     _ => panic!("a seek from the start read a wrong table and believed it"),
                 }
                 if blocks.current().id == Some(7) {
@@ -6514,6 +6551,82 @@ mod tests {
                 partial * 4 > tried * 3,
                 "{partial} of {tried} seeks decoded part way"
             );
+        }
+
+        /// A head a writer moved onto an entry it can parse, one held
+        /// inside another entry's value, under a valid CRC: a seek read
+        /// from the device past chunk 0 is `CorruptBlock`, as the whole
+        /// block is, never an answer that skips keys. (Review of ADR-0044:
+        /// the seek walked from the fake entry and answered past ten
+        /// keys; its decode had reached the restart array, so the heads
+        /// are checked there.)
+        #[test]
+        fn a_device_read_seek_refuses_a_head_moved_onto_a_parseable_entry() {
+            const B: usize = 16_384;
+            let body_end = B - CRC_LEN;
+            let mut rng = Rng(77);
+            let mut es: std::vec::Vec<Entry> = (0..200u32)
+                .map(|i| {
+                    let v = (0..60).map(|_| rng.below(256) as u8).collect();
+                    (std::format!("k{i:04}").into_bytes(), 9, 1, v, 0)
+                })
+                .collect();
+            // Entry 130's value holds a well-formed entry, key "a0", that
+            // ends where the value ends.
+            let fvl = 60 - 13 - 2;
+            let mut fake = std::vec::Vec::new();
+            fake.extend_from_slice(&2u16.to_le_bytes());
+            fake.extend_from_slice(&u16::try_from(fvl).unwrap().to_le_bytes());
+            fake.extend_from_slice(&5u64.to_le_bytes());
+            fake.push(1);
+            fake.extend_from_slice(b"a0");
+            fake.extend(core::iter::repeat_n(0x55u8, fvl));
+            es[130].3 = fake;
+            let logical: [u8; B] = block::<B>(&es, 1);
+            let image = chunked(|| compressed::<B>(&logical)).expect("compresses");
+            let clen = usize::from(
+                u16::from_le_bytes([image[body_end - 2], image[body_end - 1]]) & 0x7FFF,
+            );
+            let table = crate::points::point_table(&image[..body_end], clen)
+                .unwrap()
+                .to_vec();
+            let mut offs = std::vec::Vec::new();
+            let mut off = 0;
+            while let Ok(e) =
+                crate::sstable::parse_data_entry::<(), B>(&logical, off, body_end - 4, 7)
+            {
+                offs.push(off);
+                off = e.next;
+            }
+            // The chunk that holds entry 130, its head moved onto the fake.
+            let i = (0..table.len() / 6)
+                .rposition(|i| crate::points::point_at(&table, i).2 <= offs[130])
+                .expect("a chunk past chunk 0 holds entry 130");
+            let head = offs
+                .iter()
+                .position(|&o| o == crate::points::point_at(&table, i).2)
+                .unwrap();
+            let mut wrong = *image;
+            let at = body_end - 4 - table.len() + 6 * i + 4;
+            wrong[at..at + 2]
+                .copy_from_slice(&u16::try_from(offs[130] + 13 + 5).unwrap().to_le_bytes());
+            assert!(crate::points::point_table(&wrong[..body_end], clen).is_some());
+            let mut out = Box::new([0u8; B]);
+            assert!(crate::sstable::inflate_data_block::<(), B>(&wrong, &mut out, 7).is_err());
+            for start in &es[head + 1..=130] {
+                let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                let got = fetched(
+                    &mut blocks,
+                    &wrong,
+                    super::super::Take::Prefix,
+                    &mut |b, g| seek_block::<(), B, 64>(b, &start.0, u64::MAX, 7, g),
+                );
+                assert!(
+                    matches!(got, Err(crate::Error::CorruptBlock { id: 7 })),
+                    "seek {:?} over a head moved onto a fake entry",
+                    std::string::String::from_utf8_lossy(&start.0)
+                );
+            }
         }
 
         #[test]

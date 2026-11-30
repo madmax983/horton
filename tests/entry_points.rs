@@ -592,6 +592,31 @@ fn a_block_read_part_way_reads_the_device_no_more_than_whole() {
     }
     let uncached = reads_of(&dev, &manifest, None, node, &runs);
     assert_eq!(uncached, reads_of(&plain, &manifest, None, node, &runs));
+    // A start between every two keys, so that seeks land in every chunk,
+    // a block's last among them, whose entry point may lie in its last
+    // grain: such a decode keeps no whole grain, and the block is
+    // inflated whole instead. (Review of ADR-0044: it was kept empty, and
+    // the cursor's next step read the device again.)
+    let between: Vec<Vec<u8>> = (0..KEYS)
+        .map(|i| {
+            let mut k = key(i);
+            k.push(0);
+            k
+        })
+        .collect();
+    let short: Vec<Run<'_>> = between
+        .iter()
+        .map(|s| Run {
+            rev: false,
+            start: s,
+            limit: Some(3),
+            pool: false,
+        })
+        .collect();
+    assert_eq!(
+        reads_of(&dev, &manifest, None, node, &short),
+        reads_of(&plain, &manifest, None, node, &short)
+    );
     let small = RefCell::new(BlockCache::<B, 2>::new());
     let small_plain = RefCell::new(BlockCache::<B, 2>::new());
     let cached = reads_of(&dev, &manifest, Some(&small), node, &runs);
