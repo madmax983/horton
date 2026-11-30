@@ -187,8 +187,9 @@ KiB with eight, with and without a scan pool):
     starts at the block's start and runs to its end, so it is the whole
     inflate.
 
-- **Review.** Round 1, independent reviewers by dimension (state,
-  trust, tests), each finding checked by a skeptic, found two:
+- **Review.** Two rounds of independent reviewers by dimension, each
+  finding checked by a skeptic. Round 1 (state, trust, tests) found
+  two:
   - A seek whose chunk's entry point lies in the block's last 256-byte
     grain kept no whole grain, so the buffer was left empty and the
     cursor's next step read the device again: two reads more for 4 of
@@ -199,6 +200,18 @@ KiB with eight, with and without a scan pool):
     partial reads because ruling it out meant decoding the restart
     array; this decode has always decoded it, so the heads are checked
     there (Trust, above).
+
+  Round 2 (the trust claim, the cache paths the heads check now runs
+  in, completeness) found:
+  - A point moved into a value whose bytes parse as tokens: the decode
+    begun there makes fake entries, falls back into step with the
+    stream, and passes every later check; a device-read seek answered
+    with a fake where main said `CorruptBlock`. Walking the stream below
+    by its token headers rules it out, and was built, but cost about
+    what it saved (Alternatives, above). The class is ADR-0040's and is
+    stated (Trust, above); a test pins what holds.
+  - No test reached the heads check on a cached decode, and ADR-0040
+    still listed a point read's device read among the whole decodes.
 
   Each fix has a test that fails without it.
 
