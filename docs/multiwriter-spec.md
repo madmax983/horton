@@ -225,7 +225,9 @@ unchanged.
   After poison, the pending tickets stay. `Drainer::resume` clears the
   poison, and the next sweep writes them again. Do not rebuild the
   drainer on the same ring and `durable`: `into_db` drops the pending
-  tickets, and `durable` stops at the first of them.
+  tickets, and `durable` stops at the first of them. To read, use
+  `Drainer::db`. To free a snapshot, use `Drainer::release_snapshot`
+  (ADR-0042).
 - **A sweep writes the longest prefix that the `Db` takes** (ADR-0038,
   issue #48). It stops at the first ticket that the `Db` cannot hold
   and writes the tickets before it. On `BatchTooLarge` with more than
@@ -448,9 +450,10 @@ single-CAS).
     however much is written afterwards. Allowed while poisoned (pins
     whatever the tip is).
   - `Drainer::release_snapshot(u64)` — delegates to
-    `Db::release_snapshot`; frees the slot (ADR-0042).
-  - `Drainer::db() -> &Db` — shared borrow for reads at a snapshot
-    watermark. No `into_db` is needed (ADR-0042).
+    `Db::release_snapshot`; frees the slot, so compaction can drop old
+    versions again (ADR-0042).
+  - `Drainer::db() -> &Db` — shared borrow for reads. Read at a
+    snapshot watermark to see the acknowledged prefix (ADR-0042).
   - `Db::next_seq() -> u64` (new) — highest seqnum issued so far; the
     seed for the drainer's tracker.
 
