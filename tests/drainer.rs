@@ -2845,9 +2845,9 @@ fn sweep_names_the_fenced_ticket_and_the_host_frees_the_slot() {
 }
 
 #[test]
-fn a_fence_in_a_swept_batch_is_not_reported_as_fenced() {
-    // Only an idle sweep fences. A batch that holds a dead ticket reports
-    // `Swept`.
+fn a_force_released_ticket_in_a_batch_is_swept_not_fenced() {
+    // Only a sweep with no published ticket fences. A batch that holds a
+    // released dead ticket reports `Swept`.
     let (ring, durable) = setup::<8>();
     let mut drainer = make_drainer::<8, 8>(&ring, &durable);
     let t0 = ring.try_claim().expect("claim");
@@ -2875,4 +2875,62 @@ fn the_fenced_ticket_is_right_across_the_ticket_wrap() {
         );
         assert_eq!(ring.force_release_slot(t), ForceReleaseOutcome::Released);
     }
+}
+
+#[test]
+fn the_stall_budget_sets_when_the_fence_comes() {
+    // A budget of 2: two `Idle` sweeps, then `Fenced`, then `Idle` again.
+    let (ring, durable) = setup::<4>();
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(2);
+    let t = ring.try_claim().expect("claim");
+    for _ in 0..2 {
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Idle
+        );
+    }
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Fenced { ticket: t }
+    );
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Idle
+    );
+}
+
+#[test]
+fn two_dead_tickets_are_each_named_in_turn() {
+    // Two claims die together. Each fence comes in its own sweep.
+    let (ring, durable) = setup::<4>();
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(1);
+    let a = ring.try_claim().expect("claim");
+    let b = ring.try_claim().expect("claim");
+    let mut named = vec![];
+    for _ in 0..8 {
+        if let SweepOutcome::Fenced { ticket } = block_on(drainer.sweep()).expect("sweep") {
+            named.push(ticket);
+        }
+    }
+    assert_eq!(named, vec![a, b]);
+}
+
+#[test]
+fn a_slow_writer_frees_its_own_fenced_slot() {
+    // The writer was slow, not dead. Its publish sees the fence and frees
+    // the slot. The host's `force_release_slot` then finds nothing to do.
+    let (ring, durable) = setup::<4>();
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(0);
+    let t = ring.try_claim().expect("claim");
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Fenced { ticket: t }
+    );
+    let p = put_payload(b"k", b"v");
+    assert_eq!(ring.publish(t, &p), PublishOutcome::Fenced);
+    assert_eq!(ring.force_release_slot(t), ForceReleaseOutcome::Stale);
+    assert!(ring.try_claim().is_some());
 }

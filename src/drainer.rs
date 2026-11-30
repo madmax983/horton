@@ -48,15 +48,6 @@
 //!    Later sweeps return `Idle` and do nothing. The pending tickets
 //!    stay in the drainer.
 //!
-//! # Fenced tickets
-//!
-//! A writer can die after it claims a ticket. When the stall budget
-//! runs out, `sweep` fences the ticket and returns
-//! [`SweepOutcome::Fenced`]. The host proves the writer is dead, then
-//! calls [`Ring::force_release_slot`](crate::ring::Ring::force_release_slot)
-//! with that ticket. Without it, the slot stays fenced and the ring
-//! loses one slot (ADR-0043).
-//!
 //! A sweep stops at the first ticket that the `Db` cannot hold (a
 //! payload that does not decode, or a key or value too large). It
 //! writes the tickets before it. The next sweep poisons the drainer, and
@@ -72,6 +63,16 @@
 //! - It fails the outstanding writers. `durable` shows which tickets
 //!   completed. It does not call `resume` after this: the failed writes
 //!   then complete.
+//!
+//! # Fenced tickets
+//!
+//! A writer can die after it claims a ticket. When the stall budget
+//! runs out, `sweep` fences the ticket and returns
+//! [`SweepOutcome::Fenced`]. The slot stays fenced until the writer
+//! releases it, or the host proves the writer is dead and calls
+//! [`Ring::force_release_slot`](crate::ring::Ring::force_release_slot)
+//! with that ticket. Each fence that nobody releases removes one slot
+//! from the ring for good (ADR-0043).
 //!
 //! To continue on the same ring and `durable`, keep the drainer. To
 //! read, borrow the `Db` with [`Drainer::db`].
@@ -417,8 +418,9 @@ pub enum SweepOutcome {
         /// fenced/skipped tickets, which resolve without a WAL record).
         tickets: usize,
     },
-    /// The ring held no published tickets, and nothing changed. Poll
-    /// again later.
+    /// The sweep did nothing. The ring held no published tickets, or the
+    /// drainer is poisoned (see [`Drainer::resume`]). The sweep fenced no
+    /// ticket.
     Idle,
     /// The ring held no published tickets. The stall budget ran out, and
     /// the drainer fenced the claimed ticket at the cursor. The ticket
@@ -428,7 +430,8 @@ pub enum SweepOutcome {
     /// proves the writer is dead and calls
     /// [`Ring::force_release_slot`](crate::ring::Ring::force_release_slot)
     /// with `ticket`. Each fence that is not released keeps one ring slot
-    /// for good (SPEC §6).
+    /// for good (SPEC §6). If the writer was only slow, it releases the
+    /// slot itself, and `force_release_slot` then returns `Stale`.
     Fenced {
         /// The fenced ticket.
         ticket: u32,

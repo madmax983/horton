@@ -167,9 +167,11 @@ unchanged.
   `compare_exchange(FREE(t) -> FENCED(t))`. Success: the ticket is dead —
   advance the cursor past `t`, do **not** drain, do **not** release the
   slot. The slot stays `FENCED(t)` until the fenced writer self-releases
-  (§4) or the host proves death (§6, `force_release_slot`). The drainer
-  reports `t` as `SweepOutcome::Fenced { ticket: t }` (ADR-0043). Failure: the
+  (§4) or the host proves death (§6, `force_release_slot`). Failure: the
   gate is `PUBLISHED(t)` (the writer won the race) — drain normally.
+- **Report:** the sweep that fences `t` returns
+  `SweepOutcome::Fenced { ticket: t }` (ADR-0043). The host uses `t` for
+  `force_release_slot`.
 - **Timeouts:** a timeout (or any heuristic — stall budget, watchdog
   poll) MAY trigger the fence, because the CAS decides: if the writer
   already published, the fence CAS fails and nothing bad happens. A
