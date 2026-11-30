@@ -19,7 +19,8 @@
 //!
 //! After an error, retry on the same [`Diff`]. To retry with larger
 //! buffers, call [`Diff::with_buffers`]. Do not build a new [`Diff`] over
-//! the same sources: it loses any entry that a source already gave.
+//! the same sources: it does not know the entry that the old [`Diff`]
+//! held, so it loses that entry.
 
 use core::cmp::Ordering;
 use core::future::Future;
@@ -167,8 +168,8 @@ where
 
     /// Moves the join to new buffers and keeps the entries it holds.
     ///
-    /// Use it after an error, to retry with larger buffers. Size the new
-    /// buffers as for [`Diff::new`].
+    /// Use it after an error, to retry with larger buffers. The new
+    /// buffers must also hold each later entry (`KEY_MAX`, `VAL_MAX`).
     ///
     /// # Errors
     ///

@@ -26,8 +26,7 @@ and the repair rule deleted it.
 Not done:
 
 - **No re-read of the held entry.** `SortedEntries` cannot go back.
-- **Only a doc change.** It leaves the buffer-size retry without a safe
-  path.
+- **Only a doc change.** The buffer-size retry then has no safe path.
 
 ## Consequences
 
@@ -38,5 +37,6 @@ Not done:
 ## References
 
 - Issue #61.
-- `src/diff.rs` (`Diff::with_buffers`), `tests/diff.rs` (the retry
+- `src/diff.rs` (module doc; `SortedEntries`: an error leaves the
+  source where it was; `Diff::with_buffers`), `tests/diff.rs` (the retry
   tests).

@@ -325,25 +325,149 @@ fn a_left_side_retry_keeps_the_buffered_right_entry() {
     );
 }
 
+/// A swap on a fresh join and on an ended join changes nothing: the end
+/// stays the end.
+#[test]
+fn with_buffers_keeps_a_fresh_and_an_ended_join() {
+    let (mut a, b) = (fresh(), fresh());
+    put(&mut a, b"k", b"v");
+    let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
+    block_on(sa.seek(b"", None, u64::MAX)).unwrap();
+    block_on(sb.seek(b"", None, u64::MAX)).unwrap();
+    let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+    let diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
+    let (mut lk2, mut lv2, mut rk2, mut rv2) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+    let mut diff = diff
+        .with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2)
+        .ok()
+        .unwrap();
+    assert!(block_on(diff.next()).unwrap().is_some());
+    assert!(block_on(diff.next()).unwrap().is_none());
+    let (mut lk3, mut lv3, mut rk3, mut rv3) = ([0u8; 0], [0u8; 0], [0u8; 0], [0u8; 0]);
+    let mut diff = diff
+        .with_buffers(&mut lk3, &mut lv3, &mut rk3, &mut rv3)
+        .ok()
+        .unwrap();
+    assert!(block_on(diff.next()).unwrap().is_none());
+}
+
 /// New buffers too small for a held entry: the call fails and gives the
-/// old `Diff` back, unchanged.
+/// old `Diff` back, still holding it. A fit at the exact size works.
 #[test]
 fn with_buffers_refuses_buffers_too_small_for_a_held_entry() {
     let (mut a, mut b) = (fresh(), fresh());
-    put(&mut a, b"k", &[7u8; 100]);
-    put(&mut b, b"k", &[8u8; 100]);
+    put(&mut a, b"kkkk", &[7u8; 100]);
+    put(&mut b, b"kkkk", &[8u8; 100]);
     let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
     block_on(sa.seek(b"", None, u64::MAX)).unwrap();
     block_on(sb.seek(b"", None, u64::MAX)).unwrap();
     let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 10]);
     let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
+    assert!(matches!(
+        block_on(diff.next()),
+        Err(Error::BufferTooSmall { .. })
+    ));
+    // Value too small, then key too small, both for the left entry.
+    let (mut k1, mut v1, mut k2, mut v2) = ([0u8; 256], [0u8; 99], [0u8; 256], [0u8; 1024]);
+    let Err(diff) = diff.with_buffers(&mut k1, &mut v1, &mut k2, &mut v2) else {
+        panic!("a 100-byte value fits 99 bytes");
+    };
+    let (mut k1, mut v1, mut k2, mut v2) = ([0u8; 3], [0u8; 100], [0u8; 256], [0u8; 1024]);
+    let Err(diff) = diff.with_buffers(&mut k1, &mut v1, &mut k2, &mut v2) else {
+        panic!("a 4-byte key fits 3 bytes");
+    };
+    // Exact fit, smaller than before: the held entry survives.
+    let (mut k1, mut v1, mut k2, mut v2) = ([0u8; 4], [0u8; 100], [0u8; 256], [0u8; 100]);
+    let mut diff = diff
+        .with_buffers(&mut k1, &mut v1, &mut k2, &mut v2)
+        .ok()
+        .unwrap();
+    let d = block_on(diff.next()).unwrap().unwrap();
+    assert_eq!(
+        own(&d),
+        Owned::Differs(b"kkkk".to_vec(), vec![7u8; 100], vec![8u8; 100])
+    );
+}
+
+/// The right side holds an entry and the left side fails: new buffers
+/// too small for the right entry are refused. Then a retry keeps it.
+#[test]
+fn with_buffers_refuses_for_a_held_right_entry() {
+    let (mut a, mut b) = (fresh(), fresh());
+    put(&mut a, b"a", b"x");
+    put(&mut a, b"k", &[7u8; 100]);
+    put(&mut b, b"k", &[8u8; 100]);
+    let (mut sa, mut sb) = (TestScan::new(&a), TestScan::new(&b));
+    block_on(sa.seek(b"", None, u64::MAX)).unwrap();
+    block_on(sb.seek(b"", None, u64::MAX)).unwrap();
+    let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 256], [0u8; 10], [0u8; 256], [0u8; 1024]);
+    let mut diff = Diff::new(&mut sa, &mut sb, &mut lk, &mut lv, &mut rk, &mut rv);
+    let d = block_on(diff.next()).unwrap().unwrap();
+    assert_eq!(own(&d), Owned::OnlyLeft(b"a".to_vec(), b"x".to_vec()));
     assert!(block_on(diff.next()).is_err());
-    let (mut lk2, mut lv2, mut rk2, mut rv2) = ([0u8; 256], [0u8; 50], [0u8; 256], [0u8; 1024]);
-    let Err(mut diff) = diff.with_buffers(&mut lk2, &mut lv2, &mut rk2, &mut rv2) else {
+    let (mut k1, mut v1, mut k2, mut v2) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 50]);
+    let Err(diff) = diff.with_buffers(&mut k1, &mut v1, &mut k2, &mut v2) else {
         panic!("a 100-byte value fits 50 bytes");
     };
-    // Still failing, still holding the left entry.
+    let (mut k1, mut v1, mut k2, mut v2) = ([0u8; 256], [0u8; 1024], [0u8; 256], [0u8; 1024]);
+    let mut diff = diff
+        .with_buffers(&mut k1, &mut v1, &mut k2, &mut v2)
+        .ok()
+        .unwrap();
+    let d = block_on(diff.next()).unwrap().unwrap();
+    assert_eq!(
+        own(&d),
+        Owned::Differs(b"k".to_vec(), vec![7u8; 100], vec![8u8; 100])
+    );
+}
+
+/// A retry on the same `Diff`, with no buffer change, keeps the held
+/// entry after a transient error from one source.
+#[test]
+fn a_same_diff_retry_after_a_transient_error_loses_nothing() {
+    struct Flaky {
+        items: Vec<(&'static [u8], &'static [u8])>,
+        at: usize,
+        fail_at: Option<usize>,
+    }
+    impl SortedEntries for Flaky {
+        type Error = ();
+        async fn next_entry(
+            &mut self,
+            kb: &mut [u8],
+            vb: &mut [u8],
+        ) -> Result<Option<(usize, usize)>, ()> {
+            if self.fail_at == Some(self.at) {
+                self.fail_at = None;
+                return Err(());
+            }
+            let Some(&(k, v)) = self.items.get(self.at) else {
+                return Ok(None);
+            };
+            self.at += 1;
+            kb[..k.len()].copy_from_slice(k);
+            vb[..v.len()].copy_from_slice(v);
+            Ok(Some((k.len(), v.len())))
+        }
+    }
+    let mut l = Flaky {
+        items: vec![(b"k", b"new")],
+        at: 0,
+        fail_at: None,
+    };
+    let mut r = Flaky {
+        items: vec![(b"k", b"old")],
+        at: 0,
+        fail_at: Some(0),
+    };
+    let (mut lk, mut lv, mut rk, mut rv) = ([0u8; 8], [0u8; 8], [0u8; 8], [0u8; 8]);
+    let mut diff = Diff::new(&mut l, &mut r, &mut lk, &mut lv, &mut rk, &mut rv);
     assert!(block_on(diff.next()).is_err());
+    let d = block_on(diff.next()).unwrap().unwrap();
+    assert_eq!(
+        own(&d),
+        Owned::Differs(b"k".to_vec(), b"new".to_vec(), b"old".to_vec())
+    );
 }
 
 /// The whole anti-entropy loop: fingerprint buckets find the bucket

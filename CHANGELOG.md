@@ -37,6 +37,9 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
 
 ### Added
 
+- **`Diff::with_buffers`** (ADR-0041, issue #61): moves a `Diff` to
+  new buffers and copies the entries it holds, to retry with larger
+  buffers.
 - **`ScanState`, `RevScanState`, `Scan::detached_in` and
   `RevScan::detached_in`** (ADR-0037): a detached scan built in buffers
   and cursors its caller keeps between scans, so that building one
