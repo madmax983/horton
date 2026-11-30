@@ -1652,6 +1652,22 @@ against its restarts (review: a head a writer moved onto a parseable
 entry sent such a seek past keys), for about 500 instructions at a
 cached page of 100.
 
+Wall clock at 1 M keys, one reader, ops/s, medians of 6 interleaved
+pairs, each run from a fresh copy of the store; each run seeks twice,
+and both passes are shown. Runs of one build spread up to ±15% on this
+session's machine.
+
+| | before | after | |
+|---|---:|---:|---:|
+| `seekrandom` full, a page of 1 | 60.9 K / 58.6 K | 60.6 K / 61.4 K | −0.5%, +4.7% |
+| `seekrandom` full, a page of 10 | 47.7 K / 48.1 K | 48.5 K / 48.4 K | +1.6%, +0.7% |
+| `seekrandom` full, a page of 100 | 17.9 K / 17.2 K | 17.6 K / 16.8 K | −1.6%, −2.0% |
+| `seekrandom` hot, a page of 1 | 130.3 K / 129.2 K | 131.5 K / 133.3 K | +0.9%, +3.1% |
+
+Every row is level within the noise: a full-range seek also reads the
+device (a `pread` and a 16 KiB CRC for most of them), so 3.5% of its
+instructions is below what these runs can see.
+
 On firmware-shaped stores (a test outside the tree: 4 KiB blocks with a
 two-block cache, 16 KiB with eight, scan pools of 0 and 4, pages of 1,
 10 and 100, compression from level 0 and from level 2) device reads per

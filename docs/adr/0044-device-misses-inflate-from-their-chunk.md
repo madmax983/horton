@@ -125,7 +125,10 @@ KiB with eight, with and without a scan pool):
   now checks the heads, about 500 instructions at a page of 100), and
   point reads and reverse scans too (0, +0.01%). Device
   reads, cache hits and misses per op are the same as before, to three
-  decimals, in every workload.
+  decimals, in every workload. In wall clock (one reader, medians of 6
+  interleaved pairs) every row is level within the run-to-run noise
+  (±15%): −2% to +5%. A full-range seek also reads the device, a
+  `pread` and a CRC of 16 KiB, which these instructions do not count.
 - **Firmware.** No change. Its 4 KiB blocks carry no table, so they
   read as before. On the firmware-shaped stores (4 KiB with two cache
   blocks, 16 KiB with eight; pools of 0 and 4; pages of 1, 10 and 100;
