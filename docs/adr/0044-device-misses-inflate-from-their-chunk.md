@@ -1,0 +1,162 @@
+# ADR-0044: A seek's device read inflates from the chunk it lands in
+
+Status: Accepted (unreleased, 2026-11-30)
+
+## Context
+
+Since ADR-0040, a compressed data block of 8 to 64 KiB lists entry
+points, and a cached read decodes only the chunks it needs. A point read
+does this for a block it reads from the device too: the block's image
+is checked by its CRC and then searched where it lies
+(`lookup_image`). A forward seek does not. A seek that misses the cache
+reads the block, checks its CRC and inflates the whole stream into its
+buffer, then searches it. Over the full key range of the host store at
+1 M keys, most seeks read their data block from the device, and that
+inflate is a tenth of the seek (`Inflate::run`, 20,400 instructions of
+199,800, `docs/THROUGHPUT.md` step 27).
+
+A seek is different from a point read in one way: its cursor reads on.
+The steps after the seek, in later calls, may need any part of the
+block from the head on. If the seek kept only a short decode, as a cache
+lend does (ADR-0039), a step past it would need the rest of the stream.
+The cache's copy of the block can serve that, but it may not be there.
+On firmware the cache holds two blocks, and a scan of four levels reads
+more blocks than that between steps.
+
+So the question was not only how much to decode, but where the rest
+comes from, and whether that costs device reads. A device read is the
+expensive thing on SPI flash: about 100 µs for 4 KiB, far more than the
+inflate saved.
+
+## Decision
+
+On a device miss, a forward scan's load (`Take::Prefix`: a seek, a park,
+a value of the head) of a compressed block that carries a table of
+entry points is decoded from the chunk the seek lands in to the block's
+end (`Blocks::decode_fetched`, `Blocks::decode_part`):
+
+- The device read is split from the inflate:
+  `sstable::read_data_image` reads the image into the scan's scratch
+  and checks its CRC; `decode_fetched`, synchronous, decodes it.
+- `decode_part` runs the same machinery as a cache lend
+  (`lend_prefix`: the head search over the table, the decode, the
+  prefix gate) over the CRC-checked image, with a check that always
+  holds: the CRC has vouched for every byte. It passes the lend count
+  that decodes to the block's end (`REST`, `prefix_step`), so the decode
+  stops only there.
+- The buffer then holds every grain from the chunk's floor to the end,
+  and the kept decode (`Resume`), as after a cache lend. No later step
+  over the block needs the cache or the device: a step reads grains the
+  buffer holds.
+- Every other device read is inflated whole, as before: a raw block, a
+  block with no table (every block under 8 KiB, so all of the
+  firmware's 4 KiB blocks, and every block an older build wrote), a
+  reverse scan, a cursor's crossing into its next block, compaction.
+  A decode that cannot settle part way (a table that does not parse, a
+  decode error) also goes whole, and the whole path reports.
+
+A seek that lands in chunk 0 decodes the whole block from its start,
+and that decode checks the table as a whole inflate does.
+
+`sstable::read_data_block` keeps its own body rather than calling
+`read_data_image`. Through the extra future level, every future that
+holds it grew by 48 bytes on the ESP32-S3 profile.
+
+## Alternatives
+
+Measured in a design panel of three prototypes, each judged on
+correctness, speed and simplicity (host store at 1 M keys, 16 KiB
+blocks; firmware-shaped stores at 4 KiB with a two-block cache and 16
+KiB with eight, with and without a scan pool):
+
+- **A short decode, the rest through the cache** (as a cache lend
+  keeps it). The best seek of one entry: −8.6% in instructions against
+  −3.7%. But it added device reads: +4.1% per seek at a page of ten on
+  the host, +2.7% at a hundred, and up to +9.2% on the 4 KiB firmware
+  store with a pool. The extra reads were not re-reads of the block.
+  Each lend that went on with the decode marked the block used in the
+  cache's CLOCK, so the scan's data block stayed and index blocks were
+  evicted instead. Rejected: a device read costs far more than the
+  inflate it saves. Limiting it to blocks with a table still added
+  1.7% to 4.2% reads at 16 KiB with eight blocks.
+- **The same, with the block inserted hot.** +19% device reads per seek
+  at 16 KiB with eight blocks: hot data blocks pushed out index blocks.
+- **Keep the raw image and go on from it.** The scan's read scratch
+  would be tagged with the block it holds, and a step past the decode
+  would go on from it with no lend and no device read. This measured
+  best: −8.5%, −5.3% and −1.5% at pages of 1, 10 and 100, reads equal
+  or fewer. But the scratch is shared with every other device read and
+  range-tombstone probe, so each writer of it must clear the tag, and
+  nothing but convention would enforce that. The kept image sits in RAM
+  with no sum, and a flip in it that decodes to a parseable value would
+  be a wrong answer. Since ADR-0035, a lend's flip is a miss, never an
+  answer. Most of its firmware read savings came from using the scratch
+  as one more cache slot, which works under a whole inflate as well and
+  is a lever of its own. Rejected for this step.
+- **Stop at the head plus a step, then finish to the end from the
+  scratch before anything reuses it.** It never adds a read either. It
+  measured +1.2% at a page of 100, because nearly every seek's step
+  finishes the block anyway, and it needs the same tag.
+
+## Consequences
+
+- **Speed** (`docs/THROUGHPUT.md`, step 28). Host store, 1 M keys, one
+  reader, instructions per seek over the full key range: −3.7% for a
+  page of 1 (199,764 to 192,407), −2.8% for 10, −0.6% for 100. The
+  inflate falls from 20,400 instructions to 10,700, and the decode
+  from the chunk and the head search add about 3,000. Cached seeks,
+  point reads and reverse scans are level (+0.03%, 0, +0.01%). Device
+  reads, cache hits and misses per op are the same as before, to three
+  decimals, in every workload.
+- **Firmware.** No change. Its 4 KiB blocks carry no table, so they
+  read as before. On the firmware-shaped stores (4 KiB with two cache
+  blocks, 16 KiB with eight; pools of 0 and 4; pages of 1, 10 and 100;
+  compression from level 0 and from level 2) device reads per seek and
+  the answers are the same as before in all 24 rows.
+- **RAM.** None. Every future on the ESP32-S3 profile is the size it
+  was, and the peak stays 114,176 bytes.
+- **Trust.** A seek that lands past chunk 0 trusts the table over a
+  device read as ADR-0040's partial reads trust it over a lend. It
+  does not check the points below its chunk, nor that the heads are
+  restarts. That is ADR-0027's class (a block written wrong and
+  checksummed), accepted there and in ADR-0040 for the same reason.
+  Before this, a device read always checked the table whole, so such a
+  block was `CorruptBlock` to every seek. Now it is `CorruptBlock` to a
+  seek from the block's first chunk, to reverse scans, to compaction,
+  and to any completion, and a seek past chunk 0 may answer from it.
+  The bytes it decodes are CRC-checked bytes, never stale ones: the
+  scratch is written by nothing between the CRC check and the decode,
+  which is synchronous. RAM flips are not involved: nothing is kept but
+  the decoded grains, as after a whole inflate.
+- **Tests.**
+  - `scan::tests::prefix`:
+    - a seek over a device read lands in the chunk a lend's search
+      chooses, answers as the whole block does, and leaves its buffer
+      holding every grain from the chunk on, its decode at the block's
+      end;
+    - a device read stays whole for a load other than a forward scan's
+      (`Ranged`, `Whole`), a block with no table (4 KiB), and a raw
+      block;
+    - a wrong table (450 tables with a field moved, and a plain stream
+      given a point) is `CorruptBlock` to a device-read seek from the
+      start, is never believed whole by one past it, and is refused by
+      the completion after it.
+  - `tests/entry_points.rs`: forward scans of pages of 1, 10 and 100
+    from 38 starts, uncached and through a two-block cache, with and
+    without a pool, make exactly as many device reads and yield the
+    same entries over the store as over the same store with its tables
+    zeroed, where every block inflates whole.
+  - Mutants that stop the decode short of the block's end (lend 0 or
+    1), drop the forward-scan gate, or turn the path off each fail a
+    test. Dropping the table gate is equivalent: with no table a decode
+    starts at the block's start and runs to its end, so it is the whole
+    inflate.
+
+## References
+
+- [ADR-0027](0027-point-reads-inflate-to-the-key.md) (the trust class),
+  [ADR-0035](0035-scans-copy-only-what-they-check.md),
+  [ADR-0039](0039-seeks-inflate-only-what-they-read.md),
+  [ADR-0040](0040-entry-points-in-compressed-blocks.md).
+- `src/scan.rs`: `Blocks::load_with`, `decode_fetched`, `decode_part`,
+  `lend_prefix`, `REST`; `src/sstable.rs`: `read_data_image`.

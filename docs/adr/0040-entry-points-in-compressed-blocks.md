@@ -1,6 +1,6 @@
 # ADR-0040: Compressed data blocks carry entry points
 
-Status: Accepted (unreleased, 2026-11-28)
+Status: Accepted (unreleased, 2026-11-28; a seek's device read decodes from its chunk too: ADR-0044)
 
 ## Context
 
@@ -57,6 +57,8 @@ decode.**
   may reach). So a table that would mislead a decode begun at one of its
   points is `CorruptBlock` wherever the block is read whole: device
   reads, compaction, reverse scans, the fallbacks of partial reads.
+  (Since ADR-0044 a forward seek's device read is a partial read too,
+  past the block's first chunk.)
 - The writer checks the table it is about to write against its own
   stream, by token headers alone, decoding nothing
   (`compress::points_hold`; no buffer is free to decode into). A table
@@ -117,7 +119,8 @@ The design panel built three prototypes on the same store:
 
 - **Speed** (`docs/THROUGHPUT.md`, step 27). In the host store at 1 M
   keys, in instructions: a cached point read −38%, and −10% over the
-  full range, where most blocks come from the device and inflate whole;
+  full range, where most blocks come from the device (a point read
+  decodes them from its chunk too, `lookup_image`);
   a cached seek −17% for a page of one, −11% for ten, −1.5% for a
   hundred. A cached point read's inflate falls from 15,500 instructions
   to 4,100 and its checks of the cache's sums by half. `readreverse`
@@ -140,8 +143,9 @@ The design panel built three prototypes on the same store:
   synchronous helper. The peak is 114,176 bytes.
 - **Trust.** A table is a new thing the CRC vouches for, as the
   restart offsets are. Whole decodes verify it, so a wrong one is
-  `CorruptBlock` there: device reads, compaction, reverse scans, a scan
-  buffer completed, and every fallback of a partial read. The writer
+  `CorruptBlock` there: device reads (but a forward seek's past the
+  first chunk, ADR-0044), compaction, reverse scans, a scan buffer
+  completed, and every fallback of a partial read. The writer
   takes the heads from the block's restarts and checks its points by
   token headers. A partial read trusts the table it was handed as the
   whole-block search (ADR-0027) trusts a restart offset: a head moved
