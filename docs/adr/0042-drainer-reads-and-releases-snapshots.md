@@ -1,0 +1,40 @@
+# ADR-0042: The drainer lends its `Db` for reads and releases snapshots
+
+Status: Accepted (v0.x, 2026-11-30)
+
+## Context
+
+`Drainer::snapshot` takes one of eight snapshot slots. The drainer had
+no way to read through it, and no way to free it. The host had to call
+`into_db`. Since ADR-0036, `into_db` drops the pending tickets, and a
+new drainer then stops at the first one. A host that snapshots after
+each sweep (multiwriter-spec §13) got `SnapshotLimit` at the ninth
+sweep. Held snapshots also keep old versions from compaction.
+
+## Decision
+
+- **`Drainer::release_snapshot(snap)`** calls `Db::release_snapshot`.
+- **`Drainer::db(&self) -> &Db`** lends the `Db` for reads (`get`,
+  `get_at`, `Scan`, `RevScan`).
+
+Not done:
+
+- **No `&mut Db`.** A host could then write past the ring and break
+  `durable`.
+- **No wrapper per read call.** `db()` covers all of them, and new
+  reads need no new code here.
+- **No pause-and-`into_db` pattern.** It loses pending tickets.
+
+## Consequences
+
+- A host reads the acknowledged prefix without a rebuild: snapshot
+  after a sweep, read at the watermark, release.
+- A read needs `&Drainer`, so it does not overlap `sweep` or `flush`.
+  The host schedules them in turn.
+- Reads share the `Db` block buffers. `Error::Busy` rules still apply.
+
+## References
+
+- Issue #62 (digest item).
+- `src/drainer.rs` (`release_snapshot`, `db`, `into_db`),
+  `tests/drainer.rs` (the two snapshot tests), multiwriter-spec §13.

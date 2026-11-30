@@ -447,6 +447,10 @@ single-CAS).
     returned watermark see precisely the acknowledged ticket prefix,
     however much is written afterwards. Allowed while poisoned (pins
     whatever the tip is).
+  - `Drainer::release_snapshot(u64)` — delegates to
+    `Db::release_snapshot`; frees the slot (ADR-0042).
+  - `Drainer::db() -> &Db` — shared borrow for reads at a snapshot
+    watermark. No `into_db` is needed (ADR-0042).
   - `Db::next_seq() -> u64` (new) — highest seqnum issued so far; the
     seed for the drainer's tracker.
 

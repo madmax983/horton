@@ -76,3 +76,4 @@ Status: Proposed | Accepted (vX.Y, YYYY-MM-DD) | Superseded by ADR-NNNN
 
 State consequences honestly, including the limits, and point
 References at the SPEC sections the decision lives in.
+| [0042](0042-drainer-reads-and-releases-snapshots.md) | `Drainer::db` lends the `Db` for reads and `Drainer::release_snapshot` frees a slot, so a host reads the acknowledged prefix without `into_db`, which drops pending tickets |

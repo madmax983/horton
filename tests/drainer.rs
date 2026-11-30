@@ -2690,3 +2690,58 @@ fn range_end_over_val_max_is_refused_alike() {
     assert_eq!(block_on(drainer.sweep()), Err(want));
     assert_eq!(drainer.bad_ticket(), Some(0));
 }
+
+#[test]
+fn release_snapshot_frees_a_slot() {
+    // Issue #62: a host that snapshots after each sweep must free slots.
+    let ring = Ring::<8>::new();
+    let durable = AtomicU32::new(0);
+    let mut drainer = make_drainer::<8, 8>(&ring, &durable);
+    let mut snaps = Vec::new();
+    for _ in 0..8 {
+        snaps.push(drainer.snapshot().expect("slot free"));
+    }
+    assert!(matches!(
+        drainer.snapshot(),
+        Err(horton::Error::SnapshotLimit)
+    ));
+    drainer.release_snapshot(snaps[3]);
+    assert!(drainer.snapshot().is_ok(), "a released slot is free again");
+}
+
+#[test]
+fn drainer_reads_through_a_snapshot_without_into_db() {
+    // Issue #62: read the acknowledged prefix while the drainer lives.
+    let ring = Ring::<8>::new();
+    let durable = AtomicU32::new(0);
+    let mut drainer = make_drainer::<8, 8>(&ring, &durable);
+    publish(&ring, b"k", b"old");
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Swept { tickets: 1 }
+    );
+    let snap = drainer.snapshot().expect("snapshot");
+    assert_eq!(snap, drainer.durable_seqnum());
+    publish(&ring, b"k", b"new");
+    publish(&ring, b"j", b"x");
+    block_on(drainer.sweep()).expect("sweep");
+
+    let mut buf = [0u8; 32];
+    let n = block_on(drainer.db().get_at(b"k", &mut buf, snap))
+        .expect("get_at")
+        .expect("present");
+    assert_eq!(&buf[..n], b"old");
+    assert_eq!(
+        block_on(drainer.db().get_at(b"j", &mut buf, snap)).expect("get_at"),
+        None
+    );
+    let n = block_on(drainer.db().get(b"k", &mut buf))
+        .expect("get")
+        .expect("present");
+    assert_eq!(&buf[..n], b"new");
+
+    // The drainer still works: pending is clear and durable moved on.
+    assert_eq!(drainer.pending(), 0);
+    assert_eq!(drainer.durable_watermark(), 3);
+    drainer.release_snapshot(snap);
+}

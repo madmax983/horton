@@ -640,9 +640,29 @@ impl<
         self.db.snapshot()
     }
 
+    /// Releases a snapshot from [`snapshot`](Drainer::snapshot)
+    /// ([`Db::release_snapshot`]). It frees the slot, and compaction may
+    /// drop the old versions again. An unknown watermark does nothing.
+    pub const fn release_snapshot(&mut self, snap: u64) {
+        self.db.release_snapshot(snap);
+    }
+
+    /// Lends the owned [`Db`] for reads: `get`, `get_at`, `Scan` and
+    /// the like. The borrow is shared, so a read cannot write, and
+    /// `durable` does not change. Read at a [`snapshot`](Drainer::snapshot)
+    /// watermark to see only the acknowledged prefix. The drainer keeps
+    /// its pending tickets: [`into_db`](Drainer::into_db) is not needed.
+    #[must_use]
+    pub const fn db(
+        &self,
+    ) -> &Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE> {
+        &self.db
+    }
+
     /// Consumes the drainer and returns the owned [`Db`].
     ///
-    /// This drops the pending tickets (see [`pending`](Drainer::pending)).
+    /// To read, use [`db`](Drainer::db) instead. This drops the pending
+    /// tickets (see [`pending`](Drainer::pending)).
     /// Their writes are not in the memtable, and their writers do not
     /// complete. After a device error, the next open can replay them.
     /// A new drainer on the same ring and `durable` stops at the first
