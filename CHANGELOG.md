@@ -224,13 +224,12 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   takes 3.5% fewer instructions for a page of one, 2.6% for ten and
   0.5% for a hundred (docs/THROUGHPUT.md, step 28), with the same
   device reads, cache hits and misses per seek. No future on the
-  ESP32-S3 profile grows. Such a seek checks the block's table as a
-  whole inflate does: it walks the stream below its chunk by token
-  headers, decoding nothing, its decode checks the points above, and
-  at the block's end it checks every head against the restarts. A table
-  a writer got wrong is `CorruptBlock` to it exactly when a whole
-  inflate refuses it. A cached seek's decode that runs to the block's
-  end now checks the heads too.
+  ESP32-S3 profile grows. Such a seek's decode checks the entry points
+  it reaches and, at the block's end, every head against the restarts;
+  the points below its chunk it trusts, as a cached seek does
+  (ADR-0040), so a table a writer got wrong, which a device read
+  refused before, may now mislead it, as it may a cached one. A cached
+  seek's decode that runs to the block's end now checks the heads too.
 - **Compressed data blocks carry entry points** (ADR-0040). The writer
   cuts a compressed block's stream at a restart about every 2 KiB,
   forgets its window there, and lists the cuts in the block's zero

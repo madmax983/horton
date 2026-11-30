@@ -1059,12 +1059,10 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
     /// had dropped the cold copy or the lends kept it at others' cost.
     ///
     /// The decode checks every entry point it reaches and, at the end,
-    /// that the heads are restarts ([`heads_hold`]); the stream below its
-    /// chunk is walked by its token headers, decoding nothing, and every
-    /// point there checked
-    /// ([`points_reach`](crate::compress::points_reach)). So the table is
-    /// checked as a whole inflate checks it, and a table that one would
-    /// refuse is refused here: `CorruptBlock`, through the whole path.
+    /// that the heads are restarts ([`heads_hold`]). The points below its
+    /// chunk, and the chunk's own, are trusted as a cached seek trusts
+    /// them (ADR-0040): checking them means walking the stream below,
+    /// which costs about what decoding it does (ADR-0044).
     ///
     /// `None` when the block is raw, carries no table (every block under
     /// 8 KiB), cannot keep a decode, kept nothing, or did not settle; the
@@ -1105,23 +1103,6 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
         // device again (review of ADR-0044).
         if valid == 0 {
             return None;
-        }
-        // A decode begun at chunk `c`'s point skipped the stream below it.
-        // The CRC vouched for that stream, so its token headers are walked
-        // to the point, and every point below it is checked as a whole
-        // decode checks it; the decode checked those above, and the heads
-        // (review of ADR-0044: a point moved into a literal run decoded
-        // fake entries, then fell back into step with the stream).
-        if resume.lo > 0 {
-            let c = usize::from(chunk_at(table, resume.lo)?);
-            let point = |i: usize| {
-                let (s, t, _) = point_at(table, i);
-                (s, t)
-            };
-            let stream = raw.get(..clen)?;
-            if c == 0 || !crate::compress::points_reach(stream, point(c - 1), c - 1, point) {
-                return None;
-            }
         }
         self.loaded(bid, valid);
         self.split().1.resume = resume;
@@ -6231,7 +6212,10 @@ mod tests {
                 match got {
                     Err(crate::Error::CorruptBlock { id: 7 }) => corrupt += 1,
                     // Past chunk 0 every point the decode reaches, and every
-                    // head, is checked: only an answer the intact block gives.
+                    // head, is checked: over these tables, fields moved by up
+                    // to 16, only the intact block's answer comes back. (A
+                    // point moved into a literal run can do worse, ADR-0040's
+                    // class: a_point_moved_into_a_literal_run_is_refused_...)
                     Ok(got) if !start.is_empty() => {
                         let want: R<(usize, Option<super::Head<64>>)> =
                             seek_block::<(), B, 64>(logical, start, u64::MAX, 7, &mut Gate::Open);
@@ -6576,16 +6560,19 @@ mod tests {
         /// A point a writer moved into a value whose bytes parse as tokens,
         /// under a valid CRC: the decode begun there makes fake entries,
         /// then falls back into step with the stream, and every point above
-        /// it and every head holds. A seek read from the device says what a
-        /// whole inflate says, `CorruptBlock`, never a fake entry. (Review
-        /// round 2 of ADR-0044: 88 of 1,827 such blocks answered with a
-        /// fake; the stream below the decode's point is now walked by its
-        /// token headers.)
+        /// it and every head holds. That is ADR-0040's accepted class (a
+        /// table the writer got wrong, past its own `points_hold` check),
+        /// for a seek read from the device as for a cached one (review
+        /// round 2 of ADR-0044: walking the stream below to rule it out
+        /// cost about what decoding it does). What holds: a whole inflate
+        /// refuses every such block, a device-read seek over one ends, in
+        /// an answer or `CorruptBlock`, and the completion after an answer
+        /// refuses the table.
         #[test]
-        fn a_device_read_seek_refuses_a_point_moved_into_a_literal_run() {
+        fn a_point_moved_into_a_literal_run_is_refused_whole_and_ends_part_way() {
             const B: usize = 16_384;
             let body_end = B - CRC_LEN;
-            let (mut tried, mut refused) = (0usize, 0usize);
+            let (mut tried, mut answered) = (0usize, 0usize);
             for e in (5..196usize).step_by(3) {
                 let mut rng = Rng(77 + e as u64);
                 let mut es: std::vec::Vec<Entry> = (0..200u32)
@@ -6663,7 +6650,10 @@ mod tests {
                     }
                     tried += 1;
                     let mut out = Box::new([0u8; B]);
-                    let whole = crate::sstable::inflate_data_block::<(), B>(&wrong, &mut out, 7);
+                    assert!(
+                        crate::sstable::inflate_data_block::<(), B>(&wrong, &mut out, 7).is_err(),
+                        "e {e} nib {nib}: a whole inflate believed a point in a literal run"
+                    );
                     let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
                     let got = fetched(
                         &mut blocks,
@@ -6671,27 +6661,24 @@ mod tests {
                         super::super::Take::Prefix,
                         &mut |b, g| seek_block::<(), B, 64>(b, &start, u64::MAX, 7, g),
                     );
-                    if whole.is_err() {
-                        refused += 1;
-                        assert!(
-                            matches!(got, Err(crate::Error::CorruptBlock { id: 7 })),
-                            "e {e} nib {nib}: a whole inflate refuses the block, a device read's \
-                             seek answered"
-                        );
-                    } else {
-                        let want: R<(usize, Option<super::Head<64>>)> =
-                            seek_block::<(), B, 64>(&logical, &start, u64::MAX, 7, &mut Gate::Open);
-                        let head = |h: &super::Head<64>| (key_of(h).to_vec(), h.seq, h.off);
-                        assert_eq!(
-                            got.unwrap().1.as_ref().map(head),
-                            want.unwrap().1.as_ref().map(head)
-                        );
+                    match got {
+                        Err(crate::Error::CorruptBlock { id: 7 }) => {}
+                        Ok(_) => {
+                            answered += 1;
+                            assert_ne!(blocks.current().valid, super::full::<B>());
+                            if blocks.current().id == Some(7) {
+                                let done =
+                                    block_on(blocks.complete(&NoDevice, Some(&one(&wrong)), 1, 7));
+                                assert!(done.is_err(), "a completion believed the table");
+                            }
+                        }
+                        Err(e) => panic!("{e:?}"),
                     }
                 }
             }
             assert!(
-                tried > 300 && refused > 300,
-                "{tried} blocks, {refused} refused"
+                tried > 300 && answered > 10,
+                "{tried} blocks, {answered} answered"
             );
         }
 
