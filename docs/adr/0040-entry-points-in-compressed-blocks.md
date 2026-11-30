@@ -57,8 +57,9 @@ decode.**
   may reach). So a table that would mislead a decode begun at one of its
   points is `CorruptBlock` wherever the block is read whole: device
   reads, compaction, reverse scans, the fallbacks of partial reads.
-  (Since ADR-0044 a forward seek's device read is a partial read too,
-  past the block's first chunk.)
+  (Since ADR-0044 a forward seek's device read decodes from its chunk
+  to the block's end; it checks the points from there on and every
+  head.)
 - The writer checks the table it is about to write against its own
   stream, by token headers alone, decoding nothing
   (`compress::points_hold`; no buffer is free to decode into). A table
@@ -143,9 +144,9 @@ The design panel built three prototypes on the same store:
   synchronous helper. The peak is 114,176 bytes.
 - **Trust.** A table is a new thing the CRC vouches for, as the
   restart offsets are. Whole decodes verify it, so a wrong one is
-  `CorruptBlock` there: device reads (but a forward seek's past the
-  first chunk, ADR-0044), compaction, reverse scans, a scan buffer
-  completed, and every fallback of a partial read. The writer
+  `CorruptBlock` there: device reads (a forward seek's from its chunk
+  on, ADR-0044), compaction, reverse scans, a scan buffer completed,
+  and every fallback of a partial read. The writer
   takes the heads from the block's restarts and checks its points by
   token headers. A partial read trusts the table it was handed as the
   whole-block search (ADR-0027) trusts a restart offset: a head moved

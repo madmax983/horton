@@ -44,6 +44,13 @@ end (`Blocks::decode_fetched`, `Blocks::decode_part`):
   holds: the CRC has vouched for every byte. It passes the lend count
   that decodes to the block's end (`REST`, `prefix_step`), so the decode
   stops only there.
+- A decode begun past chunk 0 that reaches the block's end checks the
+  heads against the restart array it has decoded (`heads_hold`, in
+  `lend_prefix`, so a cache lend's decode that runs to the end checks
+  them too). A table that fails is `CorruptBlock`.
+- A decode that keeps no whole grain (a chunk whose point lies in the
+  block's last grain) is dropped, and the block is inflated whole, so
+  that the buffer holds it.
 - The buffer then holds every grain from the chunk's floor to the end,
   and the kept decode (`Resume`), as after a cache lend. No later step
   over the block needs the cache or the device: a step reads grains the
@@ -115,19 +122,22 @@ KiB with eight, with and without a scan pool):
   the answers are the same as before in all 24 rows.
 - **RAM.** None. Every future on the ESP32-S3 profile is the size it
   was, and the peak stays 114,176 bytes.
-- **Trust.** A seek that lands past chunk 0 trusts the table over a
-  device read as ADR-0040's partial reads trust it over a lend. It
-  does not check the points below its chunk, nor that the heads are
-  restarts. That is ADR-0027's class (a block written wrong and
-  checksummed), accepted there and in ADR-0040 for the same reason.
-  Before this, a device read always checked the table whole, so such a
-  block was `CorruptBlock` to every seek. Now it is `CorruptBlock` to a
-  seek from the block's first chunk, to reverse scans, to compaction,
-  and to any completion, and a seek past chunk 0 may answer from it.
-  The bytes it decodes are CRC-checked bytes, never stale ones: the
-  scratch is written by nothing between the CRC check and the decode,
-  which is synchronous. RAM flips are not involved: nothing is kept but
-  the decoded grains, as after a whole inflate.
+- **Trust.** A seek that lands past chunk 0 decodes from its chunk's
+  point to the block's end. Every point that decode reaches is checked
+  as a whole decode checks it (the stream's offset and the output's at a
+  token's start, no match reaching below it), and at the end every head
+  is checked against the restart array the decode has just made
+  (`heads_hold`). Only the points below its chunk go unchecked. They
+  steer the head search's probes, and a probe one misleads sends the
+  search to a lower chunk, never past the key: the chunk the search
+  ends on, and the one above it, are decoded from points the main
+  decode checks. So over a table a writer got wrong, under a valid CRC,
+  the seek answers as the intact block does or is `CorruptBlock`. Where
+  main said `CorruptBlock` because a point below the chunk was off, it
+  may now answer, rightly. The bytes it decodes are CRC-checked bytes:
+  nothing writes the scratch between the CRC check and the decode, which
+  is synchronous. RAM flips are not involved: nothing is kept but the
+  decoded grains, as after a whole inflate.
 - **Tests.**
   - `scan::tests::prefix`:
     - a seek over a device read lands in the chunk a lend's search
@@ -139,18 +149,36 @@ KiB with eight, with and without a scan pool):
       block;
     - a wrong table (450 tables with a field moved, and a plain stream
       given a point) is `CorruptBlock` to a device-read seek from the
-      start, is never believed whole by one past it, and is refused by
-      the completion after it.
+      start; one past it answers as the intact block or is
+      `CorruptBlock`, and the completion after it refuses the table;
+    - a head moved onto a parseable entry inside another entry's value
+      is `CorruptBlock` to every seek it would have misled.
   - `tests/entry_points.rs`: forward scans of pages of 1, 10 and 100
     from 38 starts, uncached and through a two-block cache, with and
-    without a pool, make exactly as many device reads and yield the
-    same entries over the store as over the same store with its tables
-    zeroed, where every block inflates whole.
+    without a pool, and of 3 entries from a start between every two of
+    the store's 8,000 keys, make exactly as many device reads and yield
+    the same entries over the store as over the same store with its
+    tables zeroed, where every block inflates whole.
   - Mutants that stop the decode short of the block's end (lend 0 or
     1), drop the forward-scan gate, or turn the path off each fail a
     test. Dropping the table gate is equivalent: with no table a decode
     starts at the block's start and runs to its end, so it is the whole
     inflate.
+
+- **Review.** Round 1, independent reviewers by dimension (state,
+  trust, tests), each finding checked by a skeptic, found two:
+  - A seek whose chunk's entry point lies in the block's last 256-byte
+    grain kept no whole grain, so the buffer was left empty and the
+    cursor's next step read the device again: two reads more for 4 of
+    8,000 seeks between keys. Such a decode now falls back to the whole
+    inflate, which keeps the block.
+  - A head moved onto a parseable entry inside a value made a seek skip
+    ten keys where main said `CorruptBlock`. ADR-0040 accepted that for
+    partial reads because ruling it out meant decoding the restart
+    array; this decode has always decoded it, so the heads are checked
+    there (Trust, above).
+
+  Each fix has a test that fails without it.
 
 ## References
 
@@ -159,4 +187,5 @@ KiB with eight, with and without a scan pool):
   [ADR-0039](0039-seeks-inflate-only-what-they-read.md),
   [ADR-0040](0040-entry-points-in-compressed-blocks.md).
 - `src/scan.rs`: `Blocks::load_with`, `decode_fetched`, `decode_part`,
-  `lend_prefix`, `REST`; `src/sstable.rs`: `read_data_image`.
+  `lend_prefix`, `heads_hold`, `REST`; `src/sstable.rs`:
+  `read_data_image`.

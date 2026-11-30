@@ -5,6 +5,9 @@
 //!   `CorruptBlock` wherever its block is read whole: a scan, forward or
 //!   reverse, a compaction. A point read, which may decode only part of
 //!   the block, either fails or answers as the intact block does.
+//! - A forward scan that reads a block with a table from the device
+//!   decodes it from the chunk it lands in to its end (ADR-0044), and
+//!   reads the device no more than over the same blocks with no table.
 //! - A store whose tables are stripped (the fill a writer before
 //!   ADR-0040 left) reads the same everywhere.
 //! - A bit flipped in a cache's copy of a block with entry points, its
