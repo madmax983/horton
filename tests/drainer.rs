@@ -772,7 +772,7 @@ fn fenced_tickets_advance_watermark_without_wal_records() {
     assert_eq!(outcome, SweepOutcome::Swept { tickets: 1 });
     assert_eq!(drainer.durable_watermark(), 1);
     let outcome = block_on(drainer.sweep()).expect("sweep ok");
-    assert_eq!(outcome, SweepOutcome::Idle);
+    assert_eq!(outcome, SweepOutcome::Fenced { ticket: 1 });
     assert_eq!(drainer.durable_watermark(), 2);
 
     // The Db holds only t0's record; the fenced ticket left no trace.
@@ -1465,7 +1465,7 @@ fn reopen_fenced_writes_absent() {
         );
         assert_eq!(
             block_on(drainer.sweep()).expect("sweep ok"),
-            SweepOutcome::Idle
+            SweepOutcome::Fenced { ticket: 1 }
         );
         assert_eq!(drainer.durable_watermark(), 2);
         drainer.into_db().into_device()
@@ -1684,7 +1684,9 @@ where
                 done.stalls += 1;
                 flush_or_compact(drainer, scratch, &mut done.compactions);
             }
-            SweepOutcome::Idle => panic!("Idle with a published ticket"),
+            SweepOutcome::Idle | SweepOutcome::Fenced { .. } => {
+                panic!("Idle with a published ticket")
+            }
         }
     }
     panic!("no Swept after 16 sweeps");
@@ -1974,7 +1976,9 @@ fn compact_step_answers_needs_compaction_in_place() {
         match block_on(drainer.sweep()).expect("sweep ok") {
             SweepOutcome::Swept { .. } => continue,
             SweepOutcome::Stalled => {}
-            SweepOutcome::Idle => panic!("Idle with a published ticket"),
+            SweepOutcome::Idle | SweepOutcome::Fenced { .. } => {
+                panic!("Idle with a published ticket")
+            }
         }
         match block_on(drainer.flush()) {
             Ok(()) => {
@@ -2220,7 +2224,7 @@ fn sweep_all<const KEY_MAX: usize, const VAL_MAX: usize, const CAP: usize, const
                 block_on(drainer.flush()).expect("flush ok");
             }
             SweepOutcome::Idle if drainer.pending() == 0 => return swept,
-            SweepOutcome::Idle => panic!("Idle with pending tickets"),
+            SweepOutcome::Idle | SweepOutcome::Fenced { .. } => panic!("Idle with pending tickets"),
         }
     }
     panic!("sweeps did not settle");
@@ -2552,7 +2556,9 @@ fn bad_ticket_after_a_split_burst() {
         match block_on(drainer.sweep()) {
             Ok(SweepOutcome::Swept { tickets }) => swept.push(tickets),
             Ok(SweepOutcome::Stalled) => block_on(drainer.flush()).expect("flush ok"),
-            Ok(SweepOutcome::Idle) => panic!("Idle with pending tickets"),
+            Ok(SweepOutcome::Idle | SweepOutcome::Fenced { .. }) => {
+                panic!("Idle with pending tickets")
+            }
             Err(e) => break e,
         }
         assert!(swept.len() < 8, "no poison: {swept:?}");
@@ -2592,7 +2598,7 @@ fn device_error_in_a_split_write_keeps_every_ticket() {
         match block_on(drainer.sweep()).expect("retry ok") {
             SweepOutcome::Swept { tickets } => swept.push(tickets),
             SweepOutcome::Stalled => block_on(drainer.flush()).expect("flush ok"),
-            SweepOutcome::Idle => panic!("Idle with pending tickets"),
+            SweepOutcome::Idle | SweepOutcome::Fenced { .. } => panic!("Idle with pending tickets"),
         }
         assert!(swept.len() < 8, "no progress: {swept:?}");
     }
@@ -2801,4 +2807,72 @@ fn poisoned_drainer_still_reads_and_releases() {
     drainer.release_snapshot(snap);
     assert!(drainer.is_poisoned());
     assert_eq!(drainer.pending(), 1);
+}
+
+#[test]
+fn sweep_names_the_fenced_ticket_and_the_host_frees_the_slot() {
+    // Issue #64. A writer dies after the claim. `sweep` fences it and
+    // names the ticket. The host frees the slot with that ticket.
+    let (ring, durable) = setup::<4>();
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(0);
+    let dead = ring.try_claim().expect("claim");
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Fenced { ticket: dead }
+    );
+    assert!(is_ticket_durable(&durable, dead));
+    // The fenced slot is not free: four dead claims fill the ring.
+    let mut dead_tickets = vec![dead];
+    for _ in 1..4 {
+        dead_tickets.push(ring.try_claim().expect("claim"));
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Fenced {
+                ticket: *dead_tickets.last().expect("one")
+            }
+        );
+    }
+    assert!(
+        ring.try_claim().is_none(),
+        "unreleased fences fill the ring"
+    );
+    // The named tickets free the slots.
+    for t in dead_tickets {
+        assert_eq!(ring.force_release_slot(t), ForceReleaseOutcome::Released);
+    }
+    assert!(ring.try_claim().is_some(), "freed slots take claims again");
+}
+
+#[test]
+fn a_fence_in_a_swept_batch_is_not_reported_as_fenced() {
+    // Only an idle sweep fences. A batch that holds a dead ticket reports
+    // `Swept`.
+    let (ring, durable) = setup::<8>();
+    let mut drainer = make_drainer::<8, 8>(&ring, &durable);
+    let t0 = ring.try_claim().expect("claim");
+    assert_eq!(ring.force_release_slot(t0), ForceReleaseOutcome::Released);
+    publish(&ring, b"k", b"v");
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Swept { tickets: 2 }
+    );
+}
+
+#[test]
+fn the_fenced_ticket_is_right_across_the_ticket_wrap() {
+    // The ticket in `Fenced` is the plain ticket, below the fence bit.
+    let ring = Ring::<4>::new_seeded(0x7FFF_FFFE);
+    let durable = AtomicU32::new(0x7FFF_FFFE);
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(0);
+    for want in [0x7FFF_FFFE_u32, 0x7FFF_FFFF, 0, 1] {
+        let t = ring.try_claim().expect("claim");
+        assert_eq!(t, want);
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Fenced { ticket: want }
+        );
+        assert_eq!(ring.force_release_slot(t), ForceReleaseOutcome::Released);
+    }
 }
