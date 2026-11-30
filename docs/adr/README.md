@@ -52,6 +52,8 @@ history keeps it); its §9 milestone log now lives in
 | [0038](0038-drainer-writes-the-prefix-it-can.md) | The `multiwriter` drainer writes the longest pending prefix that the `Db` takes: a burst over `CAP` or `ARENA` splits, the tickets before a bad ticket complete, `Drainer::bad_ticket` names it, and `Writer::put` checks the `Db`'s limits before the claim |
 | [0039](0039-seeks-inflate-only-what-they-read.md) | A forward seek checks and inflates a compressed block's stream only as far as it reads, walking from the first entry; the buffer keeps the whole grains made and the decode, and a step past them goes on with it in one more lend, checking only the stream ahead; a parse error is believed only from the whole block |
 | [0040](0040-entry-points-in-compressed-blocks.md) | A compressed data block of 8 to 64 KiB lists points its stream may be decoded from, cut at restarts about 2 KiB apart; a cached point read or seek decodes only the chunk it needs; every whole decode checks the table; no magic bump |
+| [0041](0041-diff-retries-keep-their-entries.md) | A `Diff` retry with larger buffers uses `Diff::with_buffers`, which copies the entry that each side holds; a new `Diff` over used sources loses that entry |
+| [0042](0042-drainer-reads-and-releases-snapshots.md) | The `multiwriter` drainer lends its `Db` for reads (`Drainer::db`) and frees a snapshot slot (`Drainer::release_snapshot`); a host reads the acknowledged prefix without `into_db`, which drops the pending tickets |
 
 ## Adding a record
 

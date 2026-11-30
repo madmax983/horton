@@ -2690,3 +2690,115 @@ fn range_end_over_val_max_is_refused_alike() {
     assert_eq!(block_on(drainer.sweep()), Err(want));
     assert_eq!(drainer.bad_ticket(), Some(0));
 }
+
+#[test]
+fn release_snapshot_frees_exactly_one_slot() {
+    // Issue #62: a host that snapshots after each sweep must free slots.
+    let ring = Ring::<8>::new();
+    let durable = AtomicU32::new(0);
+    let mut drainer = make_drainer::<8, 8>(&ring, &durable);
+    let mut snaps = Vec::new();
+    for i in 0..8u8 {
+        publish(&ring, b"k", &[b'a' + i]);
+        block_on(drainer.sweep()).expect("sweep");
+        snaps.push(drainer.snapshot().expect("slot free"));
+    }
+    assert!(snaps.windows(2).all(|w| w[0] < w[1]), "distinct marks");
+    assert!(matches!(
+        drainer.snapshot(),
+        Err(horton::Error::SnapshotLimit)
+    ));
+    // An unknown watermark does nothing.
+    drainer.release_snapshot(u64::MAX);
+    assert!(matches!(
+        drainer.snapshot(),
+        Err(horton::Error::SnapshotLimit)
+    ));
+    // A release frees one slot, and the others still pin.
+    drainer.release_snapshot(snaps[3]);
+    drainer.release_snapshot(snaps[3]);
+    assert!(drainer.snapshot().is_ok(), "a released slot is free");
+    assert!(matches!(
+        drainer.snapshot(),
+        Err(horton::Error::SnapshotLimit)
+    ));
+    let mut buf = [0u8; 32];
+    let n = block_on(drainer.db().get_at(b"k", &mut buf, snaps[0]))
+        .expect("get_at")
+        .expect("present");
+    assert_eq!(&buf[..n], b"a");
+}
+
+#[test]
+fn drainer_reads_through_a_snapshot_without_into_db() {
+    // Issue #62: read the acknowledged prefix while the drainer lives.
+    let ring = Ring::<8>::new();
+    let durable = AtomicU32::new(0);
+    let mut drainer = make_drainer::<8, 8>(&ring, &durable);
+    publish(&ring, b"k", b"old");
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Swept { tickets: 1 }
+    );
+    let snap = drainer.snapshot().expect("snapshot");
+    assert_eq!(snap, drainer.durable_seqnum());
+    publish(&ring, b"k", b"new");
+    publish(&ring, b"j", b"x");
+
+    // Two tickets are published and not swept: reads see the old state.
+    let mut buf = [0u8; 32];
+    let n = block_on(drainer.db().get(b"k", &mut buf))
+        .expect("get")
+        .expect("present");
+    assert_eq!(&buf[..n], b"old");
+    assert_eq!(drainer.durable_watermark(), 1);
+
+    block_on(drainer.sweep()).expect("sweep");
+    let n = block_on(drainer.db().get_at(b"k", &mut buf, snap))
+        .expect("get_at")
+        .expect("present");
+    assert_eq!(&buf[..n], b"old");
+    assert_eq!(
+        block_on(drainer.db().get_at(b"j", &mut buf, snap)).expect("get_at"),
+        None
+    );
+    let n = block_on(drainer.db().get(b"k", &mut buf))
+        .expect("get")
+        .expect("present");
+    assert_eq!(&buf[..n], b"new");
+
+    // A scan at the watermark sees the same prefix.
+    let mut scan = horton::Scan::new(drainer.db());
+    block_on(scan.seek(b"", None, snap)).expect("seek");
+    let mut keys = Vec::new();
+    let (mut kb, mut vb) = ([0u8; 32], [0u8; 32]);
+    while let Some((kl, _)) = block_on(scan.next(&mut kb, &mut vb)).expect("next") {
+        keys.push(kb[..kl].to_vec());
+    }
+    assert_eq!(keys, vec![b"k".to_vec()]);
+
+    assert_eq!(drainer.pending(), 0);
+    assert_eq!(drainer.durable_watermark(), 3);
+}
+
+#[test]
+fn poisoned_drainer_still_reads_and_releases() {
+    let (ring, durable) = setup::<8>();
+    let device = FailFlush::<512>::new();
+    let mut db = horton::Db::<_, 512, 32, 32, 16, 1024, 2, 4, 64, 0>::new(device, test_config());
+    block_on(db.open()).expect("db open must succeed");
+    let mut drainer =
+        Drainer::<_, 512, 32, 32, 16, 1024, 2, 4, 64, 0, 8, 8>::new(&ring, db, &durable);
+    publish(&ring, b"k0", b"v0");
+    block_on(drainer.sweep()).expect_err("flush failure must error");
+    assert!(drainer.is_poisoned());
+    let snap = drainer.snapshot().expect("snapshot while poisoned");
+    let mut buf = [0u8; 32];
+    assert_eq!(
+        block_on(drainer.db().get_at(b"k0", &mut buf, snap)).expect("get_at"),
+        None
+    );
+    drainer.release_snapshot(snap);
+    assert!(drainer.is_poisoned());
+    assert_eq!(drainer.pending(), 1);
+}

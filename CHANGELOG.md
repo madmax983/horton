@@ -37,6 +37,9 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
 
 ### Added
 
+- **`Diff::with_buffers`** (ADR-0041, issue #61): moves a `Diff` to
+  new buffers and copies the entries it holds, to retry with larger
+  buffers.
 - **`ScanState`, `RevScanState`, `Scan::detached_in` and
   `RevScan::detached_in`** (ADR-0037): a detached scan built in buffers
   and cursors its caller keeps between scans, so that building one
@@ -59,6 +62,10 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   ADR-0036). The host compacts, and retries after poison, without
   `into_db`. `resume` clears the poison, so the next sweep writes the
   pending tickets again.
+- **`Drainer::db` and `Drainer::release_snapshot`** (`multiwriter`,
+  ADR-0042, issue #62). The host reads the acknowledged prefix at a
+  snapshot watermark, and frees the slot, without `into_db`. `db` lends
+  a shared `&Db`.
 - **`sstable::index_tail`** (ADR-0034): the bytes of trailer an index
   block of `n` entries ends with, `2 + 2⌈n/16⌉`, for sizing a table's
   index.
@@ -476,6 +483,12 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   return `Closed`.
 
 ### Fixed
+
+- **A `Diff` retry with larger buffers keeps the held entries**
+  (ADR-0041, issue #61). A new `Diff` over the same sources lost an
+  entry that one side had read before the other side failed. The
+  repair then deleted a key that both replicas hold. Use the new
+  `Diff::with_buffers` to retry; it copies the held entries.
 
 - **A step after a failed seek yields no stale cursor.** A forward seek
   counted a table's cursor slot before reading the cursor into place,

@@ -64,7 +64,8 @@
 //!   completed. It does not call `resume` after this: the failed writes
 //!   then complete.
 //!
-//! To continue on the same ring and `durable`, keep the drainer.
+//! To continue on the same ring and `durable`, keep the drainer. To
+//! read, borrow the `Db` with [`Drainer::db`].
 //! [`Drainer::into_db`] drops the pending tickets. A new drainer does
 //! not have them, so `durable` stops at the first of them, and no later
 //! ticket completes (issue #47, ADR-0036).
@@ -640,9 +641,31 @@ impl<
         self.db.snapshot()
     }
 
+    /// Releases a snapshot taken with [`snapshot`](Drainer::snapshot)
+    /// ([`Db::release_snapshot`]). This frees the slot, so compaction can
+    /// drop old versions again. An unknown watermark does nothing.
+    pub const fn release_snapshot(&mut self, snap: u64) {
+        self.db.release_snapshot(snap);
+    }
+
+    /// Lends the owned [`Db`] for reads: `get`, `get_at`, `Scan` and
+    /// `RevScan`. The borrow is shared, so a read cannot write. `durable`
+    /// does not change. A plain `get` sees every swept write. Read at a
+    /// [`snapshot`](Drainer::snapshot) watermark to see only the
+    /// acknowledged prefix at that point. The drainer keeps
+    /// its pending tickets. Use `db` instead of
+    /// [`into_db`](Drainer::into_db) to read.
+    #[must_use]
+    pub const fn db(
+        &self,
+    ) -> &Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE> {
+        &self.db
+    }
+
     /// Consumes the drainer and returns the owned [`Db`].
     ///
-    /// This drops the pending tickets (see [`pending`](Drainer::pending)).
+    /// To read, use [`db`](Drainer::db) instead. `into_db` drops the
+    /// pending tickets (see [`pending`](Drainer::pending)).
     /// Their writes are not in the memtable, and their writers do not
     /// complete. After a device error, the next open can replay them.
     /// A new drainer on the same ring and `durable` stops at the first
