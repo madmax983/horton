@@ -691,7 +691,9 @@ deterministic instruction-count harnesses for valgrind:
   a writer's future resolves once its write is durable. When the `Db`
   refuses a sweep with `TableFull`, `ArenaFull` or `WalFull`, `sweep`
   returns `Stalled`: call `Drainer::flush` (and `Drainer::compact_step`
-  on `NeedsCompaction`), then sweep again. Tickets are
+  on `NeedsCompaction`), then sweep again. To read, take a
+  `Drainer::snapshot`, read through `Drainer::db`, then call
+  `Drainer::release_snapshot`. Tickets are
   31 bits in an `AtomicU32`, so it needs no 64-bit atomics, but it does
   need 32-bit atomic compare-and-swap, which Cortex-M0/M0+ (`thumbv6m`)
   lacks. It is built and tested on the host only. It does not change the
