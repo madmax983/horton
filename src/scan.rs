@@ -6486,8 +6486,22 @@ mod tests {
                         "seed {seed} start {start:?}"
                     );
                     seeks += 1;
+                    // The chunk a cached seek's search chooses.
+                    let lent = {
+                        let cache = one(&image);
+                        let mut lb = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                        let _ =
+                            lb.lend_into(&cache, 1, 7, super::super::Take::Prefix, &mut |b, g| {
+                                seek_block::<(), B, 64>(b, start, u64::MAX, 7, g)
+                            });
+                        lb.current().resume.lo
+                    };
                     let cur = blocks.current();
                     assert_eq!(cur.id, Some(7));
+                    assert_eq!(
+                        cur.resume.lo, lent,
+                        "seed {seed} start {start:?}: another chunk"
+                    );
                     grains_hold(cur, &logical);
                     if cur.valid == super::full::<B>() {
                         continue;
@@ -6685,10 +6699,12 @@ mod tests {
         /// A head a writer moved onto an entry it can parse, one held
         /// inside another entry's value, under a valid CRC: a seek read
         /// from the device past chunk 0 is `CorruptBlock`, as the whole
-        /// block is, never an answer that skips keys. (Review of ADR-0044:
-        /// the seek walked from the fake entry and answered past ten
-        /// keys; its decode had reached the restart array, so the heads
-        /// are checked there.)
+        /// block is, never an answer that skips keys, and so is a cached
+        /// seek's decode once it runs to the block's end. (Review of
+        /// ADR-0044: the seek walked from the fake entry and answered past
+        /// ten keys; its decode had reached the restart array, so the
+        /// heads are checked there. Round 2: no test reached the check on
+        /// a cached decode.)
         #[test]
         fn a_device_read_seek_refuses_a_head_moved_onto_a_parseable_entry() {
             const B: usize = 16_384;
@@ -6742,6 +6758,31 @@ mod tests {
             assert!(crate::points::point_table(&wrong[..body_end], clen).is_some());
             let mut out = Box::new([0u8; B]);
             assert!(crate::sstable::inflate_data_block::<(), B>(&wrong, &mut out, 7).is_err());
+            // A cached seek past chunk 0 trusts the head (ADR-0040's class),
+            // but its decode, gone on with to the block's end, checks it.
+            let mut cached = 0;
+            for start in &es[head + 1..=130] {
+                let cache = one(&wrong);
+                let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                let _ = blocks.lend_into(&cache, 1, 7, super::super::Take::Prefix, &mut |b, g| {
+                    seek_block::<(), B, 64>(b, &start.0, u64::MAX, 7, g)
+                });
+                if blocks.current().id != Some(7) || blocks.current().resume.lo == 0 {
+                    continue;
+                }
+                cached += 1;
+                // A park at the block's last entry: the decode runs on to the
+                // end, and the parse holds, so only the heads check refuses.
+                let (last, pend) = (offs[offs.len() - 1], super::super::provisional_end::<B>());
+                let got = blocks.extend(&cache, 1, 7, &mut |b, g| {
+                    park_in::<(), B, 64>(b, last, pend, None, u64::MAX, 7, g)
+                });
+                assert!(
+                    matches!(got, Lend::Done(Err(crate::Error::CorruptBlock { id: 7 }))),
+                    "a cached decode ran to the end past a moved head"
+                );
+            }
+            assert!(cached > 0);
             for start in &es[head + 1..=130] {
                 let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
                 let got = fetched(

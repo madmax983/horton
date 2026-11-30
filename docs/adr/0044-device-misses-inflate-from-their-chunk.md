@@ -169,7 +169,8 @@ KiB with eight, with and without a scan pool):
       block or is `CorruptBlock`, and the completion after it refuses
       the table;
     - a head moved onto a parseable entry inside another entry's value
-      is `CorruptBlock` to every seek it would have misled;
+      is `CorruptBlock` to every device-read seek it would have misled,
+      and to a cached seek's decode once that runs to the block's end;
     - a point moved into a value whose bytes parse as tokens, so that a
       decode from it falls back into step with the stream: over several
       hundred such blocks, a whole inflate refuses each, a device-read
