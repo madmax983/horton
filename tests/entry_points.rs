@@ -16,9 +16,13 @@ mod common;
 
 use common::{MemDevice, block_on};
 use horton::cache::CheckedRead;
-use horton::{CachePort, CacheStats, Config, Error, MemTable, Progress, ScanBlock, crc32};
+use horton::{
+    BlockCache, BlockDevice, CachePort, CacheStats, Config, Error, MemTable, Progress, ScanBlock,
+    crc32,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::task::{Context, Poll};
 
 horton::db_types! {
     block: 16384,
@@ -128,8 +132,8 @@ struct Run<'a> {
 }
 
 /// The entries of run `r` over `manifest` on `dev`, through `cache`.
-fn scan(
-    dev: &Dev,
+fn scan<D: BlockDevice<Error = core::convert::Infallible>>(
+    dev: &D,
     manifest: &Manifest,
     cache: Option<&dyn CachePort<B>>,
     node: u32,
@@ -296,6 +300,18 @@ fn a_wrong_table_is_corrupt_whole_and_never_a_wrong_answer() {
     assert!(true_reads > 0);
 }
 
+/// `dev` with the table of every block of `manifest` that carries one
+/// zeroed out: the fill a writer before ADR-0040 left.
+fn stripped(dev: &Dev, manifest: &Manifest) -> Dev {
+    let mut plain = dev.clone();
+    let blocks = with_points(dev, manifest);
+    assert!(blocks.len() > 10);
+    for (b, n) in blocks {
+        plain = rewritten(&plain, b, |body| body[BODY - 4 - n * 6..BODY - 2].fill(0));
+    }
+    plain
+}
+
 /// Old images, sealed with no table, read as they always did: blocks
 /// whose tables are zeroed out give every path the same entries.
 #[test]
@@ -305,13 +321,7 @@ fn blocks_without_a_table_read_the_same() {
     let node = db.node_id();
     let want = whole(db.device(), &manifest, node, false).unwrap();
     let dev = db.into_device();
-    let mut plain = dev.clone();
-    let mut stripped = 0;
-    for (b, n) in with_points(&dev, &manifest) {
-        plain = rewritten(&plain, b, |body| body[BODY - 4 - n * 6..BODY - 2].fill(0));
-        stripped += 1;
-    }
-    assert!(stripped > 10);
+    let plain = stripped(&dev, &manifest);
     assert_eq!(whole(&plain, &manifest, node, false).unwrap(), want);
     let mut rev = whole(&plain, &manifest, node, true).unwrap();
     rev.reverse();
@@ -495,4 +505,99 @@ fn a_stuck_bit_in_a_block_with_entry_points_never_changes_a_scan() {
 fn a_bit_flipped_on_one_lend_of_a_block_with_entry_points_never_changes_a_scan() {
     flip_scans(Fault::Once);
     flip_scans(Fault::Later);
+}
+
+/// A device that counts its block reads.
+struct Counting<'a> {
+    inner: &'a Dev,
+    reads: Cell<u64>,
+}
+
+impl BlockDevice for Counting<'_> {
+    type Error = core::convert::Infallible;
+    const BLOCK: usize = B;
+    fn poll_read_block(
+        &self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Poll<Result<(), Self::Error>> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.poll_read_block(cx, id, buf)
+    }
+    fn poll_write_block(
+        &mut self,
+        _: &mut Context<'_>,
+        _: u64,
+        _: &[u8],
+    ) -> Poll<Result<(), Self::Error>> {
+        unreachable!("a scan writes nothing")
+    }
+    fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The device reads of each of `runs` in turn over `dev`, all through
+/// one `cache` (`None`: uncached), with what each yields.
+fn reads_of(
+    dev: &Dev,
+    manifest: &Manifest,
+    cache: Option<&dyn CachePort<B>>,
+    node: u32,
+    runs: &[Run<'_>],
+) -> Vec<(u64, Entries)> {
+    let dev = Counting {
+        inner: dev,
+        reads: Cell::new(0),
+    };
+    runs.iter()
+        .map(|&r| {
+            let before = dev.reads.get();
+            let got = scan(&dev, manifest, cache, node, r).unwrap();
+            (dev.reads.get() - before, got)
+        })
+        .collect()
+}
+
+/// A forward scan that reads a block with entry points from the device
+/// decodes it from the chunk its seek lands in to the block's end
+/// (ADR-0044), and reads no block more than it would have whole: every
+/// scan, short or long, uncached or through a two-block cache, with or
+/// without a pool, makes as many device reads over the store as over
+/// the same store with its tables zeroed out, where every block is
+/// inflated whole as before, and yields the same entries. (Going on
+/// part way through the cache added reads, where the cache dropped the
+/// block or kept it at others' cost.)
+#[test]
+fn a_block_read_part_way_reads_the_device_no_more_than_whole() {
+    let db = build();
+    let manifest = *db.manifest();
+    let node = db.node_id();
+    let dev = db.into_device();
+    let plain = stripped(&dev, &manifest);
+    let starts: Vec<Vec<u8>> = (0..KEYS).step_by(211).map(key).collect();
+    let mut runs = Vec::new();
+    for s in &starts {
+        for limit in [Some(1), Some(10), Some(100)] {
+            for pool in [false, true] {
+                runs.push(Run {
+                    rev: false,
+                    start: s,
+                    limit,
+                    pool,
+                });
+            }
+        }
+    }
+    let uncached = reads_of(&dev, &manifest, None, node, &runs);
+    assert_eq!(uncached, reads_of(&plain, &manifest, None, node, &runs));
+    let small = RefCell::new(BlockCache::<B, 2>::new());
+    let small_plain = RefCell::new(BlockCache::<B, 2>::new());
+    let cached = reads_of(&dev, &manifest, Some(&small), node, &runs);
+    assert_eq!(
+        cached,
+        reads_of(&plain, &manifest, Some(&small_plain), node, &runs)
+    );
+    assert!(uncached.iter().map(|r| r.0).sum::<u64>() > cached.iter().map(|r| r.0).sum::<u64>());
 }

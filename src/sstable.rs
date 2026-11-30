@@ -3221,6 +3221,8 @@ pub(crate) async fn read_data_block<D: BlockDevice, const BLOCK: usize>(
     logical: &mut [u8; BLOCK],
     missed: bool,
 ) -> Result<(), Error<D::Error>> {
+    // Not through `read_data_image`: one more future level costs every
+    // future that holds this one (ESP32-S3 profile, `tests/profile.rs`).
     if missed {
         fetch_block(device, cache, table_id, block_id, raw, false).await?;
     } else {
@@ -3230,6 +3232,30 @@ pub(crate) async fn read_data_block<D: BlockDevice, const BLOCK: usize>(
         logical.copy_from_slice(raw);
     }
     Ok(())
+}
+
+/// The read half of [`read_data_block`]: leaves data block `block_id`'s
+/// physical image in `raw`, its CRC checked, read and cached as
+/// `read_data_block` reads and caches it. A forward scan that inflates a
+/// compressed block only part way (ADR-0044) decodes from here.
+///
+/// # Errors
+///
+/// As [`read_data_block`]: [`Error::CorruptBlock`] on a bad CRC,
+/// [`Error::Device`] on I/O failure.
+pub(crate) async fn read_data_image<D: BlockDevice, const BLOCK: usize>(
+    device: &D,
+    cache: Option<&dyn CachePort<BLOCK>>,
+    table_id: u32,
+    block_id: u64,
+    raw: &mut [u8; BLOCK],
+    missed: bool,
+) -> Result<(), Error<D::Error>> {
+    if missed {
+        fetch_block(device, cache, table_id, block_id, raw, false).await
+    } else {
+        read_block_verified(device, cache, table_id, block_id, raw, false).await
+    }
 }
 
 /// Runs `search` over the body of index block `block_id`'s verified

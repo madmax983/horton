@@ -980,8 +980,10 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
     ///   are copied into a buffer as it goes. `whole` takes the whole
     ///   block instead, for a cursor about to read it through.
     /// - Otherwise, and on a miss or a failed check, the block is read
-    ///   from the device ([`sstable::read_data_block`]) whole, and parsed
-    ///   there.
+    ///   from the device ([`sstable::read_data_image`]), inflated whole
+    ///   and parsed there; a forward scan's parse over a compressed block
+    ///   with entry points has it inflated from the chunk the parse lands
+    ///   in ([`decode_fetched`](Self::decode_fetched), ADR-0044).
     ///
     /// An error is believed only from bytes that all passed a check, so
     /// that a change in the cache's RAM is a miss read from the device,
@@ -1013,11 +1015,87 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
                 Lend::Unlent => {}
             }
         }
-        let (raw, block) = self.victim();
-        sstable::read_data_block(device, cache, table_id, bid, raw, &mut block.data, missed)
-            .await?;
+        let (raw, _) = self.victim();
+        sstable::read_data_image(device, cache, table_id, bid, raw, missed).await?;
+        self.decode_fetched(bid, take, f)
+    }
+
+    /// The device half of [`load_with`](Self::load_with), synchronous so
+    /// that it adds nothing to the future every scan step holds: block
+    /// `bid`'s image is in the read scratch, its CRC checked, and the
+    /// current buffer is the victim [`victim`](Self::victim) emptied for
+    /// it. A forward scan's parse over a compressed block with entry
+    /// points is decoded from the chunk it lands in ([`decode_part`]);
+    /// every other block is inflated whole and parsed there.
+    ///
+    /// [`decode_part`]: Self::decode_part
+    fn decode_fetched<E, R>(
+        &mut self,
+        bid: u64,
+        take: Take,
+        f: &mut impl FnMut(&[u8; BLOCK], &mut Gate<'_, '_, BLOCK>) -> Result<R, Error<E>>,
+    ) -> Result<R, Error<E>> {
+        if take == Take::Prefix
+            && let Some(answer) = self.decode_part(bid, f)
+        {
+            return answer;
+        }
+        let (raw, block) = self.split();
+        if !sstable::inflate_data_block::<E, BLOCK>(raw, &mut block.data, bid)? {
+            block.data.copy_from_slice(raw);
+        }
         self.loaded(bid, full::<BLOCK>());
         f(&self.current().data, &mut Gate::Open)
+    }
+
+    /// A forward scan's parse `f` over compressed block `bid`, read from
+    /// the device into the scratch, decoded from the chunk its head
+    /// search lands in to the block's end (ADR-0044): the search and the
+    /// decode of [`lend_prefix`], over an image whose every byte the CRC
+    /// has vouched for, so that each check holds. The decode runs to the
+    /// end, as the [`REST`]th lend of a kept one does, so that no later
+    /// step over the block needs the cache or the device again: going on
+    /// part way through a cache lend added device reads, where the cache
+    /// had dropped the cold copy or the lends kept it at others' cost.
+    ///
+    /// `None` when the block is raw, carries no table (every block under
+    /// 8 KiB), cannot keep a decode, or the decode did not settle; the
+    /// caller then inflates it whole, and that path reports any damage.
+    fn decode_part<E, R>(
+        &mut self,
+        bid: u64,
+        f: &mut impl FnMut(&[u8; BLOCK], &mut Gate<'_, '_, BLOCK>) -> Result<R, Error<E>>,
+    ) -> Option<Result<R, Error<E>>> {
+        let body_end = BLOCK - sstable::CRC_LEN;
+        let (raw, block) = self.split();
+        let raw: &[u8; BLOCK] = raw;
+        let flag = u16::from_le_bytes([raw[body_end - 2], raw[body_end - 1]]);
+        if flag & 0x8000 == 0 || !keeps_decode::<BLOCK>() {
+            return None;
+        }
+        let clen = usize::from(flag & 0x7FFF);
+        // The CRC covered the image: every range of it is checked.
+        let mut crc_checked = |_: usize, _: usize| true;
+        let table = table_of(raw, clen, &mut crc_checked).ok()?;
+        if table.is_empty() {
+            return None;
+        }
+        let (parsed, valid, resume) = lend_prefix(
+            raw,
+            &mut block.data,
+            None,
+            clen,
+            REST,
+            table,
+            bid,
+            &mut crc_checked,
+            f,
+        )?;
+        if valid != 0 {
+            self.loaded(bid, valid);
+            self.split().1.resume = resume;
+        }
+        Some(parsed)
     }
 
     /// The first step of [`load_with`](Self::load_with), synchronous so
@@ -1929,6 +2007,10 @@ const fn prefix_step(lends: u8) -> usize {
         _ => usize::MAX / 4,
     }
 }
+
+/// The lend of a kept decode that takes the rest of the block
+/// ([`prefix_step`]).
+const REST: u8 = 2;
 
 /// What [`lend_prefix`] keeps: the parse's answer, the grains of the
 /// buffer it leaves valid, and the decode to go on with.
@@ -6083,6 +6165,34 @@ mod tests {
                     corrupt += 1;
                 }
             }
+            // The same seeks over the block read from the device (ADR-0044):
+            // the CRC vouched for the image, and the table is believed as a
+            // lend's is. One from the start decodes the whole block, which
+            // must refuse it.
+            for start in [&b""[..], b"zzzzzzzzzzzzzz", &mid] {
+                let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                let got = fetched(
+                    &mut blocks,
+                    &wrong,
+                    super::super::Take::Prefix,
+                    &mut |b, g| seek_block::<(), B, 64>(b, start, u64::MAX, 7, g),
+                );
+                match got {
+                    Err(crate::Error::CorruptBlock { id: 7 }) => corrupt += 1,
+                    Ok(_) if !start.is_empty() => assert_ne!(
+                        blocks.current().valid,
+                        super::full::<B>(),
+                        "a seek read from the device over a wrong table decoded the block \
+                         whole and believed it"
+                    ),
+                    _ => panic!("a seek from the start read a wrong table and believed it"),
+                }
+                if blocks.current().id == Some(7) {
+                    let done = block_on(blocks.complete(&NoDevice, Some(&one(&wrong)), 1, 7));
+                    assert!(done.is_err(), "a completion believed a wrong table");
+                    corrupt += 1;
+                }
+            }
             corrupt
         }
 
@@ -6272,6 +6382,137 @@ mod tests {
             assert!(
                 partial > 10,
                 "{partial} parks stopped short of the whole block"
+            );
+        }
+
+        /// Block 7's `image`, as a device read leaves it in the scratch,
+        /// decoded for a load of `take` by the parse `f` into a fresh
+        /// buffer of `blocks` (the device half of a load, ADR-0044).
+        fn fetched<const B: usize, T>(
+            blocks: &mut Blocks<'_, B>,
+            image: &[u8; B],
+            take: super::super::Take,
+            f: &mut impl FnMut(&[u8; B], &mut Gate<'_, '_, B>) -> R<T>,
+        ) -> R<T> {
+            let (raw, _) = blocks.victim();
+            raw.copy_from_slice(image);
+            blocks.decode_fetched(7, take, f)
+        }
+
+        /// The keys of `logical`'s entries, then a start below them all
+        /// and one past them all.
+        fn starts_of<const B: usize>(logical: &[u8; B]) -> std::vec::Vec<std::vec::Vec<u8>> {
+            let body_end = B - CRC_LEN;
+            let mut out = std::vec![std::vec::Vec::new(), b"zzzzzzzzzzzzzz".to_vec()];
+            let mut off = 0;
+            while let Ok(e) =
+                crate::sstable::parse_data_entry::<(), B>(logical, off, body_end - 4, 7)
+            {
+                out.push(e.key.to_vec());
+                off = e.next;
+            }
+            out
+        }
+
+        /// A seek into a compressed block read from the device, one with
+        /// entry points, decodes from the chunk it lands in to the
+        /// block's end (ADR-0044): it answers as the whole block does,
+        /// its buffer holds every grain from its chunk on, and no later
+        /// step over the block needs the cache or the device again.
+        #[test]
+        fn a_seek_read_from_the_device_decodes_from_its_chunk_to_the_end() {
+            const B: usize = 16_384;
+            let body_end = B - CRC_LEN;
+            let (mut seeks, mut entered) = (0, 0);
+            for seed in 1..30 {
+                let Some((logical, image)) = chunked_block::<B>(seed) else {
+                    continue;
+                };
+                for start in &starts_of(&logical) {
+                    let want: R<(usize, Option<super::Head<64>>)> =
+                        seek_block::<(), B, 64>(&logical, start, u64::MAX, 7, &mut Gate::Open);
+                    let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                    let got = fetched(
+                        &mut blocks,
+                        &image,
+                        super::super::Take::Prefix,
+                        &mut |b, g| seek_block::<(), B, 64>(b, start, u64::MAX, 7, g),
+                    );
+                    let head = |h: &super::Head<64>| (key_of(h).to_vec(), h.seq, h.off, h.next);
+                    assert_eq!(
+                        got.unwrap().1.as_ref().map(head),
+                        want.unwrap().1.as_ref().map(head),
+                        "seed {seed} start {start:?}"
+                    );
+                    seeks += 1;
+                    let cur = blocks.current();
+                    assert_eq!(cur.id, Some(7));
+                    grains_hold(cur, &logical);
+                    if cur.valid == super::full::<B>() {
+                        continue;
+                    }
+                    entered += 1;
+                    let lo = usize::from(cur.resume.lo);
+                    assert!(lo > 0, "seed {seed}: a decode from the start stopped short");
+                    assert_eq!(
+                        usize::from(cur.resume.dp),
+                        body_end,
+                        "seed {seed} start {start:?}: the decode stopped short of the end"
+                    );
+                    assert_eq!(cur.valid, super::super::grains_in::<B>(lo, body_end));
+                }
+            }
+            assert!(seeks > 500, "{seeks} seeks");
+            assert!(
+                entered * 3 > seeks,
+                "{entered} of {seeks} seeks began past chunk 0"
+            );
+        }
+
+        /// A device read is inflated whole unless a forward scan's parse
+        /// reads a compressed block with entry points: a load other than
+        /// a forward scan's, a block under 8 KiB (no table), and a raw
+        /// block each leave the buffer whole. (ADR-0044: the firmware's
+        /// 4 KiB blocks read as before it.)
+        #[test]
+        fn a_device_read_is_whole_but_for_a_seek_into_a_block_with_a_table() {
+            use super::super::Take;
+            fn whole_after<const B: usize>(image: &[u8; B], take: Take, start: &[u8]) -> bool {
+                let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                fetched(&mut blocks, image, take, &mut |b, g| {
+                    seek_block::<(), B, 64>(b, start, u64::MAX, 7, g)
+                })
+                .unwrap();
+                blocks.current().valid == super::full::<B>()
+            }
+            let (mut tried, mut partial) = (0, 0);
+            for seed in 1..30 {
+                if let Some((logical, image)) = chunked_block::<16_384>(seed) {
+                    let starts = starts_of(&logical);
+                    let last = &starts[starts.len() - 1];
+                    if !whole_after(&image, Take::Prefix, last) {
+                        partial += 1;
+                    }
+                    for take in [Take::Ranged, Take::Whole] {
+                        assert!(whole_after(&image, take, last), "seed {seed}");
+                    }
+                    // A raw block: the logical bytes, flag clear.
+                    assert!(whole_after(&logical, Take::Prefix, last));
+                    tried += 1;
+                }
+                let mut rng = Rng(seed);
+                let every = 1 + rng.below(4);
+                let es: std::vec::Vec<Entry> = entries::<4096>(&mut rng, every);
+                let logical: [u8; 4096] = block::<4096>(&es, every);
+                if let Some(image) = chunked(|| compressed::<4096>(&logical)) {
+                    let starts = starts_of(&logical);
+                    assert!(whole_after(&image, Take::Prefix, &starts[starts.len() - 1]));
+                }
+            }
+            assert!(tried > 10, "{tried}");
+            assert!(
+                partial * 4 > tried * 3,
+                "{partial} of {tried} seeks decoded part way"
             );
         }
 
