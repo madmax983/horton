@@ -66,6 +66,11 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   ADR-0042, issue #62). The host reads the acknowledged prefix at a
   snapshot watermark, and frees the slot, without `into_db`. `db` lends
   a shared `&Db`.
+- **`SweepOutcome::Fenced { ticket }`** (`multiwriter`, ADR-0043, issue
+  #64). `sweep` names the ticket it fences. The host proves the writer
+  is dead, then calls `Ring::force_release_slot(ticket)` to free the
+  slot. `Idle` now means the sweep did nothing. A host that matches
+  `SweepOutcome` without a wildcard must add the arm.
 - **`sstable::index_tail`** (ADR-0034): the bytes of trailer an index
   block of `n` entries ends with, `2 + 2⌈n/16⌉`, for sizing a table's
   index.
