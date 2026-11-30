@@ -54,6 +54,7 @@ history keeps it); its §9 milestone log now lives in
 | [0040](0040-entry-points-in-compressed-blocks.md) | A compressed data block of 8 to 64 KiB lists points its stream may be decoded from, cut at restarts about 2 KiB apart; a cached point read or seek decodes only the chunk it needs; every whole decode checks the table; no magic bump |
 | [0041](0041-diff-retries-keep-their-entries.md) | A `Diff` retry with larger buffers uses `Diff::with_buffers`, which copies the entry that each side holds; a new `Diff` over used sources loses that entry |
 | [0042](0042-drainer-reads-and-releases-snapshots.md) | The `multiwriter` drainer lends its `Db` for reads (`Drainer::db`) and frees a snapshot slot (`Drainer::release_snapshot`); a host reads the acknowledged prefix without `into_db`, which drops the pending tickets |
+| [0043](0043-sweep-names-the-fenced-ticket.md) | `Drainer::sweep` returns `SweepOutcome::Fenced { ticket }` when it fences a dead writer, so the host can call `force_release_slot` and free the slot |
 
 ## Adding a record
 

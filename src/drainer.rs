@@ -64,6 +64,16 @@
 //!   completed. It does not call `resume` after this: the failed writes
 //!   then complete.
 //!
+//! # Fenced tickets
+//!
+//! A writer can die after it claims a ticket. When the stall budget
+//! runs out, `sweep` fences the ticket and returns
+//! [`SweepOutcome::Fenced`]. The slot stays fenced until the writer
+//! releases it, or the host proves the writer is dead and calls
+//! [`Ring::force_release_slot`](crate::ring::Ring::force_release_slot)
+//! with that ticket. Each fence that nobody releases removes one slot
+//! from the ring for good (ADR-0043).
+//!
 //! To continue on the same ring and `durable`, keep the drainer. To
 //! read, borrow the `Db` with [`Drainer::db`].
 //! [`Drainer::into_db`] drops the pending tickets. A new drainer does
@@ -408,9 +418,24 @@ pub enum SweepOutcome {
         /// fenced/skipped tickets, which resolve without a WAL record).
         tickets: usize,
     },
-    /// The ring held no published tickets. The drainer may have fenced a
-    /// stalled cursor ticket; re-poll to make progress.
+    /// The sweep did nothing. The ring held no published tickets, or the
+    /// drainer is poisoned (see [`Drainer::resume`]). The sweep fenced no
+    /// ticket.
     Idle,
+    /// The ring held no published tickets. The stall budget ran out, and
+    /// the drainer fenced the claimed ticket at the cursor. The ticket
+    /// is dead: `durable` moved past it, and it has no WAL record.
+    ///
+    /// The slot stays fenced until the writer releases it, or the host
+    /// proves the writer is dead and calls
+    /// [`Ring::force_release_slot`](crate::ring::Ring::force_release_slot)
+    /// with `ticket`. Each fence that is not released keeps one ring slot
+    /// for good (SPEC §6). If the writer was only slow, it releases the
+    /// slot itself, and `force_release_slot` then returns `Stale`.
+    Fenced {
+        /// The fenced ticket.
+        ticket: u32,
+    },
     /// The `Db` refused the batch with an error that a flush answers:
     /// `TableFull` or `ArenaFull` (the memtable is full), or `WalFull`
     /// (the WAL region is full). The pending tickets stay in the
@@ -813,8 +838,8 @@ impl<
     /// prefix: WAL-bearing, fenced, and skipped tickets alike. The other
     /// tickets stay pending (ADR-0038). When the ring holds nothing
     /// published, the stall budget counts up and the drainer fences the
-    /// cursor; a fence that wins returns [`SweepOutcome::Idle`] so the
-    /// host re-polls.
+    /// cursor; a fence that wins returns [`SweepOutcome::Fenced`] with
+    /// the ticket, so the host can free its slot.
     ///
     /// # Errors
     ///
@@ -877,6 +902,7 @@ impl<
                     // is safe: there is no batch whose flush could be
                     // reordered after this.
                     self.advance_durable(t);
+                    return Ok(SweepOutcome::Fenced { ticket: t });
                 }
             }
             return Ok(SweepOutcome::Idle);

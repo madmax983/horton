@@ -167,7 +167,7 @@ macro_rules! model_run {
                             reached.stalls += 1;
                             flush(d, c, reached);
                         }
-                        SweepOutcome::Idle => return writes,
+                        SweepOutcome::Idle | SweepOutcome::Fenced { .. } => return writes,
                     }
                 }
                 panic!("the sweeps did not settle");
