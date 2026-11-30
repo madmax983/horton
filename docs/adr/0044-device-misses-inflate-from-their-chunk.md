@@ -78,7 +78,7 @@ KiB with eight, with and without a scan pool):
 
 - **A short decode, the rest through the cache** (as a cache lend
   keeps it). The best seek of one entry: −8.6% in instructions against
-  −3.7%. But it added device reads: +4.1% per seek at a page of ten on
+  −3.5%. But it added device reads: +4.1% per seek at a page of ten on
   the host, +2.7% at a hundred, and up to +9.2% on the 4 KiB firmware
   store with a pool. The extra reads were not re-reads of the block.
   Each lend that went on with the decode marked the block used in the
@@ -108,11 +108,13 @@ KiB with eight, with and without a scan pool):
 ## Consequences
 
 - **Speed** (`docs/THROUGHPUT.md`, step 28). Host store, 1 M keys, one
-  reader, instructions per seek over the full key range: −3.7% for a
-  page of 1 (199,764 to 192,407), −2.8% for 10, −0.6% for 100. The
+  reader, instructions per seek over the full key range: −3.5% for a
+  page of 1 (199,764 to 192,684), −2.6% for 10, −0.5% for 100. The
   inflate falls from 20,400 instructions to 10,700, and the decode
-  from the chunk and the head search add about 3,000. Cached seeks,
-  point reads and reverse scans are level (+0.03%, 0, +0.01%). Device
+  from the chunk and the head search add about 3,000. Cached seeks
+  are level (+0.05% to +0.09%: a cached decode that runs to the end
+  now checks the heads, about 500 instructions at a page of 100), and
+  point reads and reverse scans too (0, +0.01%). Device
   reads, cache hits and misses per op are the same as before, to three
   decimals, in every workload.
 - **Firmware.** No change. Its 4 KiB blocks carry no table, so they

@@ -55,7 +55,7 @@ faster, a cached seek 11% to 17% fewer and 7% to 36% faster. Last, a
 seek that reads such a block from the device came to decode it from
 the chunk it lands in
 ([step 28](#then-a-seeks-device-read-that-inflates-from-its-chunk)):
-3.7% fewer instructions for a page of one over the full key range, with
+3.5% fewer instructions for a page of one over the full key range, with
 not one device read more.
 
 The table was measured again after step 20, with RocksDB run beside it
@@ -1632,10 +1632,12 @@ Instructions per op (callgrind, one reader, a second pass; 20 K seeks,
 
 | workload | before | after | |
 |---|---:|---:|---:|
-| `seekrandom` full, a page of 1 | 199,764 | 192,407 | −3.7% |
-| `seekrandom` full, a page of 10 | 250,531 | 243,613 | −2.8% |
-| `seekrandom` full, a page of 100 | 810,817 | 806,264 | −0.6% |
-| `seekrandom` hot, a page of 1 | 108,716 | 108,749 | +0.03% |
+| `seekrandom` full, a page of 1 | 199,764 | 192,684 | −3.5% |
+| `seekrandom` full, a page of 10 | 250,531 | 243,896 | −2.6% |
+| `seekrandom` full, a page of 100 | 810,817 | 806,589 | −0.5% |
+| `seekrandom` hot, a page of 1 | 108,716 | 108,771 | +0.05% |
+| `seekrandom` hot, a page of 10 | 166,664 | 166,807 | +0.09% |
+| `seekrandom` hot, a page of 100 | 742,916 | 743,606 | +0.09% |
 | `readrandom` full | 62,502 | 62,502 | 0 |
 | `readreverse` | 7,022 | 7,023 | +0.01% |
 
@@ -1644,7 +1646,11 @@ and after in every row, to three decimals (0.885, 0.946 and 1.584
 reads per seek on the full range). The inflate of a page-of-one seek
 falls from 20,400 instructions to 10,700, and the decode from the chunk
 and the search of the heads add about 3,000. A seek that lands in a
-block's first chunk still decodes all of it.
+block's first chunk still decodes all of it. A decode begun past a
+block's first chunk that runs to its end checks the block's heads
+against its restarts (review: a head a writer moved onto a parseable
+entry sent such a seek past keys), for about 500 instructions at a
+cached page of 100.
 
 On firmware-shaped stores (a test outside the tree: 4 KiB blocks with a
 two-block cache, 16 KiB with eight, scan pools of 0 and 4, pages of 1,
@@ -1759,7 +1765,7 @@ Measured or scoped while doing this, and left:
   a block with entry points from the device decodes from its chunk to
   the block's end, and no later step needs more. Decoding only a step
   past the head, as a cached seek does, measured −8.6% at a page of one
-  against step 28's −3.7%, but its later steps went on through the
+  against step 28's −3.5%, but its later steps went on through the
   cache's copy, and device reads per seek rose by up to 4% on the host
   and 9% on a 4 KiB firmware store with a pool (ADR-0044). Keeping the
   read scratch's image and going on from it added no reads and measured

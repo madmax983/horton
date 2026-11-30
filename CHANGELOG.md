@@ -216,8 +216,8 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   device read is added. Every other device read inflates whole as
   before, and the firmware's 4 KiB blocks, which carry no table, do not
   change. In the host store at 1 M keys a seek over the full key range
-  takes 3.7% fewer instructions for a page of one, 2.8% for ten and
-  0.6% for a hundred (docs/THROUGHPUT.md, step 28), with the same
+  takes 3.5% fewer instructions for a page of one, 2.6% for ten and
+  0.5% for a hundred (docs/THROUGHPUT.md, step 28), with the same
   device reads, cache hits and misses per seek. No future on the
   ESP32-S3 profile grows. The decode checks every entry point it
   reaches and, at the block's end, every head against the restarts, so
