@@ -461,31 +461,54 @@ pub(crate) fn decompress_points(
 /// checks; a writer makes them on the table it is about to write
 /// (ADR-0040), where no buffer is free to decode into.
 pub(crate) fn points_hold(src: &[u8], len: usize, points: &[(usize, usize)]) -> bool {
+    walk_points(src, len, points.len(), |i| points[i]).is_some()
+}
+
+/// Whether the stream `src`, walked by its token headers from its start,
+/// reaches output offset `t` at a token's start, stream offset `s`, with
+/// the first `n` points (`point(i)`, ascending, all below `t`) holding on
+/// the way as [`points_hold`] checks them: the checks a whole decode
+/// makes of the stream below an entry point, for a decode that begins
+/// there and skips it (ADR-0044). Decodes nothing.
+pub(crate) fn points_reach(
+    src: &[u8],
+    (s, t): (usize, usize),
+    n: usize,
+    point: impl Fn(usize) -> (usize, usize),
+) -> bool {
+    walk_points(src, t, n, point) == Some(s)
+}
+
+/// [`points_hold`]'s walk over `src` until output offset `len`, with
+/// points `point(0..n)`: the stream offset it stops at, or `None` when a
+/// point or a token does not hold.
+fn walk_points(
+    src: &[u8],
+    len: usize,
+    n: usize,
+    point: impl Fn(usize) -> (usize, usize),
+) -> Option<usize> {
     let (mut sp, mut dp, mut floor, mut next) = (0usize, 0usize, 0usize, 0usize);
     while dp < len {
-        if let Some(&(s, t)) = points.get(next)
-            && dp >= t
-        {
-            if dp != t || sp != s {
-                return false;
+        if next < n {
+            let (s, t) = point(next);
+            if dp >= t {
+                if dp != t || sp != s {
+                    return None;
+                }
+                floor = t;
+                next += 1;
+                continue;
             }
-            floor = t;
-            next += 1;
-            continue;
         }
-        let Some(&tag) = src.get(sp) else {
-            return false;
-        };
+        let &tag = src.get(sp)?;
         sp += 1;
         let mut lit = usize::from(tag >> 4);
         if lit == 15 {
-            let Ok(n) = read_ext(src, &mut sp) else {
-                return false;
-            };
-            lit = lit.saturating_add(n);
+            lit = lit.saturating_add(read_ext(src, &mut sp).ok()?);
         }
         if lit > len - dp || sp.saturating_add(lit) > src.len() {
-            return false;
+            return None;
         }
         sp += lit;
         dp += lit;
@@ -494,23 +517,18 @@ pub(crate) fn points_hold(src: &[u8], len: usize, points: &[(usize, usize)]) -> 
         }
         let mut m = usize::from(tag & 0x0F);
         if m == 15 {
-            let Ok(n) = read_ext(src, &mut sp) else {
-                return false;
-            };
-            m = m.saturating_add(n);
+            m = m.saturating_add(read_ext(src, &mut sp).ok()?);
         }
         let m = m.saturating_add(MIN_MATCH);
-        let (Some(&lo), Some(&hi)) = (src.get(sp), src.get(sp + 1)) else {
-            return false;
-        };
+        let (&lo, &hi) = (src.get(sp)?, src.get(sp + 1)?);
         sp += 2;
         let offset = usize::from(lo) | (usize::from(hi) << 8);
         if offset == 0 || offset > dp - floor || m > len - dp {
-            return false;
+            return None;
         }
         dp += m;
     }
-    next == points.len() && dp == len
+    (next == n && dp == len).then_some(sp)
 }
 
 /// A decode that can stop part way and go on later: [`decompress`] in
@@ -845,6 +863,7 @@ mod tests {
     //! exactly what [`decompress`] does over the whole (ADR-0039).
     use super::{
         CompressScratch, DecompressError, Inflate, decompress, decompress_points, points_hold,
+        points_reach,
     };
     extern crate std;
     use std::boxed::Box;
@@ -1330,5 +1349,75 @@ mod tests {
                 "seed {seed}"
             );
         }
+    }
+
+    /// The walk to a point (ADR-0044) agrees with a checked decode of the
+    /// stream below it: it holds exactly where a decode from the start,
+    /// checking each point below on the way, ends at that point's output
+    /// offset with that point's stream offset. Over clean chunked streams
+    /// it holds at every point; streams and points are then damaged.
+    #[test]
+    fn the_walk_to_a_point_agrees_with_the_decoder_below_it() {
+        let (mut reached, mut refused) = (0, 0);
+        for seed in 1..600u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let block = compressible(&mut rng, 4092);
+            let mut cs = Box::new(CompressScratch::<4096>::new());
+            let bounds = bounds_every(4092, 300 + rng.below(600));
+            let mut points = std::vec![(0usize, 0usize); bounds.len()];
+            let Some(n) = cs.compress_chunked(&block, &bounds, &mut points, 0) else {
+                continue;
+            };
+            let mut stream = cs.compressed()[..n].to_vec();
+            let clean = seed % 3 == 0;
+            if !clean {
+                for _ in 0..rng.below(3) {
+                    let at = rng.below(stream.len());
+                    stream[at] = u8::try_from(rng.below(256)).unwrap();
+                }
+                if !points.is_empty() {
+                    let i = rng.below(points.len());
+                    let d = rng.below(9).wrapping_sub(4);
+                    if rng.below(2) == 0 {
+                        points[i].0 = points[i].0.wrapping_add(d);
+                    } else {
+                        points[i].1 = points[i].1.wrapping_add(d);
+                    }
+                }
+            }
+            for k in 0..points.len() {
+                let (s, t) = points[k];
+                if t > 4092 {
+                    continue;
+                }
+                let mut out = std::vec![0u8; 4092];
+                let mut inflate = Inflate::new();
+                let mut ok = true;
+                for &(ps, pt) in &points[..k] {
+                    ok = inflate.run(&stream, &mut out, pt).is_ok()
+                        && inflate.dp == pt
+                        && inflate.sp == ps;
+                    if !ok {
+                        break;
+                    }
+                    inflate.enter();
+                }
+                let want = ok
+                    && inflate.run(&stream, &mut out, t).is_ok()
+                    && inflate.dp == t
+                    && inflate.sp == s;
+                let got = points_reach(&stream, (s, t), k, |i| points[i]);
+                assert_eq!(got, want, "seed {seed} point {k}");
+                if clean {
+                    assert!(got, "seed {seed}: a clean stream's point {k}");
+                }
+                if got {
+                    reached += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert!(reached > 500 && refused > 100, "{reached} {refused}");
     }
 }

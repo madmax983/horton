@@ -1059,9 +1059,12 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
     /// had dropped the cold copy or the lends kept it at others' cost.
     ///
     /// The decode checks every entry point it reaches and, at the end,
-    /// that the heads are restarts ([`heads_hold`]); only the points below
-    /// its chunk, which steer the search's probes, go unchecked, and a
-    /// probe misled by one sends the search lower, never past the key.
+    /// that the heads are restarts ([`heads_hold`]); the stream below its
+    /// chunk is walked by its token headers, decoding nothing, and every
+    /// point there checked
+    /// ([`points_reach`](crate::compress::points_reach)). So the table is
+    /// checked as a whole inflate checks it, and a table that one would
+    /// refuse is refused here: `CorruptBlock`, through the whole path.
     ///
     /// `None` when the block is raw, carries no table (every block under
     /// 8 KiB), cannot keep a decode, kept nothing, or did not settle; the
@@ -1102,6 +1105,23 @@ impl<'d, const BLOCK: usize> Blocks<'d, BLOCK> {
         // device again (review of ADR-0044).
         if valid == 0 {
             return None;
+        }
+        // A decode begun at chunk `c`'s point skipped the stream below it.
+        // The CRC vouched for that stream, so its token headers are walked
+        // to the point, and every point below it is checked as a whole
+        // decode checks it; the decode checked those above, and the heads
+        // (review of ADR-0044: a point moved into a literal run decoded
+        // fake entries, then fell back into step with the stream).
+        if resume.lo > 0 {
+            let c = usize::from(chunk_at(table, resume.lo)?);
+            let point = |i: usize| {
+                let (s, t, _) = point_at(table, i);
+                (s, t)
+            };
+            let stream = raw.get(..clen)?;
+            if c == 0 || !crate::compress::points_reach(stream, point(c - 1), c - 1, point) {
+                return None;
+            }
         }
         self.loaded(bid, valid);
         self.split().1.resume = resume;
@@ -6550,6 +6570,128 @@ mod tests {
             assert!(
                 partial * 4 > tried * 3,
                 "{partial} of {tried} seeks decoded part way"
+            );
+        }
+
+        /// A point a writer moved into a value whose bytes parse as tokens,
+        /// under a valid CRC: the decode begun there makes fake entries,
+        /// then falls back into step with the stream, and every point above
+        /// it and every head holds. A seek read from the device says what a
+        /// whole inflate says, `CorruptBlock`, never a fake entry. (Review
+        /// round 2 of ADR-0044: 88 of 1,827 such blocks answered with a
+        /// fake; the stream below the decode's point is now walked by its
+        /// token headers.)
+        #[test]
+        fn a_device_read_seek_refuses_a_point_moved_into_a_literal_run() {
+            const B: usize = 16_384;
+            let body_end = B - CRC_LEN;
+            let (mut tried, mut refused) = (0usize, 0usize);
+            for e in (5..196usize).step_by(3) {
+                let mut rng = Rng(77 + e as u64);
+                let mut es: std::vec::Vec<Entry> = (0..200u32)
+                    .map(|i| {
+                        let v = (0..60).map(|_| rng.below(256) as u8).collect();
+                        (std::format!("k{i:04}").into_bytes(), 9, 1, v, 0)
+                    })
+                    .collect();
+                let start = es[e + 2].0.clone();
+                // Entries are 78 bytes; entry e's value starts 18 bytes in,
+                // and the decode is to begin at entry e - 1.
+                let (e0, r0) = (78 * e, 78 * (e - 1));
+                // tok1: 40 literals (fake entries A, key "a!", and B, key
+                // `start`, value "BAD", then a zero) and a match of offset 1
+                // that fills to 10 bytes into the value.
+                let mut fake = std::vec::Vec::new();
+                // Distinct sequence numbers: the encoder must find no match
+                // inside the fake, so that tok1 lies in the stream as is.
+                for (k, seq, val) in [
+                    (&b"a!"[..], 0x1d2c_3b4a_5968_7706u64, b"xyz"),
+                    (&start[..], 0x2e3d_4c5b_6a79_8817, b"BAD"),
+                ] {
+                    fake.extend_from_slice(&u16::try_from(k.len()).unwrap().to_le_bytes());
+                    fake.extend_from_slice(&3u16.to_le_bytes());
+                    fake.extend_from_slice(&seq.to_le_bytes());
+                    fake.push(1);
+                    fake.extend_from_slice(k);
+                    fake.extend_from_slice(val);
+                }
+                fake.push(0);
+                let mut tok1 = std::vec![0xFFu8, u8::try_from(fake.len() - 15).unwrap()];
+                tok1.extend_from_slice(&fake);
+                tok1.push(u8::try_from(e0 + 18 + 10 - r0 - 19).unwrap());
+                tok1.extend_from_slice(&[1, 0]);
+                let tail = 60 - 4 - tok1.len() - 1;
+                for nib in 0..16u8 {
+                    // tok3's tag: the rest of the value as literals, then the
+                    // stream's own next match.
+                    let mut v: std::vec::Vec<u8> = (0..4).map(|_| rng.below(256) as u8).collect();
+                    v.extend_from_slice(&tok1);
+                    v.push((u8::try_from(tail).unwrap() << 4) | nib);
+                    v.extend((0..tail).map(|_| rng.below(256) as u8));
+                    es[e].3 = v;
+                    let logical: [u8; B] = block::<B>(&es, 1);
+                    let Some(image) = chunked(|| compressed::<B>(&logical)) else {
+                        continue;
+                    };
+                    let clen = usize::from(
+                        u16::from_le_bytes([image[body_end - 2], image[body_end - 1]]) & 0x7FFF,
+                    );
+                    let Some(table) = crate::points::point_table(&image[..body_end], clen) else {
+                        continue;
+                    };
+                    let n = table.len() / 6;
+                    let Some(sp) = image[..clen]
+                        .windows(tok1.len())
+                        .position(|w| w == &tok1[..])
+                    else {
+                        continue;
+                    };
+                    // The point of the chunk that holds entry e - 1, moved to
+                    // tok1, at entry e - 1's offset.
+                    let Some(i) = (0..n).rposition(|i| crate::points::point_at(table, i).2 <= r0)
+                    else {
+                        continue;
+                    };
+                    let mut wrong = *image;
+                    let at = body_end - 4 - table.len() + 6 * i;
+                    for (k, v) in [sp, r0, r0].into_iter().enumerate() {
+                        wrong[at + 2 * k..at + 2 * k + 2]
+                            .copy_from_slice(&u16::try_from(v).unwrap().to_le_bytes());
+                    }
+                    if crate::points::point_table(&wrong[..body_end], clen).is_none() {
+                        continue;
+                    }
+                    tried += 1;
+                    let mut out = Box::new([0u8; B]);
+                    let whole = crate::sstable::inflate_data_block::<(), B>(&wrong, &mut out, 7);
+                    let mut blocks = Blocks::<B>::over(Held::Own(BlockBufs::new()));
+                    let got = fetched(
+                        &mut blocks,
+                        &wrong,
+                        super::super::Take::Prefix,
+                        &mut |b, g| seek_block::<(), B, 64>(b, &start, u64::MAX, 7, g),
+                    );
+                    if whole.is_err() {
+                        refused += 1;
+                        assert!(
+                            matches!(got, Err(crate::Error::CorruptBlock { id: 7 })),
+                            "e {e} nib {nib}: a whole inflate refuses the block, a device read's \
+                             seek answered"
+                        );
+                    } else {
+                        let want: R<(usize, Option<super::Head<64>>)> =
+                            seek_block::<(), B, 64>(&logical, &start, u64::MAX, 7, &mut Gate::Open);
+                        let head = |h: &super::Head<64>| (key_of(h).to_vec(), h.seq, h.off);
+                        assert_eq!(
+                            got.unwrap().1.as_ref().map(head),
+                            want.unwrap().1.as_ref().map(head)
+                        );
+                    }
+                }
+            }
+            assert!(
+                tried > 300 && refused > 300,
+                "{tried} blocks, {refused} refused"
             );
         }
 
