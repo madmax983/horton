@@ -3186,10 +3186,12 @@ async fn fetch_block<D: BlockDevice, const BLOCK: usize>(
     Ok(())
 }
 
-/// The funnel for whole data-block reads from the device, shared by
-/// both scan directions and compaction (a point lookup has its own,
-/// `lookup_data_block`, which inflates only as far as its answer:
-/// ADR-0027): reads block `block_id`, verifies its CRC, and leaves the
+/// A whole data-block read from the device, for compaction and for a
+/// scan buffer completed (`scan::Blocks::complete`); a scan's other
+/// device reads take [`read_data_image`] and decode it themselves
+/// (ADR-0044), and a point lookup has its own, `lookup_data_block`, which
+/// inflates only as far as its answer (ADR-0027). Reads block
+/// `block_id`, verifies its CRC, and leaves the
 /// logical block in `logical`, inflated when its compression flag is set
 /// and copied as stored otherwise. `raw` is scratch, dead on return.
 ///
@@ -3199,9 +3201,7 @@ async fn fetch_block<D: BlockDevice, const BLOCK: usize>(
 /// displace the point-read hot set. A caller that has just asked the
 /// cache for the block and missed (`missed`) goes straight to the
 /// device, so one block read is one lookup and
-/// [`CacheStats`](crate::CacheStats) counts it once. A scan whose cache
-/// lends its images reads them in place instead and comes here only on a
-/// miss (`scan::Blocks`, ADR-0035).
+/// [`CacheStats`](crate::CacheStats) counts it once.
 ///
 /// A committed table's blocks were durable before the manifest made them
 /// visible, so a bad CRC is media corruption, never a torn write: it is
@@ -3221,6 +3221,8 @@ pub(crate) async fn read_data_block<D: BlockDevice, const BLOCK: usize>(
     logical: &mut [u8; BLOCK],
     missed: bool,
 ) -> Result<(), Error<D::Error>> {
+    // Not through `read_data_image`: one more future level costs every
+    // future that holds this one (ESP32-S3 profile, `tests/profile.rs`).
     if missed {
         fetch_block(device, cache, table_id, block_id, raw, false).await?;
     } else {
@@ -3230,6 +3232,32 @@ pub(crate) async fn read_data_block<D: BlockDevice, const BLOCK: usize>(
         logical.copy_from_slice(raw);
     }
     Ok(())
+}
+
+/// The read half of [`read_data_block`]: leaves data block `block_id`'s
+/// physical image in `raw`, its CRC checked, read and cached as
+/// `read_data_block` reads and caches it. Every scan miss to the device
+/// reads here (`scan::Blocks::load_with`, which comes here only when the
+/// cache does not lend the block, ADR-0035) and decodes the image itself:
+/// whole, or from a chunk for a forward seek (ADR-0044).
+///
+/// # Errors
+///
+/// As [`read_data_block`]: [`Error::CorruptBlock`] on a bad CRC,
+/// [`Error::Device`] on I/O failure.
+pub(crate) async fn read_data_image<D: BlockDevice, const BLOCK: usize>(
+    device: &D,
+    cache: Option<&dyn CachePort<BLOCK>>,
+    table_id: u32,
+    block_id: u64,
+    raw: &mut [u8; BLOCK],
+    missed: bool,
+) -> Result<(), Error<D::Error>> {
+    if missed {
+        fetch_block(device, cache, table_id, block_id, raw, false).await
+    } else {
+        read_block_verified(device, cache, table_id, block_id, raw, false).await
+    }
 }
 
 /// Runs `search` over the body of index block `block_id`'s verified

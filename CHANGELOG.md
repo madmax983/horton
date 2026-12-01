@@ -213,6 +213,25 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
 
 ### Changed
 
+- **A seek's device read inflates from the chunk it lands in**
+  (ADR-0044). A forward seek that reads a compressed block with entry
+  points from the device, a cache miss, searches its heads and decodes
+  from the chunk it lands in to the block's end, where it inflated the
+  whole block before. Nothing is left for a later step to fetch, so no
+  device read is added. Every other scan or compaction read from the
+  device inflates whole as before (a point read already decoded only
+  its key's chunk), and the firmware's 4 KiB blocks, which carry no
+  table, do not change. In the host store at 1 M keys a seek over the full key range
+  takes 3.5% fewer instructions for a page of one, 2.6% for ten and
+  0.5% for a hundred (docs/THROUGHPUT.md, step 28; level in wall
+  clock, within the noise), with the same
+  device reads, cache hits and misses per seek. No future on the
+  ESP32-S3 profile grows. Such a seek's decode checks the entry points
+  it reaches and, at the block's end, every head against the restarts;
+  the points below its chunk it trusts, as a cached seek does
+  (ADR-0040), so a table a writer got wrong, which a device read
+  refused before, may now mislead it, as it may a cached one. A cached
+  seek's decode that runs to the block's end now checks the heads too.
 - **Compressed data blocks carry entry points** (ADR-0040). The writer
   cuts a compressed block's stream at a restart about every 2 KiB,
   forgets its window there, and lists the cuts in the block's zero

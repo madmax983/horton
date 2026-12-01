@@ -48,10 +48,15 @@ instructions a seek, and 8% to 12% faster at 1 M keys. And a seek came
 to inflate a compressed block only as far as it reads
 ([step 26](#then-a-seek-that-inflates-only-what-it-reads)): 9% fewer
 instructions for a page of one, level at ten, 3% more at a hundred.
-Last, a compressed block came to list points a decode may start at
+Then a compressed block came to list points a decode may start at
 ([step 27](#then-compressed-blocks-a-read-can-enter-part-way)): a
 cached point read takes 38% fewer instructions and is about 50%
-faster, a cached seek 11% to 17% fewer and 7% to 36% faster.
+faster, a cached seek 11% to 17% fewer and 7% to 36% faster. Last, a
+seek that reads such a block from the device came to decode it from
+the chunk it lands in
+([step 28](#then-a-seeks-device-read-that-inflates-from-its-chunk)):
+3.5% fewer instructions for a page of one over the full key range, with
+not one device read more.
 
 The table was measured again after step 20, with RocksDB run beside it
 on the same machine; it is the first of two runs.
@@ -1598,10 +1603,76 @@ the stream it decodes, a lever earlier steps left. A probe of
 a chunk's first entry costs about 300. A one-entry seek's inflate falls
 from 23,400 to 7,700 and its copies by 2,900; its search over the heads
 costs 1,400 more in the lend. On the full range most blocks come from
-the device, which inflates whole. Reverse scans and compaction decode
+the device. A point read decodes those from its chunk as well, but a
+seek inflated them whole (until step 28). Reverse scans and compaction decode
 whole and check the table as they go: +1.1% on `readreverse`. A store
 with no tables pays for the larger lend state and the lower bound its
 gate keeps.
+
+### Then: a seek's device read that inflates from its chunk
+
+Step 28 (ADR-0044). After step 27, a seek over the full key range at
+1 M keys still inflated a tenth of itself: most of its data blocks come
+from the device, and a block read from the device was inflated whole
+after its CRC, 20,400 instructions a seek. A point read already decoded
+such a block from its chunk.
+
+A seek that reads a block with entry points from the device now runs
+the head search and the decode a cache lend runs, over the CRC-checked
+image, from the chunk it lands in to the block's end. The cursor's later
+steps find the rest of the block in its buffer, so nothing more is read.
+That is the design's point: three prototypes were measured, and the two
+that decoded less added device reads or kept an unchecked image in RAM
+(ADR-0044, and [Levers not pulled](#levers-not-pulled)). Every other
+read a scan or compaction makes from the device inflates whole as
+before; the firmware's 4 KiB blocks carry no table and do not change.
+
+Instructions per op (callgrind, one reader, a second pass; 20 K seeks,
+100 K reads, scans read every key; the store with tables of step 27):
+
+| workload | before | after | |
+|---|---:|---:|---:|
+| `seekrandom` full, a page of 1 | 199,764 | 192,684 | −3.5% |
+| `seekrandom` full, a page of 10 | 250,531 | 243,896 | −2.6% |
+| `seekrandom` full, a page of 100 | 810,817 | 806,589 | −0.5% |
+| `seekrandom` hot, a page of 1 | 108,716 | 108,771 | +0.05% |
+| `seekrandom` hot, a page of 10 | 166,664 | 166,807 | +0.09% |
+| `seekrandom` hot, a page of 100 | 742,916 | 743,606 | +0.09% |
+| `readrandom` full | 62,502 | 62,502 | 0 |
+| `readreverse` | 7,022 | 7,023 | +0.01% |
+
+Device reads, cache hits and cache misses per op are the same before
+and after in every row, to three decimals (0.885, 0.946 and 1.584
+reads per seek on the full range). The inflate of a page-of-one seek
+falls from 20,400 instructions to 10,700, and the decode from the chunk
+and the search of the heads add about 3,000. A seek that lands in a
+block's first chunk still decodes all of it. A decode begun past a
+block's first chunk that runs to its end checks the block's heads
+against its restarts (review: a head a writer moved onto a parseable
+entry sent such a seek past keys), for about 500 instructions at a
+cached page of 100.
+
+Wall clock at 1 M keys, one reader, ops/s, medians of 6 interleaved
+pairs, each run from a fresh copy of the store; each run seeks twice,
+and both passes are shown. Runs of one build spread up to ±15% on this
+session's machine.
+
+| | before | after | |
+|---|---:|---:|---:|
+| `seekrandom` full, a page of 1 | 60.9 K / 58.6 K | 60.6 K / 61.4 K | −0.5%, +4.7% |
+| `seekrandom` full, a page of 10 | 47.7 K / 48.1 K | 48.5 K / 48.4 K | +1.6%, +0.7% |
+| `seekrandom` full, a page of 100 | 17.9 K / 17.2 K | 17.6 K / 16.8 K | −1.6%, −2.0% |
+| `seekrandom` hot, a page of 1 | 130.3 K / 129.2 K | 131.5 K / 133.3 K | +0.9%, +3.1% |
+
+Every row is level within the noise: a full-range seek also reads the
+device (a `pread` and a 16 KiB CRC for most of them), so 3.5% of its
+instructions is below what these runs can see.
+
+On firmware-shaped stores (a test outside the tree: 4 KiB blocks with a
+two-block cache, 16 KiB with eight, scan pools of 0 and 4, pages of 1,
+10 and 100, compression from level 0 and from level 2) device reads per
+seek and the answers are the same before and after in all 24 rows. No
+future on the ESP32-S3 profile grows; its peak stays 114,176 bytes.
 
 ## What the remaining gap is made of
 
@@ -1706,14 +1777,18 @@ Measured or scoped while doing this, and left:
 - **Entry points in 4 KiB blocks.** A block under 8 KiB holds one cut
   at most, and with one a point read measured 1.9% slower, not faster
   (ADR-0040). The firmware's blocks carry no table.
-- **Device misses inflated part way.** A block read from the device
-  is inflated whole after its CRC, and its table checked against the
-  decode. A point read could inflate only its key's chunk, and a seek
-  keep a partial decode, as a cache lend does since step 27. A seek's
-  step after would then go on through the cache's copy, which may not
-  hold the block. The full-range rows of step 27 are where it shows:
-  there most blocks come from the device. Step 26's design panel
-  measured −3.7% for seeks on the full range at a page of one.
+- **A seek's device miss kept short.** Since step 28 a seek that reads
+  a block with entry points from the device decodes from its chunk to
+  the block's end, and no later step needs more. Decoding only a step
+  past the head, as a cached seek does, measured −8.6% at a page of one
+  against step 28's −3.5%, but its later steps went on through the
+  cache's copy, and device reads per seek rose by up to 4% on the host
+  and 9% on a 4 KiB firmware store with a pool (ADR-0044). Keeping the
+  read scratch's image and going on from it added no reads and measured
+  −8.5%, but the image would sit in RAM unchecked across steps. Using
+  the scratch as one more cache slot is where most of that design's
+  firmware read savings came from, and it would work under a whole
+  inflate too: a lever of its own.
 - **Device misses straight into the scan's buffer.** A block a scan
   misses is read into scratch, checked, and then copied or inflated
   into the buffer. Reading a raw block into the buffer directly would
