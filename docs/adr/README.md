@@ -56,6 +56,7 @@ history keeps it); its §9 milestone log now lives in
 | [0042](0042-drainer-reads-and-releases-snapshots.md) | The `multiwriter` drainer lends its `Db` for reads (`Drainer::db`) and frees a snapshot slot (`Drainer::release_snapshot`); a host reads the acknowledged prefix without `into_db`, which drops the pending tickets |
 | [0043](0043-sweep-names-the-fenced-ticket.md) | `Drainer::sweep` returns `SweepOutcome::Fenced { ticket }` when it fences a dead writer, so the host can call `force_release_slot` and free the slot |
 | [0044](0044-device-misses-inflate-from-their-chunk.md) | A forward seek that reads a compressed block with entry points from the device decodes from the chunk it lands in to the block's end, so no later step needs the cache or the device; every other scan or compaction read from the device inflates whole; no device read added, firmware unchanged |
+| [0045](0045-blocks-over-64-kib-seal-before-a-u16-offset.md) | A data block seals before a restart would start past 64 KiB, and an index holds at most 64 KiB of entries, so `BLOCK` over 64 KiB flushes and compacts instead of wedging on `TableTooLarge` (issue #67); format unchanged |
 
 ## Adding a record
 

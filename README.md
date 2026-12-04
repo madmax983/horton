@@ -232,6 +232,11 @@ pub trait BlockDevice {
 }
 ```
 
+A `BLOCK` over 64 KiB works, but a table block uses only about its
+first 64 KiB, because offsets inside a block are `u16` (ADR-0045). A
+128 KiB block leaves up to half of each table block as padding, so for
+flash use, pick 64 KiB or less.
+
 `poll_flush` is a barrier. If your device has a write cache, it must
 drain it before returning `Ready(Ok(()))`; one that returns early loses
 the "durable when the call returns" guarantee without any error.

@@ -508,6 +508,15 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
 
 ### Fixed
 
+- **A `Db` with blocks over 64 KiB no longer wedges on
+  `TableTooLarge`** (ADR-0045, issue #67). The table writer filled a
+  data block past the last offset a `u16` restart can name, so a
+  flush of an ordinary memtable failed on every retry and reopen, and
+  the store stopped taking writes. It now seals the block before the
+  restart, and ends an index before 64 KiB of entries. Blocks of
+  64 KiB or less write the same tables as before; the format is
+  unchanged.
+
 - **A `Diff` retry with larger buffers keeps the held entries**
   (ADR-0041, issue #61). A new `Diff` over the same sources lost an
   entry that one side had read before the other side failed. The

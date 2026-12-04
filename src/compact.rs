@@ -847,7 +847,8 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         // Every seal adds one index entry of `18 + key` bytes, and at
         // most 2 to the index's trailer (`index_len` counts the trailer
         // as it stands).
-        let index_room = BLOCK.saturating_sub(sstable::CRC_LEN);
+        // The room stops where a `u16` stride offset does (ADR-0045).
+        let index_room = sstable::index_room::<BLOCK>();
         // `split_margin` is a handful of blocks: the narrowing is exact.
         #[allow(clippy::cast_possible_truncation)]
         let index_need = self.split_margin as usize * (18 + KEY_MAX + 2);
@@ -865,7 +866,7 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
     pub(crate) const fn key_run_blocks(n_snapshots: usize) -> u64 {
         let versions = 1 + n_snapshots;
         let entry = sstable::ENTRY_HEADER + KEY_MAX + VAL_MAX + 8;
-        let room = BLOCK.saturating_sub(sstable::MAX_DATA_TAIL);
+        let room = sstable::data_room::<BLOCK>();
         let seals = if room > entry {
             1 + versions * entry / (room - entry + 1)
         } else {
