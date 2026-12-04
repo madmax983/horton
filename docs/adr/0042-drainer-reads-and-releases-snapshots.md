@@ -1,6 +1,6 @@
 # ADR-0042: The drainer lends its `Db` for reads and releases snapshots
 
-Status: Accepted (unreleased, 2026-11-30)
+Status: Accepted (v0.20, 2026-11-30)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0028: Group commit across WAL blocks
 
-Status: Accepted (unreleased, 2026-11-24)
+Status: Accepted (v0.20, 2026-11-24)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0021: The manifest record describes a table in full; readers do not read footers
 
-Status: Accepted (unreleased, 2026-11-22)
+Status: Accepted (v0.20, 2026-11-22)
 
 ## Context
 

@@ -486,7 +486,9 @@ pub struct Drainer<
     pending_len: usize,
     /// Poll-count stall budget before the drainer fences the cursor.
     /// Horton owns no clock; the budget counts `sweep` polls that found
-    /// nothing published.
+    /// nothing published, idle sweeps of an empty ring included, so a
+    /// claim gets from 1 to `budget + 1` sweeps before a fence (issue
+    /// #74).
     stall_budget: u32,
     stall_polls: u32,
     /// Set on the first write error that a flush does not answer. The
@@ -570,7 +572,17 @@ impl<
         }
     }
 
-    /// Sets the poll-count stall budget (default 1024).
+    /// Sets the poll-count stall budget (default 1024): how many `sweep`
+    /// polls that find nothing published pass before the drainer fences
+    /// the ticket at its cursor.
+    ///
+    /// The count runs across idle sweeps too, and restarts only when a
+    /// sweep drains a ticket or the budget runs out. So a writer that claims after a
+    /// run of idle sweeps may be fenced on the first sweep after its
+    /// claim, though it is alive (issue #74). Its `Writer::put` re-claims
+    /// and no write is lost, but a [`SweepOutcome::Fenced`] does not
+    /// prove the writer died: prove that before
+    /// `Ring::force_release_slot`, and do not alert on `Fenced` alone.
     pub const fn set_stall_budget(&mut self, budget: u32) {
         self.stall_budget = budget;
     }

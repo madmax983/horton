@@ -1,6 +1,6 @@
 # ADR-0045: Blocks over 64 KiB seal before a `u16` offset overflows
 
-Status: Accepted (unreleased, 2026-12-04)
+Status: Accepted (v0.20, 2026-12-04)
 
 ## Context
 

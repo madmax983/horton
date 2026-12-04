@@ -11,7 +11,9 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
-The next release is 0.20.0. **The on-disk format changes** (manifest
+## [0.20.0] - 2026-12-04
+
+**The on-disk format changes** (manifest
 `hrtman11`, SSTable `hrtsst05`, WAL records with `SPAN` and `CONT`
 flags): v0.19 images, and archives exported by v0.19, are rejected, not
 misread. So are images and archives written by a build from before this
@@ -507,6 +509,15 @@ writes 1.7 to 2.6 times as fast as RocksDB given the same memory.
   return `Closed`.
 
 ### Fixed
+
+- **Docs: three gaps the QA sessions found.** The host store's
+  `range()` holds one of the eight snapshot slots until its iterator
+  drops, and can give `SnapshotLimit` (issue #76). `scan` with an empty
+  `end` bound, and `delete_range` with either bound empty, give
+  `EmptyKey` (issue #66). The drainer's stall count runs across idle
+  sweeps, so a live writer can be fenced on the first sweep after its
+  claim, and `SweepOutcome::Fenced` alone does not prove a writer died
+  (issue #74).
 
 - **A `Db` with blocks over 64 KiB no longer wedges on
   `TableTooLarge`** (ADR-0045, issue #67). The table writer filled a

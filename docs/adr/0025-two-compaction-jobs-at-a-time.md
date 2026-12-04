@@ -1,6 +1,6 @@
 # ADR-0025: Two compaction jobs at a time, a reserve for each, and level 0 first under pressure
 
-Status: Accepted (unreleased, 2026-11-22)
+Status: Accepted (v0.20, 2026-11-22)
 
 ## Context
 

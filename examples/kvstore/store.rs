@@ -214,7 +214,9 @@ pub enum StoreError {
         existing: bool,
     },
     /// A range starts after it ends (`start > end`, ADR-0033). Swap the
-    /// bounds. An empty range (`start == end`) is not an error.
+    /// bounds. An empty range (`start == end`) is not an error, except
+    /// `["", "")`: an empty `end` bound is [`Error::EmptyKey`], and so is
+    /// either bound of a `delete_range` (issue #66).
     InvertedRange,
     /// The store was closed (its [`Store`] was dropped), or a thread
     /// panicked while it held the engine.
@@ -1616,6 +1618,9 @@ impl Handle {
     /// Deletes every key in `[start, end)` with one range tombstone, like
     /// `RocksDB`'s `DeleteRange`.
     /// A range that starts after it ends gives [`StoreError::InvertedRange`].
+    /// Both bounds are checked as keys: an empty one gives
+    /// [`Error::EmptyKey`] (unlike [`scan`](Self::scan), whose empty
+    /// `start` means the first key).
     pub fn delete_range(&self, start: &[u8], end: &[u8]) -> Result<(), StoreError> {
         check_key(start)?;
         check_key(end)?;
@@ -1656,7 +1661,9 @@ impl Handle {
     /// Up to `limit` entries of `[start, end)` (an empty `start` is the
     /// first key, `end = None` the last), ascending or, with `reverse`,
     /// descending, as of `snapshot` (or now). A range that starts after
-    /// it ends gives [`StoreError::InvertedRange`].
+    /// it ends gives [`StoreError::InvertedRange`]. An empty `end`
+    /// (`Some(b"")`) gives [`Error::EmptyKey`]: pass `None` for "to the
+    /// last key".
     pub fn scan(
         &self,
         start: &[u8],
@@ -1687,6 +1694,11 @@ impl Handle {
     /// Iterates `[start, end)` in order (or in reverse) over a snapshot
     /// it takes now, fetching [`PAGE`] entries at a time. A range that
     /// starts after it ends gives [`StoreError::InvertedRange`].
+    ///
+    /// The iterator holds that snapshot, one of horton's eight snapshot
+    /// slots, until it is dropped (issue #76). With eight iterators and
+    /// snapshots live, `range` gives `Db(SnapshotLimit)`: drop an
+    /// iterator or a [`Snapshot`] first.
     pub fn range(
         &self,
         start: &[u8],

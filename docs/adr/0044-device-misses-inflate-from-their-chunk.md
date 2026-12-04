@@ -1,6 +1,6 @@
 # ADR-0044: A seek's device read inflates from the chunk it lands in
 
-Status: Accepted (unreleased, 2026-11-30)
+Status: Accepted (v0.20, 2026-11-30)
 
 ## Context
 

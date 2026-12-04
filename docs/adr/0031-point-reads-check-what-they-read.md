@@ -1,6 +1,6 @@
 # ADR-0031: A point read checks only the cached bytes it reads
 
-Status: Accepted (unreleased, 2026-11-25)
+Status: Accepted (v0.20, 2026-11-25)
 
 ## Context
 

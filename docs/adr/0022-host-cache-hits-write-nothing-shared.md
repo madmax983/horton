@@ -1,6 +1,6 @@
 # ADR-0022: The host store's cache: a hit takes no lock and writes nothing shared
 
-Status: Accepted (unreleased, 2026-11-22)
+Status: Accepted (v0.20, 2026-11-22)
 
 ## Context
 

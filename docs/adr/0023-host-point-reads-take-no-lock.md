@@ -1,6 +1,6 @@
 # ADR-0023: The host store's point reads: no queue, and no lock when the memtable cannot hold the key
 
-Status: Accepted (unreleased, 2026-11-22)
+Status: Accepted (v0.20, 2026-11-22)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0037: A scan can be built in a state its caller keeps
 
-Status: Accepted (unreleased, 2026-11-26)
+Status: Accepted (v0.20, 2026-11-26)
 
 ## Context
 
