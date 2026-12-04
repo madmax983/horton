@@ -140,10 +140,6 @@ What to design around:
 horton = "0.20"
 ```
 
-0.20 is not on crates.io yet (0.19 is, with an older on-disk format);
-until it is, depend on the repository:
-`horton = { git = "https://github.com/madmax983/horton" }`.
-
 Condensed from [`examples/quickstart.rs`](examples/quickstart.rs), which
 is complete and runs with `cargo run --example quickstart`. The example
 also defines `RamDisk`, a `BlockDevice` over a `Vec` of blocks, and a

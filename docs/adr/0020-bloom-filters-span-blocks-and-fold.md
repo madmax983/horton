@@ -1,6 +1,6 @@
 # ADR-0020: A bloom filter may span blocks, and is folded to fit its table
 
-Status: Accepted (unreleased, 2026-11-21)
+Status: Accepted (v0.20, 2026-11-21)
 
 ## Context
 

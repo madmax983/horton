@@ -1,6 +1,6 @@
 # ADR-0019: Detached scans, a lent block pool, and seeks that read what they reach
 
-Status: Accepted (unreleased, 2026-11-21)
+Status: Accepted (v0.20, 2026-11-21)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0041: A `Diff` retry with larger buffers keeps the held entries
 
-Status: Accepted (unreleased, 2026-11-30)
+Status: Accepted (v0.20, 2026-11-30)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0033: The host store refuses bad input before it writes
 
-Status: Accepted (unreleased, 2026-11-26)
+Status: Accepted (v0.20, 2026-11-26)
 
 ## Context
 

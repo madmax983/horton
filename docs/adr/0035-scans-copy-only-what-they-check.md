@@ -1,6 +1,6 @@
 # ADR-0035: A scan copies from a cached data block only what it checks
 
-Status: Accepted (unreleased, 2026-11-26)
+Status: Accepted (v0.20, 2026-11-26)
 
 ## Context
 

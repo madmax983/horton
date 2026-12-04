@@ -11,7 +11,9 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
-The next release is 0.20.0. **The on-disk format changes** (manifest
+## [0.20.0] - 2026-12-04
+
+**The on-disk format changes** (manifest
 `hrtman11`, SSTable `hrtsst05`, WAL records with `SPAN` and `CONT`
 flags): v0.19 images, and archives exported by v0.19, are rejected, not
 misread. So are images and archives written by a build from before this

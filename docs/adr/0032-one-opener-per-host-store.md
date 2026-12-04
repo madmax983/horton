@@ -1,6 +1,6 @@
 # ADR-0032: The host store has one opener at a time
 
-Status: Accepted (unreleased, 2026-11-26)
+Status: Accepted (v0.20, 2026-11-26)
 
 ## Context
 

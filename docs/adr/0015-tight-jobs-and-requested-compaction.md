@@ -1,6 +1,6 @@
 # ADR-0015: Tight jobs and requested compaction
 
-Status: Accepted (unreleased, 2026-10-10)
+Status: Accepted (v0.19, 2026-10-10)
 
 ## Context
 

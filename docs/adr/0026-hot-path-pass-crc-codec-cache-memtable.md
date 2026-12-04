@@ -1,6 +1,6 @@
 # ADR-0026: The hot path, measured again: CRC, codec, lent cache images, the memtable's sorted view
 
-Status: Accepted (unreleased, 2026-11-23)
+Status: Accepted (v0.20, 2026-11-23)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0043: `sweep` names the fenced ticket
 
-Status: Accepted (unreleased, 2026-11-30)
+Status: Accepted (v0.20, 2026-11-30)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0030: No compression in levels 0 and 1
 
-Status: Accepted (unreleased, 2026-11-25)
+Status: Accepted (v0.20, 2026-11-25)
 
 ## Context
 
