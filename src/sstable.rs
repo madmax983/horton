@@ -45,10 +45,14 @@
 //! bloom blocks are advisory — a bad bloom CRC just disables the filter
 //! for the keys whose bucket is in that block.
 //!
-//! Bounds: restart offsets are `u16`, so a data block effectively tops out
-//! at 64 KiB, and at most 2048 entries share one data block (restart offsets
-//! live in a fixed `[u16; 128]`). A table whose index would overflow one
-//! block fails cleanly with [`Error::TableTooLarge`].
+//! Bounds: restart offsets are `u16`, so a data block's last restart
+//! starts within its first 64 KiB: the writer seals a larger block before
+//! a restart would start past that, and the entries after its last
+//! restart may run on to the block's end (ADR-0045). At most 2048 entries
+//! share one data block (restart offsets live in a fixed `[u16; 128]`).
+//! An index block holds at most 64 KiB of entries, for the same reason. A
+//! table whose index would overflow that fails cleanly with
+//! [`Error::TableTooLarge`].
 
 use core::future::poll_fn;
 
@@ -176,6 +180,11 @@ fn entry_fits<const BLOCK: usize>(payload: usize, entries: u64, elen: usize) -> 
     if entries >= MAX_ENTRIES_PER_BLOCK {
         return false;
     }
+    // The entry would start a restart run: its offset must fit a `u16`
+    // (ADR-0045). Sealing here keeps blocks over 64 KiB writable.
+    if entries.is_multiple_of(RESTART_INTERVAL) && payload > RESTART_REACH {
+        return false;
+    }
     // Tail if the entry were added: ceil((entries+1)/16) restart offsets,
     // one u16 restart count, one u32 CRC.
     let new_r = entries / RESTART_INTERVAL + 1;
@@ -189,6 +198,38 @@ fn entry_fits<const BLOCK: usize>(payload: usize, entries: u64, elen: usize) -> 
 /// Largest restart tail a data block can carry: 128 restart offsets, the
 /// restart count, and the CRC.
 pub(crate) const MAX_DATA_TAIL: usize = 128 * 2 + 2 + CRC_LEN;
+
+/// Largest offset a restart (data block) or an index stride offset can
+/// name: they are `u16` (ADR-0045).
+const RESTART_REACH: usize = u16::MAX as usize;
+
+/// Payload bytes a data block is packed against: the block less its
+/// largest tail, and never past the last offset a restart can name, plus
+/// one. Greedy packing seals a block only once it holds more than this
+/// less one entry (a block sealed for its next restart holds more than
+/// [`RESTART_REACH`] bytes), so the block bounds use it (ADR-0045).
+#[must_use]
+pub(crate) const fn data_room<const BLOCK: usize>() -> usize {
+    let room = BLOCK.saturating_sub(MAX_DATA_TAIL);
+    if room > RESTART_REACH + 1 {
+        RESTART_REACH + 1
+    } else {
+        room
+    }
+}
+
+/// Bytes of index entries one index block may hold: the block less its
+/// CRC, and never more than a `u16` offset reaches past, so that every
+/// stride offset fits (ADR-0045).
+#[must_use]
+pub(crate) const fn index_room<const BLOCK: usize>() -> usize {
+    let room = BLOCK.saturating_sub(CRC_LEN);
+    if room > RESTART_REACH + 1 {
+        RESTART_REACH + 1
+    } else {
+        room
+    }
+}
 
 /// Upper bound on the blocks greedy packing uses for `n` entries of at
 /// most `emax` bytes each and `total` bytes overall, when a block holds at
@@ -233,13 +274,7 @@ pub(crate) const fn max_flush_data_blocks<const BLOCK: usize>(
     // 2048 entries per block: the conversion is exact.
     #[allow(clippy::cast_possible_truncation)]
     let per_block = MAX_ENTRIES_PER_BLOCK as usize;
-    packed_blocks_bound(
-        data_total,
-        cap,
-        emax,
-        BLOCK.saturating_sub(MAX_DATA_TAIL),
-        per_block,
-    )
+    packed_blocks_bound(data_total, cap, emax, data_room::<BLOCK>(), per_block)
 }
 
 /// Whether one index block holds `blocks` entries of keys up to
@@ -254,7 +289,7 @@ pub(crate) const fn index_holds<const BLOCK: usize>(blocks: u64, key_max: usize)
     }
     #[allow(clippy::cast_possible_truncation)]
     let n = blocks as usize;
-    n * (18 + key_max) + index_tail(n) <= room
+    n * (18 + key_max) + index_tail(n) <= room && n * (18 + key_max) <= index_room::<BLOCK>()
 }
 
 /// Upper bound on the blocks one flush can occupy: a full memtable
@@ -1865,7 +1900,10 @@ fn append_index<E, const BLOCK: usize>(
     let kl = u16::try_from(fk.len()).map_err(|_| Error::TableTooLarge)?;
     let elen = 2 + fk.len() + 8 + 8;
     let tail = index_tail(entries.checked_add(1).ok_or(Error::TableTooLarge)?);
-    if *index_len + elen + tail > BLOCK - CRC_LEN || u16::try_from(entries + 1).is_err() {
+    if *index_len + elen + tail > BLOCK - CRC_LEN
+        || *index_len + elen > index_room::<BLOCK>()
+        || u16::try_from(entries + 1).is_err()
+    {
         return Err(Error::TableTooLarge);
     }
     let o = *index_len;
@@ -3795,10 +3833,13 @@ mod tests {
     extern crate std;
 
     use super::{
-        BLOOM_BITS_PER_KEY, BLOOM_BUCKET_BYTES, BloomShape, CRC_LEN, INDEX_STRIDE, append_index,
-        bloom_add, bloom_fold, bloom_maybe_contains, bloom_section_blocks, index_last_le_block,
-        index_lookup, index_tail, write_index_tail,
+        BLOOM_BITS_PER_KEY, BLOOM_BUCKET_BYTES, BloomShape, CRC_LEN, ENTRY_HEADER, INDEX_STRIDE,
+        MAX_ENTRIES_PER_BLOCK, RESTART_INTERVAL, append_index, bloom_add, bloom_fold,
+        bloom_maybe_contains, bloom_section_blocks, data_room, entry_fits, index_last_le_block,
+        index_lookup, index_tail, packed_blocks_bound, write_index_tail,
     };
+    use crate::Error;
+    use std::boxed::Box;
     use std::vec::Vec;
     use std::{format, vec};
 
@@ -4018,6 +4059,140 @@ mod tests {
         assert!(index_holds::<4096>(run, 256));
         let run = Compaction::<16384, 128, 4096, 4096>::key_run_blocks(crate::db::MAX_SNAPSHOTS);
         assert!(index_holds::<16384>(run, 128));
+        // Past 64 KiB the `u16` stride offsets bound the index, not the
+        // block (ADR-0045): 64 KiB of 18 + 1006-byte entries is 64 of them.
+        assert!(index_holds::<{ 128 * 1024 }>(64, 1006));
+        assert!(!index_holds::<{ 128 * 1024 }>(65, 1006));
+    }
+
+    /// ADR-0045's rule, stated as the property the writer relies on: an
+    /// entry fits only if the block it lands in still parses, i.e. its
+    /// bytes and the tail fit `BLOCK`, it is under the entry cap, and a
+    /// restart it starts sits at an offset a `u16` holds. And the rule
+    /// refuses nothing else: below 64 KiB it is the old byte rule.
+    #[test]
+    // Test ranges are far below `u32::MAX`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn an_entry_fits_only_where_its_restart_offset_fits_a_u16() {
+        fn spec<const BLOCK: usize>(payload: usize, n: u64, elen: usize) -> bool {
+            let restarts = usize::try_from(n / RESTART_INTERVAL + 1).unwrap();
+            elen <= BLOCK
+                && n < MAX_ENTRIES_PER_BLOCK
+                && (!n.is_multiple_of(RESTART_INTERVAL) || u16::try_from(payload).is_ok())
+                && payload + elen + 2 * restarts + 6 <= BLOCK
+        }
+        fn sweep<const BLOCK: usize>() {
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ BLOCK as u64);
+            for _ in 0..200_000 {
+                let payload = (rng.next() % (BLOCK as u64 + 64)) as usize;
+                let n = rng.next() % (MAX_ENTRIES_PER_BLOCK + 2);
+                let elen = (rng.next() % 2048) as usize;
+                assert_eq!(
+                    entry_fits::<BLOCK>(payload, n, elen),
+                    spec::<BLOCK>(payload, n, elen),
+                    "BLOCK {BLOCK}, payload {payload}, n {n}, elen {elen}"
+                );
+            }
+            // The edges, exactly.
+            for payload in [65_534, 65_535, 65_536, 65_537] {
+                for n in [0, 15, 16, 17, 32] {
+                    for elen in [13, 120, 600] {
+                        assert_eq!(
+                            entry_fits::<BLOCK>(payload, n, elen),
+                            spec::<BLOCK>(payload, n, elen),
+                            "BLOCK {BLOCK}, payload {payload}, n {n}, elen {elen}"
+                        );
+                    }
+                }
+            }
+        }
+        sweep::<4096>();
+        sweep::<65_536>();
+        sweep::<65_540>();
+        sweep::<67_400>();
+        sweep::<{ 128 * 1024 }>();
+        // Issue #67's block: the restart of entry 560 would sit at byte
+        // 67,200, so the block seals before it; entry 561 does not start
+        // a restart and still fits.
+        assert!(entry_fits::<{ 128 * 1024 }>(559 * 120, 559, 120));
+        assert!(!entry_fits::<{ 128 * 1024 }>(560 * 120, 560, 120));
+        assert!(entry_fits::<{ 128 * 1024 }>(561 * 120, 561, 120));
+    }
+
+    /// Greedy packing as the writer does it, over random entry sizes:
+    /// every block but the last holds more than `data_room - emax` bytes
+    /// or the entry cap, so the block count stays within
+    /// [`packed_blocks_bound`], which sizes slots and the compaction
+    /// split margin (ADR-0045).
+    #[test]
+    // Test ranges are far below `u32::MAX`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn greedy_packing_stays_within_the_block_bound_past_64_kib() {
+        fn check<const BLOCK: usize>(emax: usize, seed: u64) {
+            let mut rng = Rng(seed);
+            let room = data_room::<BLOCK>();
+            let per_block = MAX_ENTRIES_PER_BLOCK as usize;
+            for _ in 0..40 {
+                let n = 1 + (rng.next() % 6000) as usize;
+                let sizes: Vec<usize> = (0..n)
+                    .map(|_| {
+                        ENTRY_HEADER + (rng.next() % (emax - ENTRY_HEADER + 1) as u64) as usize
+                    })
+                    .collect();
+                let (mut payload, mut count, mut blocks) = (0usize, 0u64, 0u64);
+                let mut sealed = Vec::new();
+                for &e in &sizes {
+                    if !entry_fits::<BLOCK>(payload, count, e) {
+                        assert!(count > 0, "an entry of {e} bytes fits no block");
+                        sealed.push((payload, count));
+                        blocks += 1;
+                        payload = 0;
+                        count = 0;
+                        assert!(entry_fits::<BLOCK>(0, 0, e));
+                    }
+                    payload += e;
+                    count += 1;
+                }
+                blocks += 1;
+                for &(p, c) in &sealed {
+                    assert!(
+                        p + emax > room || c == MAX_ENTRIES_PER_BLOCK,
+                        "BLOCK {BLOCK}: a block sealed at {p} bytes and {c} entries"
+                    );
+                }
+                let total: usize = sizes.iter().sum();
+                assert!(blocks <= packed_blocks_bound(total, n, emax, room, per_block));
+            }
+        }
+        check::<4096>(13 + 32 + 64 + 8, 1);
+        check::<65_536>(13 + 16 + 500 + 8, 2);
+        check::<65_540>(13 + 16 + 500 + 8, 3);
+        check::<67_400>(13 + 16 + 120 + 8, 4);
+        check::<{ 128 * 1024 }>(13 + 16 + 128 + 8, 5);
+        check::<{ 256 * 1024 }>(13 + 16 + 30, 6);
+    }
+
+    /// An index block over 64 KiB holds 64 KiB of entries at most: the
+    /// entry that would pass it fails with `TableTooLarge`, and every
+    /// stride offset of what was written fits a `u16`, so the trailer
+    /// writes (ADR-0045).
+    #[test]
+    fn an_index_block_stops_where_its_u16_offsets_do() {
+        const B: usize = 128 * 1024;
+        let mut block: Box<[u8; B]> = vec![0u8; B].into_boxed_slice().try_into().unwrap();
+        let mut len = 0usize;
+        let mut entries = 0usize;
+        let key = [b'k'; 1006];
+        loop {
+            match append_index::<(), B>(&mut block, &mut len, entries, Some(&key), 0, 0) {
+                Ok(()) => entries += 1,
+                Err(Error::TableTooLarge) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(entries, 64, "64 KiB of 1,024-byte entries");
+        assert!(len <= 65_536);
+        write_index_tail::<(), B>(&mut block, len, entries).expect("the trailer writes");
     }
 
     /// A small xorshift generator: the tests below need many tables.

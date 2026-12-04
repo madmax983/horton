@@ -220,7 +220,10 @@ Every block is `BLOCK` bytes ending in a CRC32 of its payload.
 
 - **Data block:** entries `key_len u16 | val_len u16 | seq u64 | op u8 |
   key | val [| expire_at u64]`, sorted by key then sequence descending,
-  then `u16` restart offsets (one per 16 entries) and a `u16` count. Bit
+  then `u16` restart offsets (one per 16 entries) and a `u16` count. A
+  restart starts at an offset a `u16` holds, so in a block over 64 KiB
+  the writer seals the block before the next restart would start past
+  65,535; entries after the last restart may run on (ADR-0045). Bit
   15 of the count flags an LZ77-compressed block (ADR-0008); readers
   inflate transparently. Tables written into a level shallower than
   `Config::compression_from_level` (2 by default: flushes and level-1
@@ -263,7 +266,9 @@ Every block is `BLOCK` bytes ending in a CRC32 of its payload.
   binary-searches the offsets and scans at most 16 entries; it reads
   neither the entries it does not need nor the padding. A table's
   index is one block, so a table of `n` data blocks with keys of `k`
-  bytes needs `n × (18 + k) + 2 + 2⌈n/16⌉ ≤ BLOCK − 4`; a `Db` shape
+  bytes needs `n × (18 + k) + 2 + 2⌈n/16⌉ ≤ BLOCK − 4`, and
+  `n × (18 + k) ≤ 65,536` so that every offset fits a `u16` (ADR-0045);
+  a `Db` shape
   whose index could not hold one key's run of versions (compaction
   never splits a key) fails to compile.
 - **Footer:** `magic u64 = "hrtsst05" | index_block u64 | bloom_block u64
