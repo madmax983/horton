@@ -176,7 +176,7 @@ commands:
   put KEY VALUE                 store a value
   get KEY                       print a value
   del KEY                       delete a key
-  delrange START END            delete every key in [START, END)
+  delrange START END            delete every key in [START, END) (neither empty)
   scan [START [END]] [--reverse] [--limit N]
                                 print the keys in [START, END)
   compact                       flush, then compact every table once

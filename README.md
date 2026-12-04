@@ -591,7 +591,7 @@ survives a process crash but not power loss. Its shape:
 | `Get` | `get`, into a `Vec` |
 | `DeleteRange` (RocksDB) | `delete_range`, one range tombstone |
 | `GetSnapshot`, `ReadOptions::snapshot` | `snapshot()`, released on drop; `get_at` |
-| `NewIterator` | `range(start, end, reverse)`, pinned to a snapshot |
+| `NewIterator` | `range(start, end, reverse)`, pinned to a snapshot that takes one of the eight slots until the iterator drops |
 | `WriteOptions::sync` | on by default; `--no-sync` is LevelDB's default |
 
 `crash` runs a writer process with several threads (puts, deletes,
