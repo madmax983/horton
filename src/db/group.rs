@@ -358,6 +358,12 @@ impl<
                         max: ARENA,
                     });
                 }
+                if !Self::flush_fits(c.ops, c.arena) {
+                    return Err(Error::BatchTooLarge {
+                        bytes: c.arena,
+                        max: ARENA,
+                    });
+                }
                 let mut place = Placement::<BLOCK> { sealed, filling };
                 place.unit(c.wal, records());
                 if slots.saturating_add(c.ops) > CAP {
@@ -365,6 +371,9 @@ impl<
                 }
                 if arena.saturating_add(c.arena) > ARENA {
                     return Err(Error::ArenaFull);
+                }
+                if !Self::flush_fits(slots.saturating_add(c.ops), arena.saturating_add(c.arena)) {
+                    return Err(Error::TableFull);
                 }
                 Ok((c, place.sealed, place.filling, place.blocks()))
             });

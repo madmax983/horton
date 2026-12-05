@@ -93,7 +93,11 @@ desc)`), key and value bytes bump-allocated in an `ARENA`-byte array. Every muta
 whole version chain, newest first, because snapshots can observe older
 versions). Range tombstones take a slot too (`start` as the key, `end` as
 the value, flagged). A full memtable rejects the write with `TableFull`
-(slots) or `ArenaFull` (bytes); the caller flushes. `Db` requires
+(slots) or `ArenaFull` (bytes); the caller flushes. A write also gets
+`TableFull` when the memtable's flush could seal more data blocks than
+one index block names (`n` entries over `a` arena bytes, packed as
+§7's slot bound packs them), so every memtable the write path admits
+flushes into one table (ADR-0047). `Db` requires
 `ARENA ≥ KEY_MAX + VAL_MAX` at compile time, so a flushed (empty)
 memtable always accepts a maximal entry. O(n) insert by `copy_within`
 of the 4-byte positions (the slots never move: ADR-0026), O(log n)

@@ -25,7 +25,9 @@ pub enum Error<E> {
     },
     /// Keys must be non-empty.
     EmptyKey,
-    /// All memtable slots are in use; the caller should flush (v0.2+).
+    /// All memtable slots are in use, or the write would take the
+    /// memtable past what one flush's table can index (ADR-0047); the
+    /// caller should flush (v0.2+).
     TableFull,
     /// The memtable arena is out of bytes; the caller should flush (v0.2+).
     ArenaFull,

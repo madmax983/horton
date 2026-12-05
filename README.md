@@ -398,7 +398,7 @@ real-time deadlines around a write that triggers a flush.
 
 | Error | Meaning | Do this |
 |---|---|---|
-| `TableFull` (the memtable's entry slots), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
+| `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region. Reads keep working |

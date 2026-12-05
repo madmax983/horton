@@ -25,6 +25,17 @@ misread (SPEC §4.5).
   reach the cap and write the same tables as before; the format is
   unchanged.
 
+- **A memtable of long entries no longer wedges its flush** (ADR-0047,
+  issue #81). A flush writes one table with one index block, but nothing
+  kept a memtable from needing more data blocks than that index names.
+  A full memtable of near-maximal entries, the README quick-start shape
+  with 64 full-length TTL puts among them, failed its flush with
+  `TableTooLarge` on every retry and reopen, and the store stopped
+  taking writes. Every write path now returns `TableFull` before an
+  entry would take the flush past one index block; flush and retry, as
+  for any full memtable. `TableFull` no longer means only that every
+  slot is in use. The format is unchanged.
+
 ## [0.20.0] - 2026-12-04
 
 **The on-disk format changes** (manifest
