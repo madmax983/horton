@@ -317,7 +317,7 @@ pub(crate) const fn max_flush_blocks<const BLOCK: usize>(
         cap,
         rmax,
         BLOCK.saturating_sub(RDEL_TRAILER),
-        usize::MAX,
+        MAX_RDEL_PER_BLOCK as usize,
     );
     // A flush holds at most `cap` entries, and a filter never shrinks as
     // the entry count grows.
@@ -1470,6 +1470,13 @@ pub struct RdelEntry<'a> {
 /// Trailer bytes of an rdel block: `count u16` + `crc32`.
 pub(crate) const RDEL_TRAILER: usize = 6;
 
+/// Most range tombstones one rdel block holds (ADR-0046, issue #79). The
+/// count is a `u16` whose bit 15 the reader treats as corruption (rdel
+/// blocks are never compressed), so the writer seals a block at 32,767
+/// entries as well as when its bytes run out. Blocks under about 448 KiB
+/// never reach it: a tombstone is at least 14 bytes.
+pub(crate) const MAX_RDEL_PER_BLOCK: u32 = 0x7FFF;
+
 /// Planned shape of a table's range-tombstone section.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RdelPlan<'a> {
@@ -1493,6 +1500,7 @@ pub(crate) fn plan_rdel_blocks<'a, E, const BLOCK: usize>(
 ) -> Result<RdelPlan<'a>, Error<E>> {
     let mut blocks = 0u32;
     let mut payload = 0usize;
+    let mut count = 0u32;
     let mut plan = RdelPlan {
         blocks: 0,
         first: None,
@@ -1517,11 +1525,13 @@ pub(crate) fn plan_rdel_blocks<'a, E, const BLOCK: usize>(
         if el + RDEL_TRAILER > BLOCK {
             return Err(Error::TableTooLarge);
         }
-        if payload + el + RDEL_TRAILER > BLOCK {
+        if payload + el + RDEL_TRAILER > BLOCK || count == MAX_RDEL_PER_BLOCK {
             blocks += 1;
             payload = 0;
+            count = 0;
         }
         payload += el;
+        count += 1;
     }
     if payload > 0 {
         blocks += 1;
@@ -1537,7 +1547,12 @@ pub(crate) fn plan_rdel_blocks<'a, E, const BLOCK: usize>(
 #[must_use]
 pub(crate) const fn rdel_entries_per_block<const BLOCK: usize, const KEY_MAX: usize>() -> u64 {
     let max_entry = 12 + 2 * KEY_MAX;
-    (BLOCK.saturating_sub(RDEL_TRAILER) / max_entry) as u64
+    let by_bytes = (BLOCK.saturating_sub(RDEL_TRAILER) / max_entry) as u64;
+    if by_bytes < MAX_RDEL_PER_BLOCK as u64 {
+        by_bytes
+    } else {
+        MAX_RDEL_PER_BLOCK as u64
+    }
 }
 
 /// Wire length of one rdel entry: `start_len u16 | end_len u16 | seq u64 |
@@ -1560,6 +1575,10 @@ async fn seal_rdel_block<D: BlockDevice, const BLOCK: usize>(
     count: u32,
 ) -> Result<(), Error<D::Error>> {
     let body_end = BLOCK - CRC_LEN;
+    // The reader rejects a count with bit 15 set: never write one.
+    if count > MAX_RDEL_PER_BLOCK {
+        return Err(Error::TableTooLarge);
+    }
     buf[payload..body_end - 2].fill(0);
     let count16 = u16::try_from(count).map_err(|_| Error::TableTooLarge)?;
     buf[body_end - 2..body_end].copy_from_slice(&count16.to_le_bytes());
@@ -1616,7 +1635,8 @@ impl<'b, const BLOCK: usize> RdelWriter<'b, BLOCK> {
     }
 
     /// Appends one tombstone, sealing the current block first when the
-    /// entry no longer fits.
+    /// entry no longer fits or the block already holds
+    /// [`MAX_RDEL_PER_BLOCK`] entries.
     ///
     /// # Errors
     ///
@@ -1639,7 +1659,7 @@ impl<'b, const BLOCK: usize> RdelWriter<'b, BLOCK> {
         if el + RDEL_TRAILER > BLOCK {
             return Err(Error::TableTooLarge);
         }
-        if self.payload + el + RDEL_TRAILER > BLOCK {
+        if self.payload + el + RDEL_TRAILER > BLOCK || self.count == MAX_RDEL_PER_BLOCK {
             if self.blocks >= self.limit {
                 return Err(Error::TableTooLarge);
             }
@@ -3834,9 +3854,11 @@ mod tests {
 
     use super::{
         BLOOM_BITS_PER_KEY, BLOOM_BUCKET_BYTES, BloomShape, CRC_LEN, ENTRY_HEADER, INDEX_STRIDE,
-        MAX_ENTRIES_PER_BLOCK, RESTART_INTERVAL, append_index, bloom_add, bloom_fold,
-        bloom_maybe_contains, bloom_section_blocks, data_room, entry_fits, index_last_le_block,
-        index_lookup, index_tail, packed_blocks_bound, write_index_tail,
+        MAX_ENTRIES_PER_BLOCK, MAX_RDEL_PER_BLOCK, RDEL_TRAILER, RESTART_INTERVAL, RdelEntry,
+        append_index, bloom_add, bloom_fold, bloom_maybe_contains, bloom_section_blocks, data_room,
+        entry_fits, index_last_le_block, index_lookup, index_tail, packed_blocks_bound,
+        plan_rdel_blocks, rdel_block_count, rdel_entries_per_block, seal_rdel_block,
+        write_index_tail,
     };
     use crate::Error;
     use std::boxed::Box;
@@ -4124,6 +4146,119 @@ mod tests {
     /// or the entry cap, so the block count stays within
     /// [`packed_blocks_bound`], which sizes slots and the compaction
     /// split margin (ADR-0045).
+    /// Issue #79 (ADR-0046): an rdel block holds at most 32,767 tombstones,
+    /// whatever its size, so its `u16` count never sets bit 15. At 2 MiB,
+    /// 65,536 of the smallest tombstones fit one block by bytes; the plan
+    /// seals on count, and the slot bounds still cover it.
+    #[test]
+    fn rdel_blocks_seal_at_32_767_entries_at_any_block_size() {
+        const BIG: usize = 2 << 20;
+        // 1-byte starts and ends: 14 bytes each.
+        let keys: Vec<[u8; 1]> = (0..=255u8).map(|b| [b]).collect();
+        let entries = |n: usize| {
+            (0..n).map(|i| RdelEntry {
+                start: &keys[i % 255],
+                end: &keys[i % 255 + 1],
+                seq: i as u64,
+            })
+        };
+        for (n, want) in [
+            (32_767, 1),
+            (32_768, 2),
+            (65_534, 2),
+            (65_535, 3),
+            (65_536, 3),
+            (70_000, 3),
+        ] {
+            let plan = plan_rdel_blocks::<(), BIG>(entries(n)).expect("plan");
+            assert_eq!(plan.blocks, want, "{n} tombstones");
+        }
+        // The per-block floor and the flush bound know the cap.
+        assert_eq!(
+            rdel_entries_per_block::<BIG, 1>(),
+            u64::from(MAX_RDEL_PER_BLOCK)
+        );
+        assert_eq!(rdel_entries_per_block::<4096, 1>(), 4090 / 14);
+        let bound = packed_blocks_bound(
+            70_000 * 14,
+            70_000,
+            14,
+            BIG - RDEL_TRAILER,
+            MAX_RDEL_PER_BLOCK as usize,
+        );
+        assert!(bound >= 3, "bound {bound}");
+    }
+
+    /// The writer refuses to seal a count the reader would reject, rather
+    /// than commit an unreadable block; at the cap the block reads back.
+    #[test]
+    fn an_rdel_block_never_seals_a_count_with_bit_15_set() {
+        use crate::device::BlockDevice;
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+
+        struct One([u8; 512]);
+        impl BlockDevice for One {
+            type Error = ();
+            const BLOCK: usize = 512;
+            fn poll_read_block(
+                &self,
+                _: &mut Context<'_>,
+                _: u64,
+                buf: &mut [u8],
+            ) -> Poll<Result<(), ()>> {
+                buf.copy_from_slice(&self.0);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_write_block(
+                &mut self,
+                _: &mut Context<'_>,
+                _: u64,
+                buf: &[u8],
+            ) -> Poll<Result<(), ()>> {
+                self.0.copy_from_slice(buf);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        fn block_on<F: Future>(f: F) -> F::Output {
+            let mut f = pin!(f);
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+            }
+        }
+
+        let mut dev = One([0; 512]);
+        let mut buf = Box::new([0u8; 512]);
+        let over = block_on(seal_rdel_block(
+            &mut dev,
+            0,
+            &mut buf,
+            0,
+            MAX_RDEL_PER_BLOCK + 1,
+        ));
+        assert!(matches!(over, Err(Error::TableTooLarge)));
+        assert_eq!(dev.0, [0; 512], "nothing written");
+        block_on(seal_rdel_block(
+            &mut dev,
+            0,
+            &mut buf,
+            0,
+            MAX_RDEL_PER_BLOCK,
+        ))
+        .expect("seal");
+        assert_eq!(
+            rdel_block_count::<(), 512>(&dev.0, 0).expect("readable"),
+            MAX_RDEL_PER_BLOCK as usize
+        );
+    }
+
     #[test]
     // Test ranges are far below `u32::MAX`.
     #[allow(clippy::cast_possible_truncation)]

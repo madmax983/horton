@@ -11,6 +11,20 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A flush of 32,768 or more range tombstones no longer loses data**
+  (ADR-0046, issue #79). An rdel block ends in a `u16` count whose bit
+  15 the reader treats as corruption, but the writer packed tombstones
+  by bytes alone. With blocks of 512 KiB or more, a flush could commit
+  a block of 32,768 to 65,535 tombstones that every later read and
+  compaction rejected as `CorruptBlock`, before and after a reopen; at
+  65,536 or more the flush failed with `TableTooLarge` on every retry.
+  The writer now seals an rdel block at 32,767 entries, and the slot
+  and compaction bounds count it. Blocks under about 448 KiB never
+  reach the cap and write the same tables as before; the format is
+  unchanged.
+
 ## [0.20.0] - 2026-12-04
 
 **The on-disk format changes** (manifest

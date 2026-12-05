@@ -247,7 +247,10 @@ Every block is `BLOCK` bytes ending in a CRC32 of its payload.
   `CorruptBlock`. A reader that ignores the table decodes the stream as
   before; blocks over 64 KiB carry none.
 - **Rdel block:** range tombstones `start_len u16 | end_len u16 | seq u64
-  | start | end`, sorted by start, then a `u16` count. Never compressed.
+  | start | end`, sorted by start, then a `u16` count. Never compressed,
+  so bit 15 of the count is never set: a block holds at most 32,767
+  tombstones, and a reader rejects a larger count as `CorruptBlock`
+  (ADR-0046).
 - **Bloom blocks:** a bit array in 64-byte buckets. A key hashes to one
   bucket (`(h × buckets) >> 32`) and its `k` probes are double-hashed
   inside that bucket's 512 bits, so a reader needs 64 bytes of one
