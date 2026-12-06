@@ -944,90 +944,121 @@ impl<
             0
         };
         let budget = free.saturating_sub(keep);
-        let Some(src_data) = self.pick_sources(c, src, node, pick, budget, busy) else {
-            c.reset();
-            return Ok(None);
-        };
-        let tgt_tables = if rewrite {
-            &[]
-        } else {
-            self.manifest.level(tgt).unwrap_or(&[])
-        };
-        let mut first = c.inputs[0].tref.first_key;
-        let mut last = c.inputs[0].tref.last_key;
-        for input in &c.inputs[1..c.n_src] {
-            first = first.min(input.tref.first_key);
-            last = last.max(input.tref.last_key);
-        }
-        let (mut a, mut b) = Self::overlap_run(tgt_tables, first, last);
-        // A target another job holds: `pick_sources` chose sources whose
-        // targets are free where it could, so this group has no job now.
-        if tgt_tables[a..b].iter().any(|t| self.is_busy(t, busy)) {
-            c.reset();
-            return Ok(None);
-        }
-        // Veto: a foreign target table overlapping the job's range means
-        // the two nodes' ranges still interleave at the target level —
-        // merging now would conflate origins. The foreign side drains
-        // down through its own selectable jobs, so the veto always
-        // clears; this group is retried on a later pass. A request skips
-        // the vetoed tables.
-        if tgt_tables
-            .iter()
-            .any(|t| t.node_id != node && ranges_overlap(first, last, t.first_key, t.last_key))
-        {
-            if pick.manual && pick.tight {
-                self.manual_skip_sources(c);
+        // L0 sources at most, lowered when a job does not fit its slot.
+        let mut limit = usize::MAX;
+        loop {
+            let Some(src_data) = self.pick_sources(c, src, node, pick, (budget, limit), busy)
+            else {
+                c.reset();
+                return Ok(None);
+            };
+            let tgt_tables = if rewrite {
+                &[]
+            } else {
+                self.manifest.level(tgt).unwrap_or(&[])
+            };
+            let mut first = c.inputs[0].tref.first_key;
+            let mut last = c.inputs[0].tref.last_key;
+            for input in &c.inputs[1..c.n_src] {
+                first = first.min(input.tref.first_key);
+                last = last.max(input.tref.last_key);
             }
-            c.reset();
-            return Ok(None);
+            let (mut a, mut b) = Self::overlap_run(tgt_tables, first, last);
+            // A target another job holds: `pick_sources` chose sources whose
+            // targets are free where it could, so this group has no job now.
+            if tgt_tables[a..b].iter().any(|t| self.is_busy(t, busy)) {
+                c.reset();
+                return Ok(None);
+            }
+            // Veto: a foreign target table overlapping the job's range means
+            // the two nodes' ranges still interleave at the target level —
+            // merging now would conflate origins. The foreign side drains
+            // down through its own selectable jobs, so the veto always
+            // clears; this group is retried on a later pass. A request skips
+            // the vetoed tables.
+            if tgt_tables
+                .iter()
+                .any(|t| t.node_id != node && ranges_overlap(first, last, t.first_key, t.last_key))
+            {
+                if pick.manual && pick.tight {
+                    self.manual_skip_sources(c);
+                }
+                c.reset();
+                return Ok(None);
+            }
+            if src > 0 && !rewrite && a == b && !self.is_small(&c.inputs[0].tref) {
+                // Nothing below overlaps and the table is worth keeping whole:
+                // re-parent it with one manifest edit, no data rewritten.
+                let tref = c.inputs[0].tref;
+                c.reset();
+                self.move_down(src, tref).await?;
+                return Ok(Some(Selected::Moved));
+            }
+            // Admission: the budget must cover the estimate, or, for a tight
+            // job, the free slots must hold its one output.
+            if (tight && free == 0) || (!tight && self.job_need(src_data) > budget) {
+                c.reset();
+                return Ok(None);
+            }
+            // Consolidation: a small same-node neighbour just outside either
+            // edge of the run joins the job, so small tables merge into full
+            // ones instead of each holding a slot forever. The neighbour is
+            // adjacent in key order, so the widened range swallows no other
+            // table; the node filter keeps the job pure-node.
+            //
+            // A neighbour below the run joins a tight job only when no
+            // input holds range tombstones (outputs then split on data
+            // alone, and a small table leaves room for more). A tight job
+            // can end after its first output: the next may find no slot, or
+            // may not commit (it would retire nothing). A first output that
+            // took only that neighbour, its range-tombstone share filling
+            // the rest, would rewrite it unchanged for the next tight job
+            // to join again (ADR-0048). One above the run comes after the
+            // job's own keys.
+            let joins = |t: &TableRef<KEY_MAX>| {
+                t.node_id == node && self.is_small(t) && !self.is_busy(t, busy)
+            };
+            let no_rdel = c.inputs[..c.n_src]
+                .iter()
+                .map(|i| &i.tref)
+                .chain(&tgt_tables[a.saturating_sub(1)..b])
+                .all(|t| t.rdel_blocks == 0);
+            if a > 0 && (!tight || no_rdel) && joins(&tgt_tables[a - 1]) {
+                a -= 1;
+            }
+            if b < tgt_tables.len() && joins(&tgt_tables[b]) {
+                b += 1;
+            }
+            for (k, t) in tgt_tables[a..b].iter().enumerate() {
+                c.tgt[k] = t.id;
+                first = first.min(t.first_key);
+                last = last.max(t.last_key);
+            }
+            c.n_tgt = b - a;
+            c.tight = tight;
+            c.manual = pick.manual;
+            let need = if tight { 1 } else { self.job_need(src_data) };
+            match self.compact_start(c, tgt, first, last, (lane, need)).await {
+                // An L0 job whose range-tombstone budget leaves its slot too
+                // little room: merge only the oldest of those tables (ADR-0048,
+                // issue #82). The newer ones stay above, newer than anything
+                // the job writes below, and go in a later job.
+                Err(Error::TableTooLarge) if src == 0 && c.n_src > 1 => {
+                    limit = c.n_src - 1;
+                }
+                r => {
+                    r?;
+                    return Ok(Some(Selected::Merging));
+                }
+            }
         }
-        if src > 0 && !rewrite && a == b && !self.is_small(&c.inputs[0].tref) {
-            // Nothing below overlaps and the table is worth keeping whole:
-            // re-parent it with one manifest edit, no data rewritten.
-            let tref = c.inputs[0].tref;
-            c.reset();
-            self.move_down(src, tref).await?;
-            return Ok(Some(Selected::Moved));
-        }
-        // Admission: the budget must cover the estimate, or, for a tight
-        // job, the free slots must hold its one output.
-        if (tight && free == 0) || (!tight && self.job_need(src_data) > budget) {
-            c.reset();
-            return Ok(None);
-        }
-        // Consolidation: a small same-node neighbour just outside either
-        // edge of the run joins the job, so small tables merge into full
-        // ones instead of each holding a slot forever. The neighbour is
-        // adjacent in key order, so the widened range swallows no other
-        // table; the node filter keeps the job pure-node.
-        let joins =
-            |t: &TableRef<KEY_MAX>| t.node_id == node && self.is_small(t) && !self.is_busy(t, busy);
-        if a > 0 && joins(&tgt_tables[a - 1]) {
-            a -= 1;
-        }
-        if b < tgt_tables.len() && joins(&tgt_tables[b]) {
-            b += 1;
-        }
-        for (k, t) in tgt_tables[a..b].iter().enumerate() {
-            c.tgt[k] = t.id;
-            first = first.min(t.first_key);
-            last = last.max(t.last_key);
-        }
-        c.n_tgt = b - a;
-        c.tight = tight;
-        c.manual = pick.manual;
-        let need = if tight { 1 } else { self.job_need(src_data) };
-        self.compact_start(c, tgt, first, last, (lane, need))
-            .await?;
-        Ok(Some(Selected::Merging))
     }
 
     /// Puts the sources of a job for one node group at level `src` into
     /// `c` and returns their data blocks; `None` when there is no source.
     ///
     /// - L0: its oldest tables of the node, as many as `budget` free slots
-    ///   allow; only the oldest for a tight job.
+    ///   allow and at most `limit`; only the oldest for a tight job.
     /// - The bottom level (a manual rewrite): the first due table in key
     ///   order, plus the small same-node tables on both sides of it.
     /// - Another level: the one table whose range overlaps the fewest
@@ -1041,7 +1072,7 @@ impl<
         src: usize,
         node: u32,
         pick: Pick,
-        budget: u64,
+        (budget, limit): (u64, usize),
         busy: u64,
     ) -> Option<u64> {
         let src_tables = self.manifest.level(src).unwrap_or(&[]);
@@ -1072,7 +1103,7 @@ impl<
             }
             for t in src_tables.iter().filter(|t| eligible(t)) {
                 let d = src_data + data(t);
-                if c.n_src > 0 && (pick.tight || self.job_need(d) > budget) {
+                if c.n_src > 0 && (pick.tight || c.n_src >= limit || self.job_need(d) > budget) {
                     break;
                 }
                 push(c, *t);
@@ -1191,14 +1222,14 @@ impl<
         c.snapshots = sorted;
         c.n_snapshots = n;
         c.oldest_snapshot = self.oldest_snapshot_seq();
-        // Every output reserves room for its share of the merged
-        // range-tombstone section. A dry run counts the merged entries;
-        // an output's clipped share is at most that many, which bounds its
-        // blocks (`rdel_blocks_bound`).
+        // Every output counts its own share of the merged range-tombstone
+        // section as it goes (ADR-0048). A dry run finds the overlap depth:
+        // how many tombstones can reach into an output from outside it.
         let rdel = {
             let targets = TargetView {
                 level: self.manifest.level(tgt).unwrap_or(&[]),
                 ids: &c.tgt[..c.n_tgt],
+                retired: 0,
             };
             // The last cursor's block is idle until the cursors are
             // positioned below: the dry run tracks open ends in it.
@@ -1214,23 +1245,24 @@ impl<
             .await?
         };
         let rdel_entries = rdel.entries;
-        let rdel_budget = rdel.blocks_bound::<BLOCK, KEY_MAX>();
-        // The data section gets the rest of the slot. It must hold at
-        // least one key's worst case or no output could end.
+        // The data section gets what the output's range tombstones leave
+        // of the slot: each output counts its share as the merge goes and
+        // ends before it outgrows the slot (ADR-0048). An output must hold
+        // at least one key's worst case beside the tombstones that reach
+        // into it from either side, or no output could end.
         let margin = Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(n);
         // An output's entry count is not known until it ends, so its
         // bloom filter is budgeted at full length.
         let bloom_budget = u64::from(sstable::BloomShape::full(BLOOM_BYTES, BLOCK).blocks);
-        let data_budget = self
-            .slots
-            .slot_blocks()
-            .checked_sub(rdel_budget)
-            .and_then(|d| d.checked_sub(bloom_budget))
-            .and_then(|d| d.checked_sub(2))
-            .filter(|&d| d >= margin)
+        c.rdel_depth = rdel.depth;
+        c.slot_blocks = self.slots.slot_blocks();
+        c.meta_blocks = bloom_budget + 2;
+        let data_budget = c
+            .slot_blocks
+            .checked_sub(c.meta_blocks)
+            .filter(|&d| d >= margin.saturating_add(c.share_blocks(0, 0)))
             .ok_or(Error::TableTooLarge)?;
         c.split_margin = margin;
-        c.rdel_budget = u32::try_from(rdel_budget).map_err(|_| Error::TableTooLarge)?;
         c.data_budget = data_budget;
         // Bloom probes sized for one output's expected share of the
         // entries.
@@ -1324,7 +1356,22 @@ impl<
         // In place: the writer carries the whole bloom filter.
         c.writer.restart(c.out_base, c.bloom_k);
         c.writer.set_block_limit(c.data_budget);
+        c.open_share();
         Ok(())
+    }
+
+    /// `last`, lowered to the live inputs' last key where it is above it.
+    fn clip_to_live_inputs(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        last: KeyBound<KEY_MAX>,
+    ) -> KeyBound<KEY_MAX> {
+        let cap = self.live_inputs_last(c);
+        if last.as_slice() > cap.as_slice() {
+            cap
+        } else {
+            last
+        }
     }
 
     /// Seals the current output: its data section, then its share of the
@@ -1352,11 +1399,12 @@ impl<
             crate::compact::OutputBlocks::Raw => None,
         };
         let data_blocks = c.writer.seal_data(&mut *device, cs).await?;
-        let last_key = c.writer.last_key();
+        // A non-final output ends after the key the merge split it at: its
+        // last data key, or the start of the last tombstone group it holds.
         let hi = if last_output {
             None
         } else {
-            last_key.successor()
+            c.split_after.successor()
         };
         let lo = c.out_lo;
         let rdel_base = c
@@ -1370,18 +1418,23 @@ impl<
             &c.inexact,
             c.n_inexact,
         );
-        // The writer's data buffer is idle until `finish_meta`: the rdel
-        // section stages there.
+        // The rdel section stages in the writer's data buffer (idle until
+        // `finish_meta`), in what the data left of the slot: the merge
+        // ended the output while its share still fit (ADR-0048).
+        let rdel_limit = c
+            .slot_blocks
+            .saturating_sub(data_blocks)
+            .saturating_sub(c.meta_blocks);
         let mut rdel_out = sstable::RdelWriter::<BLOCK>::new(rdel_base, c.writer.spare_block())
-            .with_block_limit(c.rdel_budget);
+            .with_block_limit(u32::try_from(rdel_limit).unwrap_or(u32::MAX));
         let mut rdel_stats = RdelStats::<KEY_MAX>::new();
         {
-            // Retired inputs lie behind this output's range (and their
-            // blocks may already hold other tables): only the live ones
-            // can reach it.
+            // Retired inputs lie behind this output's range (their blocks
+            // may hold other tables now): only live ones can reach it.
             let targets = TargetView {
                 level: self.manifest.level(c.target_level).unwrap_or(&[]),
                 ids: &c.tgt[c.tgt_retired..c.n_tgt],
+                retired: 0,
             };
             let mut merger = RdelMerger::<KEY_MAX>::new(
                 &c.inputs[..c.n_src],
@@ -1421,15 +1474,9 @@ impl<
         // last keys. A piece's exclusive end can be one key past them (the
         // successor of a split output's last key, which is the next
         // table's first key), so the bound is clipped to them.
-        let rdel_last = if hi.is_none() {
-            let cap = self.live_inputs_last(c);
-            if rdel_stats.last.as_slice() > cap.as_slice() {
-                cap
-            } else {
-                rdel_stats.last
-            }
-        } else {
-            rdel_stats.last
+        let rdel_last = match hi {
+            None => self.clip_to_live_inputs(c, rdel_stats.last),
+            Some(_) => rdel_stats.last,
         };
         let id = self.manifest.alloc_table_id::<D::Error>()?;
         Ok(Some(TableRef {
@@ -1443,7 +1490,7 @@ impl<
             // to the inputs (`rdel_last`).
             first_key: done.first_key.min(rdel_stats.first),
             last_key: if hi.is_some() {
-                done.last_key
+                c.split_after
             } else {
                 done.last_key.max(rdel_last)
             },

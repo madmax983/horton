@@ -697,7 +697,14 @@ fn two_jobs_in_a_nearly_full_region() {
         store.least_headroom, 4,
         "the region was never under pressure"
     );
-    assert!(store.db.slot_stats().used >= 20);
+    // 19 of 28 slots: outputs no longer set aside room for the job's
+    // whole range-tombstone bound (ADR-0048), so the same keys take a
+    // table or two fewer than the 21 they took before.
+    assert!(
+        store.db.slot_stats().used >= 18,
+        "used {}",
+        store.db.slot_stats().used
+    );
     assert_eq!(store.region_full, 0, "the region filled");
 
     // The same with compaction far behind the writers, as it is on a

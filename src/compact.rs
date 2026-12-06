@@ -219,10 +219,6 @@ pub struct Compaction<
     /// `compact_step` directly (and tests) can set it; `Db` leaves it
     /// `0` unless told otherwise.
     pub purge_before: u64,
-    /// Blocks reserved in every output for its range-tombstone section: an
-    /// upper bound on the blocks any output's clipped share of the merged
-    /// section can need (see `rdel_blocks_bound`).
-    pub(crate) rdel_budget: u32,
     /// Data blocks every output may use: its slot minus the rdel budget
     /// and the 3 framing blocks. The writer's block limit.
     pub(crate) data_budget: u64,
@@ -273,11 +269,13 @@ pub struct Compaction<
     /// (`u64::MAX`), indices `1..=n_snapshots` are the snapshots.
     served: [bool; MAX_SNAPSHOTS + 1],
     /// The job's range tombstones in start order, all inputs merged: the
-    /// coverage stream, advanced to each key as the key merge reaches it.
+    /// tombstone stream. Each is taken once, before the key it starts at
+    /// (or, past the last key, at the end): counted into the current
+    /// output's share (ADR-0048) and, for a key, into its coverage.
     cover: RdelMerger<KEY_MAX>,
-    /// Where the coverage stream stands.
+    /// Where the tombstone stream stands.
     cover_state: CoverState,
-    /// The next merged tombstone not yet past the current key (valid in
+    /// The next merged tombstone, not yet taken (valid in
     /// [`CoverState::Look`]).
     cover_look: OwnedRdel<KEY_MAX>,
     /// Tombstones older than every live snapshot that cover the current
@@ -300,6 +298,31 @@ pub struct Compaction<
     /// the last one widens to take any that do not fit.
     pub(crate) inexact: [(KeyBound<KEY_MAX>, KeyBound<KEY_MAX>); INEXACT_RANGES],
     pub(crate) n_inexact: usize,
+    /// The tombstones counted into the current output, starting in its
+    /// range: how many, and their unclipped bytes (`12 + start + end`).
+    share_n: u64,
+    share_bytes: u64,
+    /// Tombstones taken from the stream but not yet counted into an
+    /// output: one group sharing the start `grp_key`. A group goes whole
+    /// into one output, since an output can only end after a key.
+    grp_n: u64,
+    grp_bytes: u64,
+    grp_key: KeyBound<KEY_MAX>,
+    /// The last key the current output can end after: a data key it holds
+    /// whole, or the start of a tombstone group it holds. Empty while the
+    /// output holds nothing.
+    frontier: KeyBound<KEY_MAX>,
+    /// Where a non-final output ends: its last key. Set when the merge
+    /// returns [`MergeOutcome::Split`].
+    pub(crate) split_after: KeyBound<KEY_MAX>,
+    /// An upper bound on how many merged tombstones contain any one key
+    /// (the dry run's depth): at most this many reach into an output from
+    /// before its range, or past its end.
+    pub(crate) rdel_depth: u64,
+    /// Blocks of an output slot, and of an output's fixed tail (its full
+    /// bloom filter, index and footer).
+    pub(crate) slot_blocks: u64,
+    pub(crate) meta_blocks: u64,
 }
 
 /// Where a scratch's job stands. `Split`, `Exhausted` and `Failed` are
@@ -454,7 +477,6 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
             manual: false,
             outputs: 0,
             purge_before: 0,
-            rdel_budget: 0,
             data_budget: 0,
             split_margin: 0,
             bloom_k: 1,
@@ -479,6 +501,16 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
             key_cover: 0,
             inexact: [(KeyBound::EMPTY, KeyBound::EMPTY); INEXACT_RANGES],
             n_inexact: 0,
+            share_n: 0,
+            share_bytes: 0,
+            grp_n: 0,
+            grp_bytes: 0,
+            grp_key: KeyBound::EMPTY,
+            frontier: KeyBound::EMPTY,
+            split_after: KeyBound::EMPTY,
+            rdel_depth: 0,
+            slot_blocks: 0,
+            meta_blocks: 0,
         }
     }
 
@@ -498,12 +530,18 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         self.tgt_open = 0;
         self.tgt_retired = 0;
         self.key_state = KeyState::Idle;
-        self.rdel_budget = 0;
         self.out_lo = KeyBound::EMPTY;
         self.cover_state = CoverState::Done;
         self.n_active = 0;
         self.key_cover = 0;
         self.n_inexact = 0;
+        self.share_n = 0;
+        self.share_bytes = 0;
+        self.grp_n = 0;
+        self.grp_bytes = 0;
+        self.grp_key = KeyBound::EMPTY;
+        self.frontier = KeyBound::EMPTY;
+        self.split_after = KeyBound::EMPTY;
         self.outside_same_min = u64::MAX;
         self.outside_foreign_min = (u64::MAX, u32::MAX);
         self.job_node = 0;
@@ -624,6 +662,190 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         self.n_active = 0;
         self.key_cover = 0;
         self.n_inexact = 0;
+        self.share_n = 0;
+        self.share_bytes = 0;
+        self.grp_n = 0;
+        self.grp_bytes = 0;
+        self.grp_key = KeyBound::EMPTY;
+        self.frontier = KeyBound::EMPTY;
+    }
+
+    /// Starts counting a new output's range-tombstone share. A tombstone
+    /// group the last output could not take carries over (ADR-0048).
+    pub(crate) const fn open_share(&mut self) {
+        self.share_n = 0;
+        self.share_bytes = 0;
+        self.frontier = KeyBound::EMPTY;
+    }
+
+    /// Upper bound on the blocks of the current output's range-tombstone
+    /// section if it ends after `n` counted tombstones of `bytes`
+    /// unclipped bytes (ADR-0048). At most `depth` tombstones from before
+    /// the output's range reach into it, each a piece of at most
+    /// `12 + 2 * KEY_MAX` bytes; at most `depth` reach past its end, and
+    /// clipping each there can lengthen its end to at most `KEY_MAX`
+    /// bytes. Packed greedily, as the rdel writer packs.
+    pub(crate) const fn share_blocks(&self, n: u64, bytes: u64) -> u64 {
+        let piece = 12 + 2 * KEY_MAX as u64;
+        let total = self
+            .rdel_depth
+            .saturating_mul(piece + KEY_MAX as u64)
+            .saturating_add(bytes);
+        let n = n.saturating_add(self.rdel_depth);
+        if n == 0 {
+            return 0;
+        }
+        // Job sizes are far below `usize::MAX` on any host this runs on;
+        // saturate rather than wrap where they are not (the casts are
+        // range-checked).
+        #[allow(clippy::cast_possible_truncation)]
+        let total = if total > usize::MAX as u64 {
+            usize::MAX
+        } else {
+            total as usize
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let n = if n > usize::MAX as u64 {
+            usize::MAX
+        } else {
+            n as usize
+        };
+        sstable::packed_blocks_bound(
+            total,
+            n,
+            12 + 2 * KEY_MAX,
+            BLOCK.saturating_sub(sstable::RDEL_TRAILER),
+            sstable::MAX_RDEL_PER_BLOCK as usize,
+        )
+    }
+
+    /// Whether the current output, `extra` more data blocks and a
+    /// range-tombstone share of `n` tombstones over `bytes` still fit its
+    /// slot with the output's fixed tail.
+    const fn share_fits(&self, extra: u64, n: u64, bytes: u64) -> bool {
+        self.writer
+            .data_blocks()
+            .saturating_add(extra)
+            .saturating_add(self.share_blocks(n, bytes))
+            .saturating_add(self.meta_blocks)
+            <= self.slot_blocks
+    }
+
+    /// Counts the pending tombstone group into the current output when it
+    /// fits (`extra` more data blocks for the closing seal) or the output
+    /// holds nothing yet, which makes the group's start the output's
+    /// frontier. Otherwise returns `true`: the output ends at its
+    /// frontier, and the group carries over to the next one.
+    const fn settle_group(&mut self, extra: u64) -> bool {
+        if self.grp_n == 0 {
+            return false;
+        }
+        let n = self.share_n + self.grp_n;
+        let bytes = self.share_bytes + self.grp_bytes;
+        if self.frontier.len != 0 && !self.share_fits(extra, n, bytes) {
+            self.split_after = self.frontier;
+            return true;
+        }
+        self.share_n = n;
+        self.share_bytes = bytes;
+        self.frontier = self.grp_key;
+        self.grp_n = 0;
+        self.grp_bytes = 0;
+        false
+    }
+
+    /// Pulls the next merged tombstone into `cover_look`, unless one is
+    /// there already. Returns whether one is there.
+    async fn look<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        tgt_level: &[TableRef<KEY_MAX>],
+    ) -> Result<bool, Error<D::Error>> {
+        if self.cover_state == CoverState::Pull {
+            let targets = TargetView {
+                level: tgt_level,
+                ids: &self.tgt[..self.n_tgt],
+                retired: self.tgt_retired,
+            };
+            if self
+                .cover
+                .next_merged(device, &mut self.raw, &targets)
+                .await?
+            {
+                self.cover_look.copy_from_entry(&self.cover.current_entry());
+                self.cover_state = CoverState::Look;
+            } else {
+                self.cover_state = CoverState::Done;
+            }
+        }
+        Ok(self.cover_state == CoverState::Look)
+    }
+
+    /// Takes the tombstone in `cover_look` into the pending group and, when
+    /// a key is next, into that key's coverage.
+    fn take(&mut self, key: Option<&[u8]>) {
+        let l = self.cover_look;
+        if self.grp_n == 0 {
+            self.grp_key = KeyBound::from_slice(&l.start[..l.start_len]).unwrap_or(KeyBound::EMPTY);
+        }
+        self.grp_n += 1;
+        self.grp_bytes += (12 + l.start_len + l.end_len) as u64;
+        self.cover_state = CoverState::Pull;
+        if let Some(k) = key {
+            self.cover_add(l, k);
+        }
+    }
+
+    /// Takes the stream's tombstones that start below `key` (all of them
+    /// when `key` is `None`: the inputs are exhausted) into groups by
+    /// start, and counts each group into the current output while it
+    /// fits. Returns `true` when the output must end first, at
+    /// [`split_after`](Self::split_after); the tombstones not yet taken
+    /// all start past it.
+    async fn share_gap<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        tgt_level: &[TableRef<KEY_MAX>],
+        key: Option<&[u8]>,
+    ) -> Result<bool, Error<D::Error>> {
+        if let Some(k) = key {
+            self.cover_prune(k);
+        }
+        while self.look(device, tgt_level).await? {
+            let l = self.cover_look;
+            let start = &l.start[..l.start_len];
+            if key.is_some_and(|k| start >= k) {
+                break;
+            }
+            if self.grp_n > 0 && start != self.grp_key.as_slice() {
+                // A new start: the pending group is whole.
+                if self.settle_group(1) {
+                    return Ok(true);
+                }
+            }
+            self.take(key);
+        }
+        // The pending group below `key` is whole too.
+        Ok(self.grp_n > 0
+            && key.is_none_or(|k| self.grp_key.as_slice() < k)
+            && self.settle_group(1))
+    }
+
+    /// Takes the stream's tombstones that start at `key` into the pending
+    /// group: they go with the key, into one output.
+    async fn share_at<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        tgt_level: &[TableRef<KEY_MAX>],
+        key: &[u8],
+    ) -> Result<(), Error<D::Error>> {
+        while self.look(device, tgt_level).await? {
+            if &self.cover_look.start[..self.cover_look.start_len] != key {
+                break;
+            }
+            self.take(Some(key));
+        }
+        Ok(())
     }
 
     /// Records that the active set let go, at key `from`, of a tombstone
@@ -659,122 +881,86 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         }
     }
 
-    /// Advances the coverage stream to [`key`](Self::key) and returns the
-    /// highest sequence of a tombstone every reader sees that covers it
-    /// (`0`: none).
-    ///
-    /// Every tombstone starting at or below the key is pulled from the
-    /// stream before this returns, so an input whose whole range lies
-    /// behind a committed output was read to its end while it was still
-    /// live: the stream never touches a retired input's blocks.
-    async fn cover_key<D: BlockDevice>(
-        &mut self,
-        device: &D,
-        tgt_level: &[TableRef<KEY_MAX>],
-    ) -> Result<u64, Error<D::Error>> {
-        if self.cover_state == CoverState::Done && self.n_active == 0 {
-            return Ok(0);
-        }
-        let key_len = self.key_len;
-        // Tombstones ending at or below the key cover nothing from here on.
+    /// Drops the tracked tombstones that end at or below `key`: they cover
+    /// nothing from there on.
+    fn cover_prune(&mut self, key: &[u8]) {
         let mut i = 0;
         while i < self.n_active {
-            if self.active[i].end[..self.active[i].end_len] <= self.key[..key_len] {
+            if self.active[i].end[..self.active[i].end_len] <= *key {
                 self.n_active -= 1;
                 self.active[i] = self.active[self.n_active];
             } else {
                 i += 1;
             }
         }
-        let targets = TargetView {
-            level: tgt_level,
-            ids: &self.tgt[..self.n_tgt],
-        };
-        loop {
-            if self.cover_state == CoverState::Pull {
-                if self
-                    .cover
-                    .next_merged(device, &mut self.raw, &targets)
-                    .await?
-                {
-                    self.cover_look.copy_from_entry(&self.cover.current_entry());
-                    self.cover_state = CoverState::Look;
-                } else {
-                    self.cover_state = CoverState::Done;
-                }
-            }
-            if self.cover_state != CoverState::Look
-                || self.cover_look.start[..self.cover_look.start_len] > self.key[..key_len]
-            {
-                break;
-            }
-            self.cover_state = CoverState::Pull;
-            let r = self.cover_look;
-            if r.seq >= self.oldest_snapshot || r.end[..r.end_len] <= self.key[..key_len] {
-                // Some snapshot cannot see it, or it ends before the key.
-                continue;
-            }
-            // From here on every tracked tombstone covers each key up to
-            // its end, and a key's cover is the highest such sequence. A
-            // tombstone that a newer one reaching at least as far already
-            // covers can never decide it, so only the undominated ones
-            // are tracked: `r` if nothing dominates it, minus whatever it
-            // dominates. Every version a dominated tombstone hides is
-            // hidden (and dropped) by its dominator, so exactness holds.
-            let r_end = &r.end[..r.end_len];
-            if self.active[..self.n_active]
-                .iter()
-                .any(|a| a.seq >= r.seq && a.end[..a.end_len] >= *r_end)
-            {
-                continue;
-            }
-            let mut i = 0;
-            while i < self.n_active {
-                let a = &self.active[i];
-                if a.seq <= r.seq && a.end[..a.end_len] <= *r_end {
-                    self.n_active -= 1;
-                    self.active[i] = self.active[self.n_active];
-                } else {
-                    i += 1;
-                }
-            }
-            if self.n_active < COVER_ACTIVE {
-                self.active[self.n_active] = r;
-                self.n_active += 1;
+    }
+
+    /// Tracks tombstone `r`, which starts at or below `key`, for the
+    /// coverage of `key` and the keys after it.
+    fn cover_add(&mut self, r: OwnedRdel<KEY_MAX>, key: &[u8]) {
+        if r.seq >= self.oldest_snapshot || r.end[..r.end_len] <= *key {
+            // Some snapshot cannot see it, or it ends before the key.
+            return;
+        }
+        let r_end = &r.end[..r.end_len];
+        if self.active[..self.n_active]
+            .iter()
+            .any(|a| a.seq >= r.seq && a.end[..a.end_len] >= *r_end)
+        {
+            return;
+        }
+        let mut i = 0;
+        while i < self.n_active {
+            let a = &self.active[i];
+            if a.seq <= r.seq && a.end[..a.end_len] <= *r_end {
+                self.n_active -= 1;
+                self.active[i] = self.active[self.n_active];
             } else {
-                // Too many at once: keep the newest (dropping hidden
-                // versions stays sound for any subset) and let the oldest
-                // go; the outputs it reaches keep their tombstones.
-                let mut min = 0;
-                for j in 1..COVER_ACTIVE {
-                    if self.active[j].seq < self.active[min].seq {
-                        min = j;
-                    }
-                }
-                if r.seq > self.active[min].seq {
-                    let old = self.active[min];
-                    self.active[min] = r;
-                    Self::evict(
-                        &mut self.inexact,
-                        &mut self.n_inexact,
-                        &self.key[..key_len],
-                        &old.end[..old.end_len],
-                    );
-                } else {
-                    Self::evict(
-                        &mut self.inexact,
-                        &mut self.n_inexact,
-                        &self.key[..key_len],
-                        r_end,
-                    );
-                }
+                i += 1;
             }
         }
+        if self.n_active < COVER_ACTIVE {
+            self.active[self.n_active] = r;
+            self.n_active += 1;
+        } else {
+            // Too many at once: keep the newest (dropping hidden
+            // versions stays sound for any subset) and let the oldest
+            // go; the outputs it reaches keep their tombstones.
+            let mut min = 0;
+            for j in 1..COVER_ACTIVE {
+                if self.active[j].seq < self.active[min].seq {
+                    min = j;
+                }
+            }
+            if r.seq > self.active[min].seq {
+                let old = self.active[min];
+                self.active[min] = r;
+                Self::evict(
+                    &mut self.inexact,
+                    &mut self.n_inexact,
+                    key,
+                    &old.end[..old.end_len],
+                );
+            } else {
+                Self::evict(&mut self.inexact, &mut self.n_inexact, key, r_end);
+            }
+        }
+    }
+
+    /// The highest sequence of a tombstone every reader sees that covers
+    /// [`key`](Self::key) (`0`: none). `share_gap` and `share_at` took
+    /// every tombstone starting at or below the key from the stream, and
+    /// pruned those ending at or below it, before the key was admitted.
+    /// An output that ends before a key leaves only tombstones starting
+    /// past its last key in the stream, so an input whose whole range lies
+    /// behind a committed output was read to its end while it was still
+    /// live: the stream never touches a retired input's blocks.
+    fn cover_key(&self) -> u64 {
         let mut cover = 0;
         for r in &self.active[..self.n_active] {
             cover = cover.max(r.seq);
         }
-        Ok(cover)
+        cover
     }
 
     /// Cursors the merge reads: one per source, plus the concatenating
@@ -837,11 +1023,18 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
     /// seals at most one block, and closing the output seals one more — so
     /// the output ends while that worst case still fits both its data
     /// budget and its one-block index.
-    const fn should_split(&self) -> bool {
-        if self.writer.entry_count() == 0 {
+    const fn should_split(&mut self) -> bool {
+        // An output that holds nothing cannot end; one whose only items
+        // are tombstones ends after the last of them.
+        if self.frontier.len == 0 {
             return false;
         }
-        if self.writer.data_blocks() + self.split_margin > self.data_budget {
+        self.split_after = self.frontier;
+        if !self.share_fits(
+            self.split_margin,
+            self.share_n + self.grp_n,
+            self.share_bytes + self.grp_bytes,
+        ) {
             return true;
         }
         // Every seal adds one index entry of `18 + key` bytes, and at
@@ -910,6 +1103,34 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         head
     }
 
+    /// Whether the output must end before the new key at cursor `best`:
+    /// the tombstones before the key, then the key with the tombstones
+    /// that start at it, must fit the output with the key's worst case
+    /// (ADR-0048).
+    async fn splits_before<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        tgt_level: &[TableRef<KEY_MAX>],
+        best: usize,
+    ) -> Result<bool, Error<D::Error>> {
+        let hkey_len = self.cursors[best].key_len;
+        let mut bkey = [0u8; KEY_MAX];
+        bkey[..hkey_len].copy_from_slice(&self.cursors[best].key[..hkey_len]);
+        let split = self
+            .share_gap(device, tgt_level, Some(&bkey[..hkey_len]))
+            .await?
+            || {
+                self.share_at(device, tgt_level, &bkey[..hkey_len]).await?;
+                self.should_split()
+            };
+        if split {
+            // Nothing of the new key was consumed; the next call starts it
+            // afresh in the next output, with the tombstones taken for it.
+            self.key_state = KeyState::Idle;
+        }
+        Ok(split)
+    }
+
     /// One bounded merge quantum: pushes merged entries into the current
     /// output table until one output block seals ([`MergeOutcome::More`]),
     /// the output is full at a key boundary ([`MergeOutcome::Split`]: the
@@ -944,6 +1165,11 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
             let best = Self::min_key_cursor(&self.cursors[..n]);
             if best == COMPACTION_KMAX {
                 self.key_state = KeyState::Idle;
+                // The tombstones past the last key go to the last output,
+                // or to more outputs when they do not fit one (ADR-0048).
+                if self.share_gap(&*device, tgt_level, None).await? {
+                    return Ok(MergeOutcome::Split);
+                }
                 return Ok(MergeOutcome::Exhausted);
             }
             let head = Self::head_cursor(&self.cursors[..n], best);
@@ -955,12 +1181,17 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
                 || self.key_len != hkey_len
                 || self.key[..hkey_len] != self.cursors[best].key[..hkey_len]
             {
-                if self.should_split() {
-                    // Nothing of the new key was consumed; the next call
-                    // starts it afresh in the next output.
-                    self.key_state = KeyState::Idle;
+                if self.splits_before(&*device, tgt_level, best).await? {
                     return Ok(MergeOutcome::Split);
                 }
+                // The key goes in this output, whole: so do the
+                // tombstones that start at it.
+                self.share_n += self.grp_n;
+                self.share_bytes += self.grp_bytes;
+                self.grp_n = 0;
+                self.grp_bytes = 0;
+                self.frontier = KeyBound::from_slice(&self.cursors[best].key[..hkey_len])
+                    .unwrap_or(KeyBound::EMPTY);
                 self.key[..hkey_len].copy_from_slice(&self.cursors[best].key[..hkey_len]);
                 self.key_len = hkey_len;
                 self.key_state = KeyState::Merging;
@@ -968,7 +1199,7 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
                 if self.may_drop_key(head) {
                     self.key_state = KeyState::Dropping;
                 }
-                self.key_cover = self.cover_key(&*device, tgt_level).await?;
+                self.key_cover = self.cover_key();
             }
             let (seq, tombstone, val_len, expire_at) = {
                 let c = &self.cursors[head];
@@ -1122,6 +1353,11 @@ pub(crate) fn ranges_overlap<const KEY_MAX: usize>(
 pub(crate) struct TargetView<'a, const KEY_MAX: usize> {
     pub(crate) level: &'a [TableRef<KEY_MAX>],
     pub(crate) ids: &'a [u32],
+    /// `ids[..retired]` were retired by the job's commits: they may be
+    /// gone from the level. A stream that runs ahead of the commits
+    /// (coverage, the output share) has taken every tombstone of theirs
+    /// it needs, so one that is gone reads as an empty section.
+    pub(crate) retired: usize,
 }
 
 impl<const KEY_MAX: usize> TargetView<'_, KEY_MAX> {
@@ -1131,6 +1367,9 @@ impl<const KEY_MAX: usize> TargetView<'_, KEY_MAX> {
     fn section<E>(&self, i: usize) -> Option<Result<(u64, u32, KeyBound<KEY_MAX>), Error<E>>> {
         let id = *self.ids.get(i)?;
         let Some(t) = self.level.iter().find(|t| t.id == id) else {
+            if i < self.retired {
+                return Some(Ok((0, 0, KeyBound::EMPTY)));
+            }
             return Some(Err(Error::CorruptManifest));
         };
         Some(
@@ -1654,9 +1893,9 @@ impl<'a, const KEY_MAX: usize> RdelDrop<'a, KEY_MAX> {
     }
 }
 
-/// What the dry run of a job's range-tombstone merge found: enough to
-/// bound every output's range-tombstone section (see
-/// [`RdelDryRun::blocks_bound`]).
+/// What the dry run of a job's range-tombstone merge found: its overlap
+/// depth bounds the pieces that reach into any one output from outside
+/// it (see `Compaction::share_blocks`, ADR-0048).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RdelDryRun {
     /// Merged entries.
@@ -1670,7 +1909,8 @@ pub(crate) struct RdelDryRun {
 
 impl RdelDryRun {
     /// Upper bound on the blocks any one output's clipped share of the
-    /// merged section needs. Two bounds hold, and the smaller is used:
+    /// merged section needs, kept for the tests: outputs now count their
+    /// own share as they go (`Compaction::share_blocks`). Two bounds hold, and the smaller is used:
     ///
     /// - every piece is at most `12 + 2 * KEY_MAX` bytes, and an output
     ///   holds at most `entries` pieces ([`rdel_blocks_bound`]);
@@ -1680,6 +1920,7 @@ impl RdelDryRun {
     ///   its entry contains that key, so at most `depth` pieces are cut at
     ///   each end: the output's bytes are at most
     ///   `bytes + 2 * depth * KEY_MAX`, packed greedily.
+    #[cfg(test)]
     pub(crate) fn blocks_bound<const BLOCK: usize, const KEY_MAX: usize>(&self) -> u64 {
         let by_entries = rdel_blocks_bound::<BLOCK, KEY_MAX>(self.entries);
         let (Ok(n), Ok(bytes), Ok(depth)) = (
@@ -1820,6 +2061,7 @@ impl<const KEY_MAX: usize> OpenEnds<KEY_MAX> {
 /// the next entry no longer fits or the block holds `MAX_RDEL_PER_BLOCK`
 /// entries, so every block but the last holds at least the smaller of
 /// `(BLOCK - trailer) / max_entry` and that cap.
+#[cfg(test)]
 pub(crate) const fn rdel_blocks_bound<const BLOCK: usize, const KEY_MAX: usize>(
     entries: u64,
 ) -> u64 {
@@ -2211,6 +2453,7 @@ mod tests {
         let none = TargetView {
             level: &[],
             ids: &[],
+            retired: 0,
         };
         while block_on(merger.next_merged(dev, &mut raw, &none)).unwrap() {
             let e = merger.current_entry();

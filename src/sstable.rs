@@ -1592,10 +1592,11 @@ pub(crate) fn plan_rdel_blocks<'a, E, const BLOCK: usize>(
 }
 
 /// Range tombstones of maximal size (`12 + 2 * KEY_MAX` bytes) that fit
-/// one rdel block: the per-block floor behind
-/// [`rdel_blocks_bound`](crate::compact::rdel_blocks_bound). 0 when not
+/// one rdel block: the per-block floor behind the tests'
+/// `rdel_blocks_bound`. 0 when not
 /// even one fits (`Db` const-asserts it does).
 #[must_use]
+#[cfg(test)]
 pub(crate) const fn rdel_entries_per_block<const BLOCK: usize, const KEY_MAX: usize>() -> u64 {
     let max_entry = 12 + 2 * KEY_MAX;
     let by_bytes = (BLOCK.saturating_sub(RDEL_TRAILER) / max_entry) as u64;

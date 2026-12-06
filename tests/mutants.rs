@@ -1073,11 +1073,15 @@ fn reserve_drain(seed: u64) -> (u32, u32, u32) {
 
 /// Kills: a tight job that gives up after it committed outputs and
 /// returns `RegionFull`. It freed slots, so the step is progress: seed
-/// 448's fill makes room through such jobs and fills all 28 slots.
+/// 542's drain makes room through such jobs, from 27 slots to 22, and
+/// stops at 27 when the give-up fails the step. (Seed 448's fill showed
+/// it until outputs counted their own range-tombstone share, ADR-0048;
+/// this seed was found by scanning 0..600.)
 #[test]
 fn mut_tight_give_up_after_progress_is_done() {
-    let (db, ..) = reserve_fill(448);
-    assert_eq!(db.slot_stats().used, 28);
+    let (start, _, end) = reserve_drain(542);
+    assert_eq!(start, 27);
+    assert!(end <= 22, "27 -> {end}");
 }
 
 /// Kills: a request that skips its level when no slot is free. With no
@@ -1085,7 +1089,7 @@ fn mut_tight_give_up_after_progress_is_done() {
 /// the request stays open.
 #[test]
 fn mut_request_with_no_free_slot_fails() {
-    let (mut db, mut c, ..) = reserve_fill(448);
+    let (mut db, mut c, ..) = reserve_fill(5);
     let full = db.slot_stats();
     assert_eq!(full.free, 0);
     db.request_compaction(0).unwrap();
@@ -1111,10 +1115,12 @@ fn mut_tight_job_counts_its_outputs() {
 /// Kills: a requested L0 job that picks its sources against all free
 /// slots instead of the free slots less the reserve. It then picks more
 /// tables than it can admit and falls back to one table at a time. Seed
-/// 50 frees 13 of 27 slots with the budget and only 9 without it.
+/// 211 drains 27 slots to 20 with the budget and only to 22 without it.
+/// (Seed 50 showed it until outputs counted their own range-tombstone
+/// share, ADR-0048; this seed was found by scanning 0..400.)
 #[test]
 fn mut_request_sizes_l0_jobs_to_their_budget() {
-    let (start, _, end) = reserve_drain(50);
+    let (start, _, end) = reserve_drain(211);
     assert_eq!(start, 27);
-    assert!(end <= 14, "27 -> {end}");
+    assert!(end <= 20, "27 -> {end}");
 }
