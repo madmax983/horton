@@ -1695,7 +1695,7 @@ impl RdelDryRun {
             n,
             12 + 2 * KEY_MAX,
             BLOCK.saturating_sub(sstable::RDEL_TRAILER),
-            usize::MAX,
+            sstable::MAX_RDEL_PER_BLOCK as usize,
         );
         by_entries.min(by_bytes)
     }
@@ -1817,8 +1817,9 @@ impl<const KEY_MAX: usize> OpenEnds<KEY_MAX> {
 
 /// Upper bound on the blocks `entries` range tombstones occupy, each at
 /// most `12 + 2 * KEY_MAX` bytes. The rdel writer seals a block only when
-/// the next entry no longer fits, so every block but the last holds at
-/// least `(BLOCK - trailer) / max_entry` entries.
+/// the next entry no longer fits or the block holds `MAX_RDEL_PER_BLOCK`
+/// entries, so every block but the last holds at least the smaller of
+/// `(BLOCK - trailer) / max_entry` and that cap.
 pub(crate) const fn rdel_blocks_bound<const BLOCK: usize, const KEY_MAX: usize>(
     entries: u64,
 ) -> u64 {
