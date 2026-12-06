@@ -402,8 +402,11 @@ an open request has work.
   highest sequence first. Per key it keeps the **keep-set**: the newest
   version plus the newest at or below each live snapshot.
 - **Outputs split** at key boundaries when a slot's data budget is nearly
-  full, and **each output commits on its own**: inputs wholly behind it
-  retire, inputs straddling its last key `k` are narrowed to start at
+  full, or before the output's own share of the merged range tombstones
+  would overflow the slot (ADR-0048): tombstones that share a start go
+  in one output, with the key they start at, and an output can end after
+  such a start. **Each output commits on its own**: inputs wholly behind
+  it retire, inputs straddling its last key `k` are narrowed to start at
   `succ(k)`. Range tombstones are clipped to each output's range, and to
   each input's live lower bound.
 - **Drops:** a bottommost point tombstone older than every snapshot, with

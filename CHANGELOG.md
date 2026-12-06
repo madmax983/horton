@@ -11,6 +11,14 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Added
+
+- **`tests/shape_budgets.rs`** drives nine `db_types!` shapes at
+  `MIN_DEVICE_BLOCKS` with entries at their longest (TTL puts, deletes
+  and range deletes, held snapshots) and checks every read against a
+  model, before and after a reopen. It finds issues #81 and #82 on the
+  0.20 code. `SHAPE_SWEEP_SEEDS` runs more seeds.
+
 ### Changed
 
 - **The drainer's stall count starts at the claim** (ADR-0049, issue
@@ -43,6 +51,18 @@ misread (SPEC §4.5).
   entry would take the flush past one index block; flush and retry, as
   for any full memtable. `TableFull` no longer means only that every
   slot is in use. The format is unchanged.
+
+- **Compaction of long-key range tombstones no longer wedges a minimum
+  device** (ADR-0048, issue #82). Every output of a job set aside room
+  for the merged range tombstones of all its inputs, and at
+  `MIN_DEVICE_BLOCKS` that bound for four L0 tables, or for one and its
+  L1 targets, did not fit a slot: every `compact_step` failed with
+  `TableTooLarge`, `flush` answered `NeedsCompaction`, and the store
+  took no more writes. Each output now counts its own share as the
+  merge runs and ends before it would overflow, and an L0 job that
+  still does not fit merges fewer of the oldest tables. Outputs no
+  longer reserve room they do not use, so the same keys can take fewer
+  tables. The format is unchanged.
 
 ## [0.20.0] - 2026-12-04
 
