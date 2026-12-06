@@ -11,6 +11,15 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-06
+
+**The on-disk format is unchanged** (manifest `hrtman11`, SSTable
+`hrtsst05`): v0.21 opens v0.20 images and archives, and v0.20 opens
+v0.21's. A fix release: four bugs that wedged a store or lost data, each
+found by the nightly Snag sessions (#79, #81, #82) or their digest
+(#74), and a test that sweeps `db_types!` shapes for the class they
+share.
+
 ### Added
 
 - **`tests/shape_budgets.rs`** drives nine `db_types!` shapes at
