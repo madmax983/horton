@@ -1,4 +1,4 @@
-# Horton ESP32-S3 RAM budget (v0.20)
+# Horton ESP32-S3 RAM budget (v0.21)
 
 All numbers are **measured** with `core::mem::size_of` /
 `core::mem::size_of_val` on the host (`tests/profile.rs` prints and
@@ -28,8 +28,8 @@ not counted here.
 |---|---|---|
 | `Db` | 25,976 | memtable (with its sorted view: ADR-0026), WAL stage block, manifest, slot map, two shared read buffers (point reads and the block scratch of every `&mut self` call), 2-slot block cache (each slot a 4 KiB image, a tag and 16 chunk sums: ADR-0016), the region layout, the requested-compaction state |
 | `Scan` | 10,880 | one decoded block (with the partial inflate it may keep: ADR-0039), the physical read buffer, cursors; block buffers lent with `use_block_pool` are the caller's and not counted (the profile lends none) |
-| `Compaction` | 59,640 | 8 merge cursors (one logical block each) sharing one physical read buffer, the output table writer, trial-compression scratch, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
-| **Structs** | **96,496** | |
+| `Compaction` | 59,800 | 8 merge cursors (one logical block each) sharing one physical read buffer, the output table writer, trial-compression scratch, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
+| **Structs** | **96,656** | |
 
 ## Measured futures
 
@@ -42,7 +42,7 @@ future, and the executor stores the future: in a static task arena
 | `archive_commit()` | 17,680 | the resurrection review's entry stream over the candidate |
 | `flush()` | 17,648 | table writer (data + index blocks) and trial-compression scratch |
 | `open()` | 7,216 | WAL recovery |
-| `compact_step()` | 3,032 | merge state lives in the caller's `Compaction` |
+| `compact_step()` | 3,072 | merge state lives in the caller's `Compaction` |
 | `get()` | 1,432 | blocks are read through the `Db`'s shared buffers; a table's reader is built from its manifest record, with no footer read to hold state for (ADR-0021) |
 | `ingest_table()` | 608 | copies through the `Db`'s block scratch |
 | `put()`, `delete()`, `write()`, … | ≤ 528 | |
@@ -55,7 +55,7 @@ peak is therefore
 
 ```
 structs + max(largest &mut self future, get + largest scan future)
-= 96,496 + max(17,680, 1,432 + 1,424) = 114,176 bytes
+= 96,656 + max(17,680, 1,432 + 1,424) = 114,336 bytes
 ```
 
 Budget: **114,688 bytes (112 KiB)**, `ESP32S3_RAM_BUDGET` in
@@ -95,6 +95,11 @@ History:
   compression threshold in `Config` (ADR-0030) added 8. A seek's
   partial inflate (ADR-0039) added 8 bytes to each scan block buffer
   (the decode it keeps) and 24 to the scan futures.
+- Still 112 KiB at v0.21, with 352 bytes to spare. `Compaction` grew
+  by 160 bytes: the count of the current output's range-tombstone share
+  and the key it may end after (ADR-0048), and `compact_step()` by 40.
+  It reads the coverage stream it already had: a second stream costs
+  1,640 bytes, more than the budget had left.
 
 ## Context
 
