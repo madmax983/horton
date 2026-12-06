@@ -18,8 +18,10 @@ use common::{MemDevice, block_on, test_config};
 use horton::{BlockDevice, Error, GROUP_BLOCKS_MAX, GroupCommit, GroupOp};
 
 /// 4 KiB blocks, 1 KiB values, a 256-entry memtable over a 64 KiB arena:
-/// room for groups of large units.
-type GroupDb<D> = horton::Db<D, 4096, 256, 1024, 256, 65536, 7, 4, 1024, 8>;
+/// room for groups of large units. Keys are short (16 bytes), so one
+/// index block names every data block such a memtable flushes into
+/// (ADR-0047); with 256-byte keys these groups outgrew it.
+type GroupDb<D> = horton::Db<D, 4096, 16, 1024, 256, 65536, 7, 4, 1024, 8>;
 
 /// The WAL region of `test_config()`.
 const WAL: core::ops::Range<u64> = 8..136;
@@ -272,7 +274,7 @@ fn spanning_unit(first: usize) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 /// The same unit as a `WriteBatch`, for `Db::write`.
-fn as_batch(unit: &[(Vec<u8>, Vec<u8>)]) -> horton::WriteBatch<256, 1024, 16> {
+fn as_batch(unit: &[(Vec<u8>, Vec<u8>)]) -> horton::WriteBatch<16, 1024, 16> {
     let mut b = horton::WriteBatch::new();
     for (k, v) in unit {
         b.put(k, v).expect("op");

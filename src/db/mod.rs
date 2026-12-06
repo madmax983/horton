@@ -1244,12 +1244,21 @@ impl<
                 max: ARENA,
             });
         }
+        if !Self::flush_fits(n, need_arena) {
+            return Err(Error::BatchTooLarge {
+                bytes: need_arena,
+                max: ARENA,
+            });
+        }
         let (slots, arena) = self.memtable_taken();
         if slots.saturating_add(n) > CAP {
             return Err(Error::TableFull);
         }
         if arena.saturating_add(need_arena) > ARENA {
             return Err(Error::ArenaFull);
+        }
+        if !Self::flush_fits(slots.saturating_add(n), arena.saturating_add(need_arena)) {
+            return Err(Error::TableFull);
         }
         // Every block the batch takes must be there before the first is
         // written: a batch cut short by the region's end would leave a
@@ -1325,6 +1334,18 @@ impl<
 
     /// Memtable slots and arena bytes taken, counting records a failed
     /// commit left in the WAL (see [`Unapplied`]).
+    /// Whether a memtable of `slots` entries over `arena` bytes still
+    /// flushes into one table: one index block must name every data block
+    /// the flush can seal (ADR-0047, issue #81). A write that would break
+    /// it gets `TableFull`, so the caller flushes first instead of filling
+    /// a memtable no flush can write.
+    pub(crate) const fn flush_fits(slots: usize, arena: usize) -> bool {
+        sstable::index_holds::<BLOCK>(
+            sstable::flush_data_blocks_bound::<BLOCK>(slots, arena, KEY_MAX, VAL_MAX),
+            KEY_MAX,
+        )
+    }
+
     const fn memtable_taken(&self) -> (usize, usize) {
         (
             self.table.len().saturating_add(self.unapplied.slots),
@@ -1367,14 +1388,17 @@ impl<
             Mutation::Delete { key } => key.len(),
             Mutation::RangeDelete { start, end } => start.len() + end.len(),
         };
+        let (slots, used) = self.memtable_taken();
         if self.unapplied != Unapplied::NONE {
-            let (slots, used) = self.memtable_taken();
             if slots >= CAP {
                 return Err(Error::TableFull);
             }
             if used.saturating_add(arena) > ARENA {
                 return Err(Error::ArenaFull);
             }
+        }
+        if !Self::flush_fits(slots.saturating_add(1), used.saturating_add(arena)) {
+            return Err(Error::TableFull);
         }
         let seq = self
             .next_seq

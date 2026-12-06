@@ -268,13 +268,64 @@ pub(crate) const fn max_flush_data_blocks<const BLOCK: usize>(
     key_max: usize,
     val_max: usize,
 ) -> u64 {
+    data_blocks_bound(cap, arena, key_max, val_max, data_room::<BLOCK>())
+}
+
+/// Upper bound on the data blocks a flush of `n` memtable entries over
+/// `arena` key and value bytes seals (range tombstones counted as if they
+/// were point entries, which only loosens it). Each block gets an index
+/// entry, so the write path admits an entry only while this bound still
+/// fits one index block (ADR-0047, issue #81).
+#[must_use]
+pub(crate) const fn flush_data_blocks_bound<const BLOCK: usize>(
+    n: usize,
+    arena: usize,
+    key_max: usize,
+    val_max: usize,
+) -> u64 {
+    data_blocks_bound(n, arena, key_max, val_max, tight_data_room::<BLOCK>())
+}
+
+/// Greedy-packing bound on the data blocks of `n` point entries over
+/// `arena` key and value bytes, in blocks of `room` payload bytes.
+const fn data_blocks_bound(
+    n: usize,
+    arena: usize,
+    key_max: usize,
+    val_max: usize,
+    room: usize,
+) -> u64 {
     // Point entries: header, key, value, and an optional TTL expiry.
     let emax = ENTRY_HEADER + key_max + val_max + 8;
-    let data_total = arena + cap * (ENTRY_HEADER + 8);
+    let data_total = arena.saturating_add(n.saturating_mul(ENTRY_HEADER + 8));
     // 2048 entries per block: the conversion is exact.
     #[allow(clippy::cast_possible_truncation)]
     let per_block = MAX_ENTRIES_PER_BLOCK as usize;
-    packed_blocks_bound(data_total, cap, emax, data_room::<BLOCK>(), per_block)
+    packed_blocks_bound(data_total, n, emax, room, per_block)
+}
+
+/// Payload bytes a data block of `BLOCK` bytes is sure to offer: the block
+/// less the largest restart tail it can actually carry (the entries of
+/// the smallest size, `ENTRY_HEADER + 1` bytes, that fit it), capped
+/// where a restart offset stops fitting a `u16` (ADR-0045). A block
+/// [`entry_fits`] sealed holds more than this less the entry it refused,
+/// so greedy-packing bounds over it hold. [`data_room`] assumes the
+/// largest tail any block carries instead, which is loose for small
+/// blocks; slot sizing keeps it so that its numbers stay put.
+#[must_use]
+pub(crate) const fn tight_data_room<const BLOCK: usize>() -> usize {
+    let most = BLOCK / (ENTRY_HEADER + 1);
+    #[allow(clippy::cast_possible_truncation)]
+    let cap = MAX_ENTRIES_PER_BLOCK as usize;
+    let entries = if most < cap { most } else { cap };
+    #[allow(clippy::cast_possible_truncation)]
+    let restarts = entries.div_ceil(RESTART_INTERVAL as usize);
+    let room = BLOCK.saturating_sub(restarts * 2 + 2 + CRC_LEN);
+    if room > RESTART_REACH + 1 {
+        RESTART_REACH + 1
+    } else {
+        room
+    }
 }
 
 /// Whether one index block holds `blocks` entries of keys up to
@@ -3858,7 +3909,7 @@ mod tests {
         append_index, bloom_add, bloom_fold, bloom_maybe_contains, bloom_section_blocks, data_room,
         entry_fits, index_last_le_block, index_lookup, index_tail, packed_blocks_bound,
         plan_rdel_blocks, rdel_block_count, rdel_entries_per_block, seal_rdel_block,
-        write_index_tail,
+        tight_data_room, write_index_tail,
     };
     use crate::Error;
     use std::boxed::Box;
@@ -4305,6 +4356,57 @@ mod tests {
         check::<67_400>(13 + 16 + 120 + 8, 4);
         check::<{ 128 * 1024 }>(13 + 16 + 128 + 8, 5);
         check::<{ 256 * 1024 }>(13 + 16 + 30, 6);
+    }
+
+    /// The write path's tighter room (ADR-0047): every block `entry_fits`
+    /// seals holds more than `tight_data_room - emax` bytes, so the
+    /// admission bound never undercounts a flush, at small blocks too.
+    #[test]
+    // Test ranges are far below `u32::MAX`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn the_tight_data_room_bounds_what_entry_fits_seals() {
+        fn check<const BLOCK: usize>(emax: usize, seed: u64) {
+            let mut rng = Rng(seed);
+            let room = tight_data_room::<BLOCK>();
+            assert!(room >= data_room::<BLOCK>());
+            let per_block = MAX_ENTRIES_PER_BLOCK as usize;
+            for _ in 0..200 {
+                let n = 1 + (rng.next() % 3000) as usize;
+                // Mostly the smallest entries, which carry the most restarts.
+                let small = rng.next().is_multiple_of(2);
+                let sizes: Vec<usize> = (0..n)
+                    .map(|_| {
+                        let span = if small { 3 } else { emax - ENTRY_HEADER };
+                        ENTRY_HEADER + 1 + (rng.next() % span as u64) as usize
+                    })
+                    .map(|e| e.min(emax))
+                    .collect();
+                let (mut payload, mut count, mut blocks) = (0usize, 0u64, 0u64);
+                for &e in &sizes {
+                    if !entry_fits::<BLOCK>(payload, count, e) {
+                        assert!(
+                            payload + emax > room || count == MAX_ENTRIES_PER_BLOCK,
+                            "BLOCK {BLOCK}: sealed at {payload} bytes and {count} entries"
+                        );
+                        blocks += 1;
+                        payload = 0;
+                        count = 0;
+                    }
+                    payload += e;
+                    count += 1;
+                }
+                blocks += 1;
+                let total: usize = sizes.iter().sum();
+                assert!(blocks <= packed_blocks_bound(total, n, emax, room, per_block));
+            }
+        }
+        check::<128>(13 + 8 + 8 + 8, 11);
+        check::<512>(13 + 16 + 64 + 8, 12);
+        check::<512>(13 + 24 + 64 + 8, 13);
+        check::<4096>(13 + 100 + 28 + 8, 14);
+        check::<4096>(13 + 4 + 4 + 8, 15);
+        check::<65_536>(13 + 16 + 500 + 8, 16);
+        check::<{ 128 * 1024 }>(13 + 16 + 30, 17);
     }
 
     /// An index block over 64 KiB holds 64 KiB of entries at most: the
