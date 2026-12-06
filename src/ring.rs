@@ -440,6 +440,17 @@ impl<const N: usize> Ring<N> {
         ticket != c && (ticket.wrapping_sub(c) & TICKET_MASK) < (1 << 30)
     }
 
+    /// Whether the cursor has caught up to the head: every claimed ticket
+    /// was drained, skipped or fenced, so nothing is claimed and waiting.
+    /// The drainer starts its stall count only once this is false
+    /// (issue #74, ADR-0049).
+    #[must_use]
+    pub(crate) fn caught_up(&self) -> bool {
+        let c = self.cursor.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Relaxed);
+        h == c
+    }
+
     /// Attempt the generation fence at the cursor (SPEC §6).
     ///
     /// Single consumer only. `compare_exchange(FREE(c) -> FENCED(c))`: on

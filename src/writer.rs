@@ -96,10 +96,9 @@ impl<'r, const N: usize, const KEY_MAX: usize, const VAL_MAX: usize>
 ///   consumed, no sequence number consumed, safe to retry (SPEC §8).
 /// - `publish` returns `Fenced` → the ticket died while claimed (the
 ///   writer stalled past the drainer's budget); transparently re-claim a
-///   fresh ticket (§16 Q4, silent re-claim option). A writer that claims
-///   and publishes before the drainer's next sweep is never fenced; one
-///   descheduled between the two may be, after idle sweeps spent the
-///   stall budget (issue #74).
+///   fresh ticket (§16 Q4, silent re-claim option). A writer that
+///   publishes within the drainer's stall budget of sweeps after its claim
+///   is never fenced; one descheduled for longer may be (ADR-0049).
 /// - Otherwise returns the pending put; poll it to await durability.
 ///
 /// `payload` is the 32-byte ring payload — build it with one of the

@@ -485,10 +485,9 @@ pub struct Drainer<
     pending_has_data: [bool; MAX_WRITES],
     pending_len: usize,
     /// Poll-count stall budget before the drainer fences the cursor.
-    /// Horton owns no clock; the budget counts `sweep` polls that found
-    /// nothing published, idle sweeps of an empty ring included, so a
-    /// claim gets from 1 to `budget + 1` sweeps before a fence (issue
-    /// #74).
+    /// Horton owns no clock; the budget counts `sweep` polls that found a
+    /// claim and nothing published. A sweep of an empty ring resets it, so
+    /// a claim gets `budget + 1` sweeps before a fence (ADR-0049).
     stall_budget: u32,
     stall_polls: u32,
     /// Set on the first write error that a flush does not answer. The
@@ -576,13 +575,14 @@ impl<
     /// polls that find nothing published pass before the drainer fences
     /// the ticket at its cursor.
     ///
-    /// The count runs across idle sweeps too, and restarts only when a
-    /// sweep drains a ticket or the budget runs out. So a writer that claims after a
-    /// run of idle sweeps may be fenced on the first sweep after its
-    /// claim, though it is alive (issue #74). Its `Writer::put` re-claims
-    /// and no write is lost, but a [`SweepOutcome::Fenced`] does not
-    /// prove the writer died: prove that before
-    /// `Ring::force_release_slot`, and do not alert on `Fenced` alone.
+    /// The count starts at a claim: a sweep that finds nothing claimed
+    /// resets it, as does one that drains a ticket or fences. So the
+    /// ticket at the cursor is fenced on the `budget + 1`th sweep that
+    /// finds it claimed and unpublished, never sooner (ADR-0049, issue
+    /// #74). A writer descheduled for that long is fenced though it is
+    /// alive: its `Writer::put` re-claims and no write is lost, but a
+    /// [`SweepOutcome::Fenced`] alone does not prove the writer died.
+    /// Prove that before `Ring::force_release_slot`.
     pub const fn set_stall_budget(&mut self, budget: u32) {
         self.stall_budget = budget;
     }
@@ -900,9 +900,16 @@ impl<
         }
 
         if self.pending_len == 0 {
-            // Nothing published. Stall budget → fence the cursor (the
-            // fence refuses unclaimed head tickets; see
-            // `Ring::fence_cursor`).
+            // Nothing claimed: the ring is idle, and the stall count
+            // starts at the next claim, not before it (issue #74,
+            // ADR-0049).
+            if self.ring.caught_up() {
+                self.stall_polls = 0;
+                return Ok(SweepOutcome::Idle);
+            }
+            // Something is claimed and nothing published. Stall budget →
+            // fence the cursor (the fence refuses unclaimed head tickets;
+            // see `Ring::fence_cursor`).
             self.stall_polls += 1;
             if self.stall_polls > self.stall_budget {
                 self.stall_polls = 0;
