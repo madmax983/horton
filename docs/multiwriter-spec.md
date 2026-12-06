@@ -178,7 +178,8 @@ unchanged.
   timeout MUST NEVER trigger the *release*: releasing the slot while the
   writer might still write payload cells admits torn payloads drained as
   valid. Horton owns no clock; any in-library stall budget is poll-count
-  based, never wall-clock.
+  based, never wall-clock. The drainer's count starts at the claim: a
+  sweep that finds nothing claimed resets it (ADR-0049).
 - **Host-owned death policy:** detecting death is impossible in-library
   (no clock, no OS thread-health API) — the policy lives with the host,
   matching Horton's caller-owned philosophy. `force_release_slot(t)`:

@@ -11,6 +11,14 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Changed
+
+- **The drainer's stall count starts at the claim** (ADR-0049, issue
+  #74). Idle sweeps of an empty ring no longer spend the stall budget,
+  so a claim gets its full `budget + 1` sweeps before a fence. In v0.20
+  a writer that claimed after a run of idle sweeps could be fenced on
+  the first sweep, though it was alive.
+
 ### Fixed
 
 - **A flush of 32,768 or more range tombstones no longer loses data**

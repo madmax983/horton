@@ -2900,6 +2900,75 @@ fn the_stall_budget_sets_when_the_fence_comes() {
     );
 }
 
+/// Issue #74 (ADR-0049): idle sweeps of an empty ring used to spend the
+/// stall budget, so a claim after them was fenced on the first sweep. The
+/// count now starts at the claim: two `Idle` sweeps after it, then
+/// `Fenced`, however long the ring sat idle before.
+#[test]
+fn idle_sweeps_do_not_spend_the_stall_budget() {
+    let (ring, durable) = setup::<4>();
+    let mut drainer = make_drainer::<4, 4>(&ring, &durable);
+    drainer.set_stall_budget(2);
+    for _ in 0..50 {
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Idle
+        );
+    }
+    let t = ring.try_claim().expect("claim");
+    for _ in 0..2 {
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Idle
+        );
+    }
+    assert_eq!(
+        block_on(drainer.sweep()).expect("sweep"),
+        SweepOutcome::Fenced { ticket: t }
+    );
+}
+
+/// A writer that publishes within the budget after its claim is never
+/// fenced, whatever the drainer did while the ring was empty: the
+/// guarantee `Writer::put` documents.
+#[test]
+fn a_claim_published_within_the_budget_is_never_fenced() {
+    let (ring, durable) = setup::<8>();
+    let mut drainer = make_drainer::<8, 4>(&ring, &durable);
+    drainer.set_stall_budget(3);
+    // 14 rounds mix idle runs of 0 to 6 sweeps with delays of 0 to 3,
+    // within the test memtable.
+    for round in 0..14u8 {
+        // A run of idle sweeps, a different length each round.
+        for _ in 0..(round % 7) {
+            assert_eq!(
+                block_on(drainer.sweep()).expect("sweep"),
+                SweepOutcome::Idle
+            );
+        }
+        let t = ring.try_claim().expect("claim");
+        // The writer is descheduled for up to `budget` sweeps.
+        for _ in 0..(round % 4) {
+            assert_eq!(
+                block_on(drainer.sweep()).expect("sweep"),
+                SweepOutcome::Idle,
+                "round {round}"
+            );
+        }
+        let p = put_payload(&[b'k', round], b"v");
+        assert_eq!(
+            ring.publish(t, &p),
+            horton::ring::PublishOutcome::Published,
+            "round {round}"
+        );
+        assert_eq!(
+            block_on(drainer.sweep()).expect("sweep"),
+            SweepOutcome::Swept { tickets: 1 },
+            "round {round}"
+        );
+    }
+}
+
 #[test]
 fn two_dead_tickets_are_each_named_in_turn() {
     // Two claims die together. Each fence comes in its own sweep.
