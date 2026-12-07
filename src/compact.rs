@@ -49,7 +49,7 @@
 
 use core::future::poll_fn;
 
-use crate::compress::CompressScratch;
+use crate::compress::{CompressScratch, Compressor};
 use crate::db::MAX_SNAPSHOTS;
 use crate::device::BlockDevice;
 use crate::error::Error;
@@ -242,10 +242,11 @@ pub struct Compaction<
     /// stale and resets instead of touching the device.
     pub(crate) job_gen: u32,
     pub(crate) writer: TableWriter<BLOCK, BLOOM_BYTES, KEY_MAX>,
-    /// Caller-owned compression scratch for the output tables: when the
-    /// job compresses (`output_blocks`), every sealed data block is
+    /// The compressor's hash table for the output tables: when the job
+    /// compresses (`output_blocks`), every sealed data block is
     /// trial-compressed (see
-    /// [`TableWriter::push`](crate::sstable::TableWriter::push)). Lives
+    /// [`TableWriter::push`](crate::sstable::TableWriter::push)), its
+    /// stream staged in [`raw`](Self::raw) (ADR-0050). Lives
     /// for the job's duration; `const`-constructible so [`new`](Self::new)
     /// stays `const`.
     pub(crate) compress: CompressScratch<BLOCK>,
@@ -256,7 +257,9 @@ pub struct Compaction<
     /// Shared physical-read scratch: one block buffer lent to
     /// [`read_data_block`] on every cursor fill. The physical bytes are
     /// dead once inflated into the cursor's `block`, so the merge cursors
-    /// share this instead of each owning one.
+    /// share this instead of each owning one. It is just as dead while
+    /// the output writer seals a block, so it stages the compressed
+    /// stream then (ADR-0050).
     pub(crate) raw: [u8; BLOCK],
     pub(crate) cursors: [Cursor<BLOCK, KEY_MAX, VAL_MAX>; COMPACTION_KMAX],
     /// The key currently being merged: a sealed output block may interrupt
@@ -1249,11 +1252,16 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
                         tombstone: tombstone || purged,
                         expire_at: if tombstone || purged { 0 } else { expire_at },
                     };
-                    let cs = match self.output_blocks {
-                        OutputBlocks::Compressed => Some(&mut self.compress),
+                    // The physical-read scratch is idle while the
+                    // writer seals: it stages the compressed stream.
+                    let mut cs = match self.output_blocks {
+                        OutputBlocks::Compressed => Some(Compressor {
+                            scratch: &mut self.compress,
+                            out: &mut self.raw,
+                        }),
                         OutputBlocks::Raw => None,
                     };
-                    self.writer.push(device, e, cs).await?
+                    self.writer.push(device, e, cs.as_mut()).await?
                 };
                 // The emitted version is the newest at or below every
                 // threshold it satisfies (versions surface newest-first),
@@ -2278,9 +2286,12 @@ async fn advance_cursor<
 ///
 /// A thin [`Cursor`] driver: it reuses compaction's entry parsing (and
 /// CRC verification), so the resurrection check sees exactly the entries
-/// compaction would merge. Parked on the first entry after
+/// compaction would merge. Built empty with [`new`](Self::new), in the
+/// caller's future, then parked on the first entry by
 /// [`open`](Self::open); [`head`](Self::head) returns `None` once the
-/// table is exhausted.
+/// table is exhausted. Every block read borrows the caller's physical-read
+/// scratch, dead once the block is inflated into the cursor, so the
+/// stream holds one block buffer, not two (ADR-0050).
 pub(crate) struct EntryStream<
     'd,
     D: BlockDevice,
@@ -2289,30 +2300,38 @@ pub(crate) struct EntryStream<
     const VAL_MAX: usize,
 > {
     device: &'d D,
-    /// Physical-read scratch lent to the cursor fills; dead once a block
-    /// is inflated into `cur.block`.
-    raw: [u8; BLOCK],
     cur: Cursor<BLOCK, KEY_MAX, VAL_MAX>,
 }
 
 impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize>
     EntryStream<'d, D, BLOCK, KEY_MAX, VAL_MAX>
 {
-    /// Opens the stream on `tref`'s first entry. A table with no data
-    /// blocks parks exhausted (its head is `None`).
+    /// An exhausted stream over `device`: [`open`](Self::open) it on a
+    /// table. Building it apart from the read keeps one copy of the
+    /// cursor in the caller's future, where an `async` constructor
+    /// returning `Self` would hold two across its read.
+    pub(crate) const fn new(device: &'d D) -> Self {
+        Self {
+            device,
+            cur: Cursor::EMPTY,
+        }
+    }
+
+    /// Parks the stream on `tref`'s first entry. A table with no data
+    /// blocks parks exhausted (its head is `None`). `raw` is the caller's
+    /// physical-read scratch, free again on return.
     ///
     /// # Errors
     ///
     /// [`Error::CorruptBlock`] when a data block fails its CRC or an
     /// entry fails to parse, or [`Error::Device`] on I/O failure.
     pub(crate) async fn open(
-        device: &'d D,
+        &mut self,
         tref: &TableRef<KEY_MAX>,
-    ) -> Result<Self, Error<D::Error>> {
-        let mut cur = Cursor::EMPTY;
-        let mut raw = [0u8; BLOCK];
-        init_cursor(device, &mut raw, tref, &mut cur).await?;
-        Ok(Self { device, raw, cur })
+        raw: &mut [u8; BLOCK],
+    ) -> Result<(), Error<D::Error>> {
+        self.cur = Cursor::EMPTY;
+        init_cursor(self.device, raw, tref, &mut self.cur).await
     }
 
     /// The parked entry's key, sequence, and tombstone flag, or `None`
@@ -2330,14 +2349,15 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
     }
 
     /// Advances past the head entry. Returns `true` when parked on a new
-    /// head, `false` when the table is exhausted.
+    /// head, `false` when the table is exhausted. `raw` as for
+    /// [`open`](Self::open).
     ///
     /// # Errors
     ///
     /// [`Error::CorruptBlock`] when the next block fails its CRC or an
     /// entry fails to parse, or [`Error::Device`] on I/O failure.
-    pub(crate) async fn advance(&mut self) -> Result<bool, Error<D::Error>> {
-        advance_cursor(self.device, &mut self.raw, &mut self.cur).await
+    pub(crate) async fn advance(&mut self, raw: &mut [u8; BLOCK]) -> Result<bool, Error<D::Error>> {
+        advance_cursor(self.device, raw, &mut self.cur).await
     }
 }
 

@@ -1,7 +1,7 @@
 //! Flush: the memtable becomes one `SSTable` in a free table slot.
 
 use super::{Db, Unapplied};
-use crate::compress::CompressScratch;
+use crate::compress::{CompressScratch, Compressor};
 use crate::device::BlockDevice;
 use crate::error::Error;
 use crate::manifest::{KeyBound, ManifestEdit, TableRef};
@@ -242,17 +242,19 @@ impl<
         let base = self.slots.slot_base(slot);
         // Pass 2: stream the blocks — the data section at `base`, then the
         // rdel section right after it, then bloom/index/footer. `cs` is
-        // this flush's compression scratch: when the config compresses
-        // level 0 (not by default, ADR-0030), every data block is
-        // trial-compressed and the compressed form kept when it saves
-        // enough. The writer's block limit is the planned data-block
-        // count: plan and writer share one packing rule, so it is never
-        // reached — but a mismatch fails loudly instead of overrunning
-        // the slot. The rdel section is written through the writer's data
-        // buffer, idle between `seal_data` and `finish_meta`.
-        let mut cs = self.cfg.compresses(0).then(CompressScratch::<BLOCK>::new);
+        // this flush's compressor: when the config compresses level 0
+        // (not by default, ADR-0030), every data block is trial-compressed
+        // and the compressed form kept when it saves enough, its stream
+        // staged in the decompression buffer, which nothing reads during
+        // a flush (ADR-0050). The writer's block limit is the planned
+        // data-block count: plan and writer share one packing rule, so it
+        // is never reached — but a mismatch fails loudly instead of
+        // overrunning the slot. The rdel section is written through the
+        // writer's data buffer, idle between `seal_data` and `finish_meta`.
+        let mut scratch = self.cfg.compresses(0).then(CompressScratch::<BLOCK>::new);
         {
             let device = self.wal.device_mut();
+            let mut cs = Compressor::lend(&mut scratch, self.decomp_scratch.get_mut());
             let table = &self.table;
             let mut w = sstable::TableWriter::<BLOCK, BLOOM_BYTES, KEY_MAX>::new(base, k)
                 .with_block_limit(plan.data_blocks);

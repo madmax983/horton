@@ -191,6 +191,24 @@ fn esp32s3_futures_fit_ram_budget() {
     // The fixes hold: no future carries a stray block buffer.
     let get = max_of(&|n| n == "get");
     assert!(get < 4096, "get future {get} holds a block buffer again");
+    // ADR-0050: the compressor's staging block is lent, not owned, and
+    // its hash table is 2 KiB; the archive review's entry stream holds
+    // one block (its cursor's), not a read buffer and a moved copy.
+    assert_eq!(
+        core::mem::size_of::<horton::compress::CompressScratch<4096>>(),
+        2048,
+        "the compressor owns more than its 16-bit hash table again"
+    );
+    let flush = max_of(&|n| n == "flush");
+    assert!(
+        flush < 2 * 4096 + 4096,
+        "flush future {flush} holds a staging block again"
+    );
+    let archive = max_of(&|n| n == "archive_commit");
+    assert!(
+        archive < 2 * 4096,
+        "archive_commit future {archive} holds a second block buffer again"
+    );
     let ingest = max_of(&|n| n == "ingest_table");
     assert!(
         ingest < 4096,
