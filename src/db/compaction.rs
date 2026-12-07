@@ -1394,11 +1394,16 @@ impl<
         lane: usize,
     ) -> Result<Option<TableRef<KEY_MAX>>, Error<D::Error>> {
         let device = self.wal.device_mut();
-        let cs = match c.output_blocks {
-            crate::compact::OutputBlocks::Compressed => Some(&mut c.compress),
+        // The physical-read scratch is idle while the writer seals: it
+        // stages the compressed stream (ADR-0050).
+        let mut cs = match c.output_blocks {
+            crate::compact::OutputBlocks::Compressed => Some(crate::compress::Compressor {
+                scratch: &mut c.compress,
+                out: &mut c.raw,
+            }),
             crate::compact::OutputBlocks::Raw => None,
         };
-        let data_blocks = c.writer.seal_data(&mut *device, cs).await?;
+        let data_blocks = c.writer.seal_data(&mut *device, cs.as_mut()).await?;
         // A non-final output ends after the key the merge split it at: its
         // last data key, or the start of the last tombstone group it holds.
         let hi = if last_output {

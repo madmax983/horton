@@ -554,14 +554,27 @@ impl<
     /// block buffer never coexist in the caller's future.
     ///
     /// [`check_no_resurrection`]: Self::check_no_resurrection
+    // The block scratch is borrowed across each stream read on purpose
+    // (ADR-0050), never across a probe; `try_borrow_mut` turns a
+    // contended borrow into `Busy`, never a panic.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn check_points_no_resurrection(
         &self,
         candidate: &TableRef<KEY_MAX>,
         key: &mut [u8; KEY_MAX],
         val: &mut [u8; VAL_MAX],
     ) -> Result<(), Error<D::Error>> {
-        let mut stream =
-            EntryStream::<D, BLOCK, KEY_MAX, VAL_MAX>::open(self.wal.device(), candidate).await?;
+        // The stream reads through the `Db`'s block scratch, which no
+        // read below holds across a fill: `read_point` borrows it only
+        // while it runs (ADR-0050).
+        let busy = |_| Error::Busy;
+        let mut stream = EntryStream::<D, BLOCK, KEY_MAX, VAL_MAX>::new(self.wal.device());
+        stream
+            .open(
+                candidate,
+                &mut *self.get_scratch.try_borrow_mut().map_err(busy)?,
+            )
+            .await?;
         // Copy the head key out so the stream borrow ends before the
         // read probes below.
         while let Some((k, seq, tombstone)) = stream.head() {
@@ -594,7 +607,10 @@ impl<
                     }
                 }
             }
-            if !stream.advance().await? {
+            if !stream
+                .advance(&mut *self.get_scratch.try_borrow_mut().map_err(busy)?)
+                .await?
+            {
                 break;
             }
         }

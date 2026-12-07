@@ -43,7 +43,7 @@ pub const COMPRESS_MIN_SAVING: usize = 128;
 
 /// Minimum match length the encoder emits.
 const MIN_MATCH: usize = 4;
-/// Hash-table width: 2^10 single-entry buckets of `u32` (4 KiB). No
+/// Hash-table width: 2^10 single-entry buckets of `u16` (2 KiB). No
 /// chains: each position probes only the most recent same-hash position,
 /// which bounds encode time and keeps the table small.
 const HASH_BITS: u32 = 10;
@@ -76,23 +76,35 @@ impl core::fmt::Display for DecompressError {
     }
 }
 
-/// Caller-owned scratch for one compression pass.
+/// Caller-owned scratch for one compression pass: the encoder's hash
+/// table, 2 KiB.
 ///
-/// The hash table and the compressed-output staging both live here, so
-/// compression allocates nothing: the caller (flush, compaction)
-/// owns a `CompressScratch<BLOCK>` for the duration of the job.
+/// Compression allocates nothing: the caller (flush, compaction) owns a
+/// `CompressScratch<BLOCK>` for the duration of the job, and lends the
+/// encoder a block-sized buffer to stage the compressed stream in
+/// ([`compress`](Self::compress)). The staging buffer is lent rather
+/// than owned so that a caller with an idle block buffer at seal time
+/// (compaction's physical-read scratch, the `Db`'s decompression
+/// buffer during a flush) pays nothing for it (ADR-0050).
 ///
-/// Note: `BLOCK` here sizes the output staging (`BLOCK - 4` usable).
+/// Note: `BLOCK` sizes the output staging (`BLOCK - 4` usable).
 /// The logical block passed to [`CompressScratch::compress`] must be
 /// exactly `BLOCK - 4` bytes — the full data-block body the writer
 /// seals (entries, zero fill, restart trailer).
 pub struct CompressScratch<const BLOCK: usize> {
-    /// Last-seen position per hash bucket, `u32::MAX` = empty.
-    head: [u32; HASH_SIZE],
-    /// Staging for the compressed stream; valid up to `out_len`.
-    out: [u8; BLOCK],
-    out_len: usize,
+    /// Last-seen position per hash bucket, its low 16 bits
+    /// ([`EMPTY`]: none). A match reaches at most 32 KiB back, so the low
+    /// bits name the position exactly wherever a match could use it
+    /// (see [`Encoder::candidate`]).
+    head: [u16; HASH_SIZE],
 }
+
+/// An empty hash bucket. No position of a block of at most 64 KiB has
+/// these low bits (the encoder hashes positions below `BLOCK - 7`).
+const EMPTY: u16 = u16::MAX;
+
+/// Farthest back a match may reach.
+const WINDOW: usize = 32768;
 
 impl<const BLOCK: usize> Default for CompressScratch<BLOCK> {
     /// Same as [`new`](Self::new).
@@ -102,34 +114,24 @@ impl<const BLOCK: usize> Default for CompressScratch<BLOCK> {
 }
 
 impl<const BLOCK: usize> CompressScratch<BLOCK> {
-    /// Creates zeroed scratch. `const` so callers can park it in a
+    /// Creates empty scratch. `const` so callers can park it in a
     /// struct or on the stack without runtime initialization cost.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            head: [u32::MAX; HASH_SIZE],
-            out: [0u8; BLOCK],
-            out_len: 0,
+            head: [EMPTY; HASH_SIZE],
         }
     }
 
-    /// The compressed bytes of the last successful [`compress`](Self::compress)
-    /// call: `&self.compressed()[..len]` where `len` is the returned length.
-    #[must_use]
-    pub fn compressed(&self) -> &[u8] {
-        &self.out[..self.out_len]
-    }
-
-    /// Compresses `src` (exactly `BLOCK - 4` bytes) into the staging
-    /// buffer.
+    /// Compresses `src` (exactly `BLOCK - 4` bytes) into `out`.
     ///
     /// Returns `Some(clen)` when the encoding is at least
     /// [`COMPRESS_MIN_SAVING`] bytes smaller than the input **and** fits
-    /// the 15-bit length field of the block trailer flag; the bytes are
-    /// then available via [`compressed`](Self::compressed). Returns
-    /// `None` when the block should be stored raw. Never panics.
-    pub fn compress(&mut self, src: &[u8]) -> Option<usize> {
-        self.compress_chunked(src, &[], &mut [], 0)
+    /// the 15-bit length field of the block trailer flag; the stream is
+    /// then `out[..clen]`. Returns `None` when the block should be stored
+    /// raw, and `out` holds nothing of use. Never panics.
+    pub fn compress(&mut self, src: &[u8], out: &mut [u8; BLOCK]) -> Option<usize> {
+        self.compress_chunked(src, out, &[], &mut [], 0)
     }
 
     /// [`compress`](Self::compress) in chunks (entry points, ADR-0040):
@@ -145,6 +147,7 @@ impl<const BLOCK: usize> CompressScratch<BLOCK> {
     pub fn compress_chunked(
         &mut self,
         src: &[u8],
+        out: &mut [u8; BLOCK],
         bounds: &[usize],
         points: &mut [(usize, usize)],
         reserve: usize,
@@ -153,9 +156,61 @@ impl<const BLOCK: usize> CompressScratch<BLOCK> {
         if src.len() != body || points.len() < bounds.len() {
             return None;
         }
-        self.head = [u32::MAX; HASH_SIZE];
-        self.out_len = 0;
+        self.head = [EMPTY; HASH_SIZE];
+        let mut enc = Encoder {
+            head: &mut self.head,
+            out,
+            out_len: 0,
+        };
+        enc.encode(src, body, bounds, points, reserve)
+    }
+}
 
+/// What a table writer trial-compresses its data blocks with.
+///
+/// The encoder's hash table and a block buffer to stage each stream in,
+/// both the caller's (see
+/// [`TableWriter::push`](crate::sstable::TableWriter::push)).
+///
+/// `out` holds nothing between seals: lend any block buffer that is idle
+/// while the writer seals (ADR-0050).
+pub struct Compressor<'a, const BLOCK: usize> {
+    /// The encoder's hash table.
+    pub scratch: &'a mut CompressScratch<BLOCK>,
+    /// Staging for one compressed stream.
+    pub out: &'a mut [u8; BLOCK],
+}
+
+impl<'a, const BLOCK: usize> Compressor<'a, BLOCK> {
+    /// `out` lent to `scratch`, when there is one: `None` (store every
+    /// block raw) otherwise.
+    #[must_use]
+    pub fn lend(
+        scratch: &'a mut Option<CompressScratch<BLOCK>>,
+        out: &'a mut [u8; BLOCK],
+    ) -> Option<Self> {
+        scratch.as_mut().map(|scratch| Self { scratch, out })
+    }
+}
+
+/// One encode: the hash table and the staging buffer it writes.
+struct Encoder<'a> {
+    head: &'a mut [u16; HASH_SIZE],
+    out: &'a mut [u8],
+    out_len: usize,
+}
+
+impl Encoder<'_> {
+    /// The encode proper: [`CompressScratch::compress_chunked`] over a
+    /// cleared table and an empty staging buffer.
+    fn encode(
+        &mut self,
+        src: &[u8],
+        body: usize,
+        bounds: &[usize],
+        points: &mut [(usize, usize)],
+        reserve: usize,
+    ) -> Option<usize> {
         let mut ip = 0usize; // input position
         let mut anchor = 0usize; // start of pending literals
         // Positions since the last match. Past `1 << SKIP_TRIGGER` of
@@ -184,14 +239,13 @@ impl<const BLOCK: usize> CompressScratch<BLOCK> {
             }
             let word = load_u32(src, ip);
             let h = hash(word);
-            let cand = self.head[h] as usize;
+            let found = self.candidate(h, ip);
             self.insert_at(h, ip);
-            // `u32::MAX` (an empty bucket) is never below `ip`.
-            if cand >= ip || cand < floor || ip - cand > 32768 || load_u32(src, cand) != word {
+            let Some(cand) = found.filter(|&c| c >= floor && load_u32(src, c) == word) else {
                 ip += 1 + (misses >> SKIP_TRIGGER);
                 misses += 1;
                 continue;
-            }
+            };
             misses = 0;
             // Four bytes match; count the rest, capped so one token pair
             // stays sane.
@@ -279,13 +333,39 @@ impl<const BLOCK: usize> CompressScratch<BLOCK> {
         hash(load_u32(src, p))
     }
 
-    /// Records `p` in bucket `h`, which the caller has already hashed.
+    /// Records `p` in bucket `h`, which the caller has already hashed:
+    /// its low 16 bits.
     const fn insert_at(&mut self, h: usize, p: usize) {
-        // `p` indexes `src`, whose length is at most `BLOCK`
-        // (a few KiB): the narrowing cast is exact.
+        // The low bits, by design: `candidate` widens them back.
         #[allow(clippy::cast_possible_truncation)]
-        let p32 = p as u32;
-        self.head[h] = p32;
+        let low = p as u16;
+        self.head[h] = low;
+    }
+
+    /// The position bucket `h` names as a match for `ip`, when it lies
+    /// within the window: `None` for an empty bucket, or one that names
+    /// `ip` itself or a position more than [`WINDOW`] bytes back.
+    ///
+    /// The bucket holds the low 16 bits of a position `p < ip`, and the
+    /// distance `ip - p` is those bits subtracted from `ip`'s, modulo
+    /// 2^16. A distance up to `WINDOW` is exact in 16 bits, so in a block
+    /// of at most 64 KiB, where no position is [`EMPTY`], this is the
+    /// candidate a full-width table finds, and the encoder's output is
+    /// the same byte for byte. In a larger block a position 64 KiB or
+    /// more back may alias one inside the window; the encoder checks the
+    /// four bytes at every candidate, so that costs at most a different
+    /// (still correct) match.
+    const fn candidate(&self, h: usize, ip: usize) -> Option<usize> {
+        let low = self.head[h];
+        if low == EMPTY {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let dist = (ip as u16).wrapping_sub(low) as usize;
+        if dist == 0 || dist > WINDOW || dist > ip {
+            return None;
+        }
+        Some(ip - dist)
     }
 
     /// Records position `p` in the hash table. No-op near the tail.
@@ -949,8 +1029,9 @@ mod tests {
 
     fn compressed<const B: usize>(block: &[u8]) -> Option<Vec<u8>> {
         let mut cs = Box::new(CompressScratch::<B>::new());
-        let clen = cs.compress(block)?;
-        Some(cs.compressed()[..clen].to_vec())
+        let mut stage = [0u8; B];
+        let clen = cs.compress(block, &mut stage)?;
+        Some(stage[..clen].to_vec())
     }
 
     #[test]
@@ -1140,18 +1221,19 @@ mod tests {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let block = compressible(&mut rng, 4092);
             let mut cs = Box::new(CompressScratch::<4096>::new());
-            let plain = cs.compress(&block).map(|n| cs.compressed()[..n].to_vec());
+            let mut stage = [0u8; 4096];
+            let plain = cs.compress(&block, &mut stage).map(|n| stage[..n].to_vec());
             let same = cs
-                .compress_chunked(&block, &[], &mut [], 0)
-                .map(|n| cs.compressed()[..n].to_vec());
+                .compress_chunked(&block, &mut stage, &[], &mut [], 0)
+                .map(|n| stage[..n].to_vec());
             assert_eq!(plain, same, "no bounds is the plain compress");
             let bounds = bounds_every(4092, 200 + rng.below(900));
             let mut points = std::vec![(0usize, 0usize); bounds.len()];
-            let Some(n) = cs.compress_chunked(&block, &bounds, &mut points, 0) else {
+            let Some(n) = cs.compress_chunked(&block, &mut stage, &bounds, &mut points, 0) else {
                 continue;
             };
             chunked_blocks += 1;
-            let stream = cs.compressed()[..n].to_vec();
+            let stream = stage[..n].to_vec();
             let mut out = std::vec![0u8; 4092];
             assert_eq!(decompress(&stream, &mut out), Ok(4092));
             assert_eq!(out, block);
@@ -1207,16 +1289,17 @@ mod tests {
             let block = compressible(&mut rng, 4092);
             // Plain streams, and chunked ones, whose points are clean.
             let mut cs = Box::new(CompressScratch::<4096>::new());
+            let mut stage = [0u8; 4096];
             let bounds = if seed % 2 == 0 {
                 bounds_every(4092, 300)
             } else {
                 Vec::new()
             };
             let mut points = std::vec![(0usize, 0usize); bounds.len()];
-            let Some(n) = cs.compress_chunked(&block, &bounds, &mut points, 0) else {
+            let Some(n) = cs.compress_chunked(&block, &mut stage, &bounds, &mut points, 0) else {
                 continue;
             };
-            let stream = cs.compressed()[..n].to_vec();
+            let stream = stage[..n].to_vec();
             let toks = tokens(&stream, 4092);
             for k in toks.iter().skip(1).step_by(3) {
                 let reaches_below = toks
@@ -1263,12 +1346,13 @@ mod tests {
             let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
             let block = compressible(&mut rng, 4092);
             let mut cs = Box::new(CompressScratch::<4096>::new());
+            let mut stage = [0u8; 4096];
             let bounds = bounds_every(4092, 700);
             let mut points = std::vec![(0usize, 0usize); bounds.len()];
-            let Some(n) = cs.compress_chunked(&block, &bounds, &mut points, 0) else {
+            let Some(n) = cs.compress_chunked(&block, &mut stage, &bounds, &mut points, 0) else {
                 continue;
             };
-            let stream = cs.compressed()[..n].to_vec();
+            let stream = stage[..n].to_vec();
             let toks = tokens(&stream, 4092);
             for i in 0..points.len() {
                 for (ds, dt) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1), (3, 5), (0, 64)] {
@@ -1308,12 +1392,13 @@ mod tests {
             let mut rng = Rng(seed.wrapping_mul(0xA076_1D64_78BD_642F));
             let block = compressible(&mut rng, 4092);
             let mut cs = Box::new(CompressScratch::<4096>::new());
+            let mut stage = [0u8; 4096];
             let bounds = bounds_every(4092, 400 + rng.below(800));
             let mut points = std::vec![(0usize, 0usize); bounds.len()];
-            let Some(n) = cs.compress_chunked(&block, &bounds, &mut points, 0) else {
+            let Some(n) = cs.compress_chunked(&block, &mut stage, &bounds, &mut points, 0) else {
                 continue;
             };
-            let mut stream = cs.compressed()[..n].to_vec();
+            let mut stream = stage[..n].to_vec();
             for _ in 0..rng.below(3) {
                 let at = rng.below(stream.len());
                 stream[at] = u8::try_from(rng.below(256)).unwrap();

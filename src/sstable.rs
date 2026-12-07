@@ -57,7 +57,7 @@
 use core::future::poll_fn;
 
 use crate::cache::CachePort;
-use crate::compress::{CompressScratch, Inflate};
+use crate::compress::{Compressor, Inflate};
 use crate::crc::crc32;
 use crate::device::BlockDevice;
 use crate::error::Error;
@@ -814,7 +814,7 @@ async fn seal_block<D: BlockDevice, const BLOCK: usize>(
     buf: &mut [u8; BLOCK],
     payload_len: usize,
     restarts: Option<&[u16]>,
-    mut compress: Option<&mut CompressScratch<BLOCK>>,
+    mut compress: Option<&mut Compressor<'_, BLOCK>>,
 ) -> Result<(), Error<D::Error>> {
     let body_end = BLOCK - CRC_LEN;
     if let Some(rs) = restarts {
@@ -878,7 +878,7 @@ async fn seal_block<D: BlockDevice, const BLOCK: usize>(
 fn compress_data_block<const BLOCK: usize>(
     buf: &mut [u8; BLOCK],
     rs: &[u16],
-    cs: &mut CompressScratch<BLOCK>,
+    cs: &mut Compressor<'_, BLOCK>,
 ) {
     let body_end = BLOCK - CRC_LEN;
     let mut bounds = [0usize; points::MAX_POINTS];
@@ -887,10 +887,15 @@ fn compress_data_block<const BLOCK: usize>(
     let mut clen = None;
     if nb > 0 {
         let reserve = points::table_len(nb);
-        clen = cs.compress_chunked(&buf[..body_end], &bounds[..nb], &mut found, reserve);
-        let holds = clen.is_some_and(|n| {
-            crate::compress::points_hold(&cs.compressed()[..n], body_end, &found[..nb])
-        });
+        clen = cs.scratch.compress_chunked(
+            &buf[..body_end],
+            cs.out,
+            &bounds[..nb],
+            &mut found,
+            reserve,
+        );
+        let holds = clen
+            .is_some_and(|n| crate::compress::points_hold(&cs.out[..n], body_end, &found[..nb]));
         debug_assert!(
             clen.is_none() || holds,
             "the encoder's entry points do not hold"
@@ -907,13 +912,13 @@ fn compress_data_block<const BLOCK: usize>(
         }
     }
     if nb == 0 {
-        clen = cs.compress(&buf[..body_end]);
+        clen = cs.scratch.compress(&buf[..body_end], cs.out);
     }
     let Some(clen) = clen else {
         return;
     };
     let (body, _) = buf.split_at_mut(body_end);
-    body[..clen].copy_from_slice(&cs.compressed()[..clen]);
+    body[..clen].copy_from_slice(&cs.out[..clen]);
     body[clen..body_end].fill(0);
     if nb > 0 {
         points::write_table(&mut body[..body_end - 2], &found[..nb], &bounds[..nb]);
@@ -1150,7 +1155,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     /// longer fits. Returns [`PushOutcome::BlockSealed`] exactly when a
     /// device write happened.
     ///
-    /// `compress` is the caller's compression scratch (`None` = store raw).
+    /// `compress` is the caller's [`Compressor`]: hash table and staging buffer (`None` = store raw).
     /// A sealed data block is trial-compressed; the compressed form is
     /// kept only when it saves at least
     /// [`COMPRESS_MIN_SAVING`](crate::compress::COMPRESS_MIN_SAVING) bytes.
@@ -1165,7 +1170,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
         &mut self,
         device: &mut D,
         e: SstEntry<'_>,
-        compress: Option<&mut CompressScratch<BLOCK>>,
+        compress: Option<&mut Compressor<'_, BLOCK>>,
     ) -> Result<PushOutcome, Error<D::Error>> {
         let (elen, kl, vl) = entry_sizes::<D::Error>(&e)?;
         if e.key.len() > KEY_MAX {
@@ -1262,7 +1267,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     pub async fn seal_data<D: BlockDevice>(
         &mut self,
         device: &mut D,
-        compress: Option<&mut CompressScratch<BLOCK>>,
+        compress: Option<&mut Compressor<'_, BLOCK>>,
     ) -> Result<u64, Error<D::Error>> {
         if self.n > 0 {
             if self.data_blocks >= self.data_limit {
@@ -1278,7 +1283,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     async fn seal_current<D: BlockDevice>(
         &mut self,
         device: &mut D,
-        compress: Option<&mut CompressScratch<BLOCK>>,
+        compress: Option<&mut Compressor<'_, BLOCK>>,
     ) -> Result<(), Error<D::Error>> {
         let id = self
             .base
@@ -1447,12 +1452,12 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     /// [`Error::TableTooLarge`] when the table outgrows its block limit, or
     /// [`Error::Device`] on I/O failure.
     ///
-    /// `compress` is the caller's compression scratch (`None` = store raw);
+    /// `compress` is the caller's [`Compressor`] (`None` = store raw);
     /// see [`push`](TableWriter::push).
     pub async fn finish<D: BlockDevice>(
         &mut self,
         device: &mut D,
-        compress: Option<&mut CompressScratch<BLOCK>>,
+        compress: Option<&mut Compressor<'_, BLOCK>>,
     ) -> Result<FinishedTable<KEY_MAX>, Error<D::Error>> {
         self.seal_data(device, compress).await?;
         self.finish_meta(device, 0, u64::MAX).await
@@ -1472,7 +1477,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
 /// flushed at the end, so the table is durable before the manifest commit
 /// that makes it visible.
 ///
-/// `compress` is the caller's compression scratch (`None` = store all data
+/// `compress` is the caller's [`Compressor`] (`None` = store all data
 /// blocks raw); see [`TableWriter::push`].
 ///
 /// # Errors
@@ -1491,7 +1496,7 @@ pub async fn write_table<
     base: u64,
     k: u8,
     entries: impl Iterator<Item = SstEntry<'a>>,
-    compress: Option<&mut CompressScratch<BLOCK>>,
+    compress: Option<&mut Compressor<'_, BLOCK>>,
 ) -> Result<u64, Error<D::Error>>
 where
     D: BlockDevice,
@@ -4867,7 +4872,7 @@ mod partial_inflate_tests {
         inflate_data_block, lookup_data_block, lookup_image, lookup_image_checked,
     };
     use crate::Error;
-    use crate::compress::CompressScratch;
+    use crate::compress::{CompressScratch, Compressor};
     use crate::device::BlockDevice;
     use core::future::Future;
     use core::pin::pin;
@@ -4973,7 +4978,12 @@ mod partial_inflate_tests {
         }
         let mut dev = Ram(std::vec![[0u8; B]; 512]);
         let mut w = TableWriter::<B, 64, 32>::new(0, 3);
-        let mut cs = CompressScratch::<B>::new();
+        let mut scratch = CompressScratch::<B>::new();
+        let mut stage = [0u8; B];
+        let mut cs = compressible.then_some(Compressor {
+            scratch: &mut scratch,
+            out: &mut stage,
+        });
         for (key, val, seq, tomb, expire) in &entries {
             let e = SstEntry {
                 key,
@@ -4982,10 +4992,9 @@ mod partial_inflate_tests {
                 tombstone: *tomb,
                 expire_at: *expire,
             };
-            let cs = compressible.then_some(&mut cs);
-            block_on(w.push(&mut dev, e, cs)).unwrap();
+            block_on(w.push(&mut dev, e, cs.as_mut())).unwrap();
         }
-        let done = block_on(w.finish(&mut dev, compressible.then_some(&mut cs))).unwrap();
+        let done = block_on(w.finish(&mut dev, cs.as_mut())).unwrap();
         (dev, done.data_blocks)
     }
 
@@ -5460,6 +5469,7 @@ mod partial_inflate_tests {
         let rs: Vec<u16> = (0..64u16).map(|i| i * 256).collect();
         let pattern: [u8; 16] = *b"sensor/00042=ok;";
         let mut cs = std::boxed::Box::new(CompressScratch::<BIG>::new());
+        let mut stage = [0u8; BIG];
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let (mut plain_only, mut with_points, mut raw) = (0, 0, 0);
         for pct in 0..=100u64 {
@@ -5487,8 +5497,15 @@ mod partial_inflate_tests {
                 }
                 buf[body - 2..body].copy_from_slice(&64u16.to_le_bytes());
                 let logical = buf.clone();
-                let plain = cs.compress(&logical[..body]).is_some();
-                super::compress_data_block(&mut buf, &rs, &mut cs);
+                let plain = cs.compress(&logical[..body], &mut stage).is_some();
+                super::compress_data_block(
+                    &mut buf,
+                    &rs,
+                    &mut Compressor {
+                        scratch: &mut cs,
+                        out: &mut stage,
+                    },
+                );
                 let flag = u16::from_le_bytes([buf[body - 2], buf[body - 1]]);
                 let compressed = flag & 0x8000 != 0;
                 assert_eq!(compressed, plain, "{pct}% random bytes");
@@ -5531,6 +5548,7 @@ mod partial_inflate_tests {
         let body = BIG - CRC_LEN;
         let rs: Vec<u16> = (0..64u16).map(|i| i * 256).collect();
         let mut cs = std::boxed::Box::new(CompressScratch::<BIG>::new());
+        let mut stage = [0u8; BIG];
         let mut rng = 0x2545_F491_4F6C_DD1Du64;
         let mut buf = std::boxed::Box::new([0u8; BIG]);
         let mut pat = [0u8; 4096];
@@ -5557,14 +5575,22 @@ mod partial_inflate_tests {
         let mut found = [(0usize, 0usize); crate::points::MAX_POINTS];
         let chunked = cs.compress_chunked(
             &logical[..body],
+            &mut stage,
             &bounds[..nb],
             &mut found,
             crate::points::table_len(nb),
         );
         assert!(chunked.is_none(), "the cuts are what make it miss");
-        let plain = cs.compress(&logical[..body]).unwrap();
+        let plain = cs.compress(&logical[..body], &mut stage).unwrap();
         assert!(plain < body / 2, "{plain}");
-        super::compress_data_block(&mut buf, &rs, &mut cs);
+        super::compress_data_block(
+            &mut buf,
+            &rs,
+            &mut Compressor {
+                scratch: &mut cs,
+                out: &mut stage,
+            },
+        );
         let flag = u16::from_le_bytes([buf[body - 2], buf[body - 1]]);
         assert_eq!(
             flag,
@@ -5694,7 +5720,7 @@ mod partial_inflate_tests {
 mod ratio_cost {
     extern crate std;
     use super::{CRC_LEN, POINT_LEN, SstEntry, TableWriter, inflate_data_block};
-    use crate::compress::CompressScratch;
+    use crate::compress::{CompressScratch, Compressor};
     use crate::device::BlockDevice;
     use core::future::Future;
     use core::pin::pin;
@@ -5741,6 +5767,7 @@ mod ratio_cost {
         let mut dev = Ram::<B>(std::vec![[0u8; B]; 4096]);
         let mut w = TableWriter::<B, 64, 64>::new(0, 3);
         let mut cs = CompressScratch::<B>::new();
+        let mut stage = [0u8; B];
         for (i, (k, v)) in entries.iter().enumerate() {
             let e = SstEntry {
                 key: k,
@@ -5749,9 +5776,24 @@ mod ratio_cost {
                 tombstone: false,
                 expire_at: 0,
             };
-            block_on(w.push(&mut dev, e, Some(&mut cs))).unwrap();
+            block_on(w.push(
+                &mut dev,
+                e,
+                Some(&mut Compressor {
+                    scratch: &mut cs,
+                    out: &mut stage,
+                }),
+            ))
+            .unwrap();
         }
-        let done = block_on(w.finish(&mut dev, Some(&mut cs))).unwrap();
+        let done = block_on(w.finish(
+            &mut dev,
+            Some(&mut Compressor {
+                scratch: &mut cs,
+                out: &mut stage,
+            }),
+        ))
+        .unwrap();
         let body = B - CRC_LEN;
         let (
             mut chunked,
@@ -5782,7 +5824,7 @@ mod ratio_cost {
                 body
             };
             chunked += stored;
-            let p = cs.compress(&logical[..body]).unwrap_or(body);
+            let p = cs.compress(&logical[..body], &mut stage).unwrap_or(body);
             plain += p;
             if compressed {
                 comp_chunked += stored;
