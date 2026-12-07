@@ -14,7 +14,7 @@ misread (SPEC §4.5).
 ### Fixed
 
 - **Region pressure merges a lone level-0 table** (issue #93,
-  ADR-0050). Pressure used to select level 0 only at two tables, so a
+  ADR-0051). Pressure used to select level 0 only at two tables, so a
   region whose slots above the reserve were the bottom's plus one (for
   example `levels: 2, tables_per_level: 2` at `MIN_DEVICE_BLOCKS`)
   answered `RegionFull` with about 1 KB of live data. Now any level

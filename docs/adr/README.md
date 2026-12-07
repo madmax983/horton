@@ -61,7 +61,7 @@ history keeps it); its §9 milestone log now lives in
 | [0047](0047-writes-keep-a-flush-within-one-index.md) | Every write path refuses, with `TableFull`, an entry that would take the memtable's flush past what one index block names, so a flush of long entries never wedges on `TableTooLarge` (issue #81); format unchanged |
 | [0048](0048-outputs-split-on-their-tombstone-share.md) | Each compaction output counts its own share of the merged range tombstones and ends before it would overflow its slot, instead of every output reserving the whole job's bound; an L0 job that still does not fit merges fewer tables. A store at `MIN_DEVICE_BLOCKS` with long-key tombstones keeps compacting (issue #82); format unchanged |
 | [0049](0049-the-stall-count-starts-at-the-claim.md) | A drainer sweep of an empty ring resets the stall count, so a claim always gets its full budget of sweeps before a fence and idle sweeps no longer fence live writers early (issue #74); behaviour only |
-| [0050](0050-pressure-merges-a-lone-level-0-table.md) | Under region pressure a level above the bottom wants a job once it holds any table, level 0 included, so a lone L0 table merges into the level below instead of the store answering `RegionFull` with almost no data (issue #93); behaviour only |
+| [0051](0051-pressure-merges-a-lone-level-0-table.md) | Under region pressure a level above the bottom wants a job once it holds any table, level 0 included, so a lone L0 table merges into the level below instead of the store answering `RegionFull` with almost no data (issue #93); behaviour only |
 
 ## Adding a record
 

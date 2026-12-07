@@ -1,4 +1,4 @@
-# ADR-0050: Region pressure merges a lone level-0 table
+# ADR-0051: Region pressure merges a lone level-0 table
 
 Status: Accepted (v0.22, 2026-12-07)
 

@@ -34,7 +34,7 @@ slot.
   rewritten with its small neighbours instead of moved.
 - **Selection.** Full levels first, deepest first; then, when flush is
   down to the compaction reserve, pressure pushes down intermediate
-  levels and L0 (two or more tables; one or more since ADR-0050). A job
+  levels and L0 (two or more tables; one or more since ADR-0051). A job
   is admitted only when the free slots cover its need (`1 + ceil(source
   data / (slot − 5))`); L0 jobs shrink to their oldest tables to fit.
   The bottom level has no table cap.
