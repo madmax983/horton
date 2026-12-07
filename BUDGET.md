@@ -1,4 +1,4 @@
-# Horton ESP32-S3 RAM budget (v0.21)
+# Horton ESP32-S3 RAM budget (v0.22)
 
 All numbers are **measured** with `core::mem::size_of` /
 `core::mem::size_of_val` on the host (`tests/profile.rs` prints and
@@ -28,8 +28,8 @@ not counted here.
 |---|---|---|
 | `Db` | 25,976 | memtable (with its sorted view: ADR-0026), WAL stage block, manifest, slot map, two shared read buffers (point reads and the block scratch of every `&mut self` call), 2-slot block cache (each slot a 4 KiB image, a tag and 16 chunk sums: ADR-0016), the region layout, the requested-compaction state |
 | `Scan` | 10,880 | one decoded block (with the partial inflate it may keep: ADR-0039), the physical read buffer, cursors; block buffers lent with `use_block_pool` are the caller's and not counted (the profile lends none) |
-| `Compaction` | 59,800 | 8 merge cursors (one logical block each) sharing one physical read buffer, the output table writer, trial-compression scratch, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
-| **Structs** | **96,656** | |
+| `Compaction` | 53,648 | 8 merge cursors (one logical block each) sharing one physical read buffer, which also stages each compressed output block (ADR-0050), the output table writer, the compressor's 2 KiB hash table, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
+| **Structs** | **90,504** | |
 
 ## Measured futures
 
@@ -39,9 +39,9 @@ future, and the executor stores the future: in a static task arena
 
 | Future | Bytes | Notes |
 |---|---|---|
-| `archive_commit()` | 17,680 | the resurrection review's entry stream over the candidate |
-| `flush()` | 17,648 | table writer (data + index blocks) and trial-compression scratch |
+| `flush()` | 11,504 | table writer (data + index blocks) and the compressor's hash table; the stream stages in the `Db`'s decompression buffer (ADR-0050) |
 | `open()` | 7,216 | WAL recovery |
+| `archive_commit()` | 6,104 | the resurrection review's entry stream over the candidate: one cursor, reading through the `Db`'s block scratch (ADR-0050) |
 | `compact_step()` | 3,072 | merge state lives in the caller's `Compaction` |
 | `get()` | 1,432 | blocks are read through the `Db`'s shared buffers; a table's reader is built from its manifest record, with no footer read to hold state for (ADR-0021) |
 | `ingest_table()` | 608 | copies through the `Db`'s block scratch |
@@ -55,7 +55,7 @@ peak is therefore
 
 ```
 structs + max(largest &mut self future, get + largest scan future)
-= 96,656 + max(17,680, 1,432 + 1,424) = 114,336 bytes
+= 90,504 + max(11,504, 1,432 + 1,424) = 102,008 bytes
 ```
 
 Budget: **114,688 bytes (112 KiB)**, `ESP32S3_RAM_BUDGET` in
@@ -100,6 +100,16 @@ History:
   and the key it may end after (ADR-0048), and `compact_step()` by 40.
   It reads the coverage stream it already had: a second stream costs
   1,640 bytes, more than the budget had left.
+- 102,008 bytes from v0.22, 12,680 under the unchanged 112 KiB budget
+  (ADR-0050). Three buffers held nothing most of the time. The
+  compressor's staging block is gone from its scratch: compaction
+  stages each stream in its idle physical-read buffer, a flush in the
+  `Db`'s decompression buffer (−4,096 from `Compaction` and from
+  `flush()`). Its hash table keeps 16-bit positions (−2,048 from each),
+  with output byte-identical for blocks up to 64 KiB. The archive
+  review's entry stream reads through the `Db`'s block scratch and is
+  built in place instead of moved out of an `async` constructor
+  (`archive_commit()` −11,576). `flush()` is now the largest future.
 
 ## Context
 

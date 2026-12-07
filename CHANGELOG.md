@@ -11,6 +11,26 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+**The on-disk format is unchanged.**
+
+### Changed
+
+- **The ESP32-S3 profile peaks at 102,008 bytes, down from 114,336**
+  (12,680 under the 112 KiB budget; ADR-0050). Trial compression stages
+  its stream in a block buffer the caller lends instead of one it owns
+  (compaction lends its physical-read buffer, a flush the `Db`'s
+  decompression buffer), and its hash table keeps 16-bit positions
+  (2 KiB, was 4 KiB). The encoder's output is byte-identical for blocks
+  up to 64 KiB; past that it may pick a different (still correct) match.
+  The archive review reads through the `Db`'s block scratch.
+  `Compaction` −6,152 bytes, `flush()` −6,144, `archive_commit()`
+  −11,576.
+- **API:** `CompressScratch::compress` and `compress_chunked` take the
+  output buffer (`&mut [u8; BLOCK]`), and `compressed()` is removed.
+  `TableWriter::push`, `seal_data`, `finish` and `sstable::write_table`
+  take `Option<&mut Compressor<'_, BLOCK>>`, the hash table and a
+  staging buffer together.
+
 ### Fixed
 
 - **Region pressure merges a lone level-0 table** (issue #93,

@@ -51,7 +51,7 @@ use std::future::poll_fn;
 
 use common::{Lcg, MemDevice, block_on};
 use horton::RecoverState;
-use horton::compress::{CompressScratch, decompress};
+use horton::compress::{CompressScratch, Compressor, decompress};
 use horton::manifest::{KeyBound, Manifest, TableRef};
 use horton::{
     BlockCache, BlockDevice, CachePort, Error, MemTable, Op, SstEntry, SstLookup, TableReader,
@@ -522,6 +522,7 @@ fn mutate_bytes(rng: &mut Lcg, buf: &mut Vec<u8>) {
 fn lz77_corpus() -> Vec<(Vec<u8>, [u8; 4092])> {
     let mut out = Vec::new();
     let mut cs = CompressScratch::<4096>::new();
+    let mut stage = [0u8; 4096];
     for pat in 0..6u8 {
         let mut block = [0u8; 4092];
         for (i, b) in block.iter_mut().enumerate() {
@@ -541,8 +542,8 @@ fn lz77_corpus() -> Vec<(Vec<u8>, [u8; 4092])> {
                 _ => x ^ (x >> 4),
             };
         }
-        if let Some(clen) = cs.compress(&block) {
-            out.push((cs.compressed()[..clen].to_vec(), block));
+        if let Some(clen) = cs.compress(&block, &mut stage) {
+            out.push((stage[..clen].to_vec(), block));
         }
     }
     out
@@ -641,12 +642,16 @@ fn sstable_corpus_compressed(base: u64) -> (MemDevice<BLOCK>, Vec<[u8; BLOCK]>, 
     });
     let k = bloom_k(1024 * 8, 200);
     let mut cs = CompressScratch::<BLOCK>::new();
+    let mut stage = [0u8; BLOCK];
     let nblocks = block_on(write_table::<_, BLOCK, 1024, 256>(
         &mut dev,
         base,
         k,
         entries,
-        Some(&mut cs),
+        Some(&mut Compressor {
+            scratch: &mut cs,
+            out: &mut stage,
+        }),
     ))
     .unwrap();
     let pristine = dev.blocks_mut().clone();

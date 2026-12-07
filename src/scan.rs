@@ -5379,6 +5379,7 @@ mod tests {
         fn compressed<const B: usize>(logical: &[u8; B]) -> Option<Box<[u8; B]>> {
             let body_end = B - CRC_LEN;
             let mut cs = Box::new(CompressScratch::<B>::new());
+            let mut stage = [0u8; B];
             // Entry points at restarts a ninth of the block apart, as
             // the writer chooses them (ADR-0040).
             let mut bounds = std::vec::Vec::new();
@@ -5406,9 +5407,15 @@ mod tests {
             } else {
                 2 + 6 * bounds.len()
             };
-            let clen = cs.compress_chunked(&logical[..body_end], &bounds, &mut points, reserve)?;
+            let clen = cs.compress_chunked(
+                &logical[..body_end],
+                &mut stage,
+                &bounds,
+                &mut points,
+                reserve,
+            )?;
             let mut img = Box::new([0u8; B]);
-            img[..clen].copy_from_slice(&cs.compressed()[..clen]);
+            img[..clen].copy_from_slice(&stage[..clen]);
             if !bounds.is_empty() {
                 let mut at = body_end - 4 - 6 * bounds.len();
                 for (&(sp, tp), &b) in points.iter().zip(&bounds) {

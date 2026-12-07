@@ -10,7 +10,7 @@ mod common;
 
 use common::{Lcg, MemDevice, TestDb, block_on, test_config};
 use core::task::{Context, Poll};
-use horton::compress::{COMPRESS_MIN_SAVING, CompressScratch, decompress};
+use horton::compress::{COMPRESS_MIN_SAVING, CompressScratch, Compressor, decompress};
 use horton::sstable::{SstEntry, bloom_k, plan_table, write_table};
 use horton::{BlockDevice, Compaction, Progress, SealedTable};
 
@@ -26,8 +26,11 @@ const fn scratch() -> CompressScratch<BLOCK> {
 /// Compresses `src` and round-trips it, asserting byte-identity.
 fn roundtrip(src: &[u8; BODY]) {
     let mut cs = scratch();
-    let clen = cs.compress(src).expect("compressible input must encode");
-    let enc = cs.compressed().to_vec();
+    let mut stage = [0u8; BLOCK];
+    let clen = cs
+        .compress(src, &mut stage)
+        .expect("compressible input must encode");
+    let enc = stage[..clen].to_vec();
     assert_eq!(enc.len(), clen);
     let mut out = [0xAAu8; BODY];
     let n = decompress(&enc, &mut out).expect("valid stream must decode");
@@ -56,8 +59,9 @@ fn roundtrip_incompressible_random() {
         *b = rng.next() as u8;
     }
     let mut cs = scratch();
-    if let Some(clen) = cs.compress(&src) {
-        let enc = cs.compressed().to_vec();
+    let mut stage = [0u8; BLOCK];
+    if let Some(clen) = cs.compress(&src, &mut stage) {
+        let enc = stage[..clen].to_vec();
         assert_eq!(enc.len(), clen);
         let mut out = [0u8; BODY];
         let n = decompress(&enc, &mut out).expect("emitted stream must decode");
@@ -84,14 +88,17 @@ fn roundtrip_structured_kv() {
         i += 1;
     }
     let mut cs = scratch();
-    let clen = cs.compress(&src).expect("structured data must compress");
+    let mut stage = [0u8; BLOCK];
+    let clen = cs
+        .compress(&src, &mut stage)
+        .expect("structured data must compress");
     // Realistic data compresses well past the worth-it threshold.
     assert!(
         BODY - clen >= COMPRESS_MIN_SAVING,
         "saving = {} bytes",
         BODY - clen
     );
-    let enc = cs.compressed().to_vec();
+    let enc = stage[..clen].to_vec();
     let mut out = [0u8; BODY];
     assert_eq!(decompress(&enc, &mut out).unwrap(), BODY);
     assert_eq!(&out, &src);
@@ -145,8 +152,9 @@ fn decoder_fuzz_no_panic() {
     seeds.append(&mut vec![zeros, patterned, text, random]);
     for src in &seeds {
         let mut cs = scratch();
-        if cs.compress(src).is_some() {
-            corpus.push(cs.compressed().to_vec());
+        let mut stage = [0u8; BLOCK];
+        if let Some(clen) = cs.compress(src, &mut stage) {
+            corpus.push(stage[..clen].to_vec());
         }
     }
     assert_ne!(corpus.len(), 0, "seed corpus must not be empty");
@@ -324,13 +332,17 @@ fn flush_leaves_random_data_raw() {
         plan_table::<core::convert::Infallible, BLOCK, 256>(entries.iter().copied()).unwrap();
     let k = bloom_k(BLOOM * 8, plan.entry_count);
     let mut cs = CompressScratch::<BLOCK>::new();
+    let mut stage = [0u8; BLOCK];
     let base = 136u64;
     let nblocks = block_on(write_table::<MemDevice<BLOCK>, BLOCK, BLOOM, 256>(
         &mut dev,
         base,
         k,
         entries.iter().copied(),
-        Some(&mut cs),
+        Some(&mut Compressor {
+            scratch: &mut cs,
+            out: &mut stage,
+        }),
     ))
     .unwrap();
     assert_eq!(nblocks, plan.data_blocks + 3);
@@ -644,4 +656,161 @@ fn decoder_copy_paths_match_the_byte_rule() {
         let stream = [(lits(BODY - tail - 4), 4, 9), (lits(tail), 0, 0)];
         check(&stream, &format!("literals in the last {tail} bytes"));
     }
+}
+
+/// A deterministic corpus of logical blocks of `B - 4` bytes: runs,
+/// sawtooth, text-like records, repeats far apart, and noise in steps.
+#[allow(clippy::cast_possible_truncation)]
+fn golden_corpus<const B: usize>() -> Vec<Vec<u8>> {
+    let body = B - 4;
+    let mut out = Vec::new();
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for pat in 0..24u32 {
+        let mut b = vec![0u8; body];
+        match pat % 6 {
+            0 => {
+                for (i, v) in b.iter_mut().enumerate() {
+                    *v = (i / (pat as usize + 1)) as u8;
+                }
+            }
+            1 => {
+                for (i, chunk) in b.chunks_mut(24).enumerate() {
+                    let rec = format!("dev/{:04}={:08};", i % (7 + pat as usize), i * 31);
+                    let n = chunk.len().min(rec.len());
+                    chunk[..n].copy_from_slice(&rec.as_bytes()[..n]);
+                }
+            }
+            2 => {
+                // A random prefix repeated at growing distances.
+                let n = 64 + 16 * pat as usize;
+                let seed: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+                let mut i = 0;
+                let mut gap = 1;
+                while i < body {
+                    let take = n.min(body - i);
+                    b[i..i + take].copy_from_slice(&seed[..take]);
+                    i += take;
+                    for _ in 0..gap {
+                        if i < body {
+                            b[i] = rnd() as u8;
+                            i += 1;
+                        }
+                    }
+                    gap = gap * 2 + 1;
+                }
+            }
+            3 => {
+                // Noise with a share of repeats that grows with `pat`.
+                for chunk in b.chunks_mut(16) {
+                    if rnd() % 24 < u64::from(pat) {
+                        chunk.copy_from_slice(&b"sensor/00042=ok;"[..chunk.len()]);
+                    } else {
+                        for v in chunk.iter_mut() {
+                            *v = rnd() as u8;
+                        }
+                    }
+                }
+            }
+            4 => {
+                for v in &mut b {
+                    *v = (rnd() % 4) as u8;
+                }
+            }
+            _ => {
+                for v in &mut b {
+                    *v = rnd() as u8;
+                }
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// FNV-1a over every stream the encoder produced for the corpus, plain
+/// and chunked at every 512th byte, with each length (`None` as 0).
+fn golden_digest<const B: usize>() -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for &v in bytes {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    let bounds: Vec<usize> = (1..(B - 4) / 512).map(|i| i * 512).collect();
+    for block in golden_corpus::<B>() {
+        let mut cs = Box::new(CompressScratch::<B>::new());
+        let mut stage = Box::new([0u8; B]);
+        let n = cs.compress(&block, &mut stage);
+        eat(&n.unwrap_or(0).to_le_bytes());
+        if let Some(n) = n {
+            eat(&stage[..n]);
+        }
+        let mut points = vec![(0usize, 0usize); bounds.len()];
+        let n = cs.compress_chunked(&block, &mut stage, &bounds, &mut points, 0);
+        eat(&n.unwrap_or(0).to_le_bytes());
+        if let Some(n) = n {
+            eat(&stage[..n]);
+            for (s, l) in &points {
+                eat(&s.to_le_bytes());
+                eat(&l.to_le_bytes());
+            }
+        }
+    }
+    h
+}
+
+/// ADR-0050: the encoder's hash table keeps the low 16 bits of each
+/// position (2 KiB, was 4 KiB of `u32`), and widens them back from the
+/// current position. A match reaches at most 32 KiB back, so for every
+/// block up to 64 KiB the encoder must find exactly the matches it found
+/// before: these digests were taken from the `u32` encoder (v0.21.0) and
+/// pin its output byte for byte, entry points included.
+#[test]
+fn encoder_output_is_unchanged_by_the_narrow_hash_table() {
+    assert_eq!(golden_digest::<4096>(), 0x4712_5f3b_dc7e_9c20);
+    assert_eq!(golden_digest::<16384>(), 0xb09b_80e3_f464_8499);
+    assert_eq!(golden_digest::<65536>(), 0xc0dd_1703_3da0_298c);
+}
+
+/// ADR-0050: past 64 KiB a position's low 16 bits can alias one 64 KiB
+/// further on. The encoder checks the bytes at every candidate and never
+/// reaches past its 32 KiB window, so the stream still decodes to the
+/// block exactly: repeats far apart, near, and across the 64 KiB mark.
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn blocks_past_64_kib_still_round_trip() {
+    const B: usize = 1 << 17;
+    let body = B - 4;
+    let mut block = vec![0u8; body];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let unit: Vec<u8> = (0..4096)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    // The same 4 KiB of noise every 4 KiB, a few bytes changed in each
+    // copy: every position past the first copy has a candidate 64 KiB
+    // back (aliased) and one 4 KiB back (real).
+    for (i, chunk) in block.chunks_mut(4096).enumerate() {
+        let n = chunk.len();
+        chunk.copy_from_slice(&unit[..n]);
+        chunk[i % n] ^= 0x5A;
+    }
+    let mut cs = Box::new(CompressScratch::<B>::new());
+    let mut stage = vec![0u8; B].into_boxed_slice();
+    let stage: &mut [u8; B] = (&mut *stage).try_into().unwrap();
+    let clen = cs.compress(&block, stage).expect("repeats compress");
+    let mut back = vec![0u8; body];
+    assert_eq!(decompress(&stage[..clen], &mut back).unwrap(), body);
+    assert_eq!(back, block);
 }
