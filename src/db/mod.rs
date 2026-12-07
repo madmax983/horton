@@ -866,8 +866,8 @@ impl<
     ///
     /// That holds while the region has room for a second job to be of
     /// use: above its bottom level, both reserves, two tables in level
-    /// 0 (the fewest a level 0 job takes under pressure) and one slot
-    /// more for what that job leaves. In a region fuller than that the
+    /// 0 (a batch worth a job of its own) and one slot more for what
+    /// that job leaves. In a region fuller than that the
     /// second reserve would be most of what flush has to batch in, and
     /// the reserve is kept for one job more than is in flight: one
     /// job's worth while compaction is idle, so flush can fill level 0,
@@ -875,9 +875,9 @@ impl<
     ///
     /// A second lane costs no capacity. A region flush cannot write to
     /// and compaction has no work in (the caller's
-    /// [`Error::RegionFull`]) has no table between level 0 and the
-    /// bottom and at most one in level 0: with the reserve unspent that
-    /// is five slots above the bottom at most, a region without room
+    /// [`Error::RegionFull`]) has no table above the bottom: pressure
+    /// pushes down any one (issue #93). With the reserve unspent that
+    /// is four slots above the bottom at most, a region without room
     /// for the second reserve, and with no job in flight the reserve is
     /// one job's.
     fn jobs_reserved(&self) -> u32 {

@@ -902,22 +902,37 @@ fn f10_capacity_errors_name_their_remedy() {
     assert!(db.snapshot().is_ok());
 
     // RegionFull: 4 slots, 2 of them the compaction reserve, and nothing
-    // left to merge. Compaction is not pending, so no retry loop runs.
+    // left to merge. A lone L0 table is still something to merge (issue
+    // #93): only a bottom level of full tables is a full region.
+    // Compaction is not pending then, so no retry loop runs.
     let cfg = horton::Config::new(8, 136, 136, 136 + 4 * 8, 0, 1);
     let mut db = TinyDb::new(MemDevice::new(), cfg);
     block_on(db.open()).unwrap();
-    for k in *b"ab" {
-        block_on(db.put(&[k], b"v")).unwrap();
-        block_on(db.flush()).unwrap();
-    }
-    while block_on(db.compact_step(&mut c)).unwrap() == Progress::More {}
-    block_on(db.put(b"c", b"v")).unwrap();
-    block_on(db.flush()).unwrap();
-    block_on(db.put(b"d", b"v")).unwrap();
-    assert_eq!(block_on(db.flush()), Err(Error::RegionFull));
+    let big = [b'v'; 1024];
+    let mut n = 0u16;
+    let err = 'fill: loop {
+        block_on(db.put(&n.to_be_bytes(), &big)).unwrap();
+        n += 1;
+        loop {
+            match block_on(db.flush()) {
+                Ok(()) => break,
+                Err(Error::NeedsCompaction) => {
+                    while block_on(db.compact_step(&mut c)).unwrap() == Progress::More {}
+                }
+                Err(e) => break 'fill e,
+            }
+        }
+        assert!(n < 1000, "the region never fills");
+    };
+    assert_eq!(err, Error::RegionFull);
     assert!(!db.compaction_pending());
-    let mut buf = [0u8; 4];
-    assert_eq!(block_on(db.get(b"d", &mut buf)), Ok(Some(1)), "reads work");
+    let mut buf = [0u8; 1024];
+    let last = (n - 1).to_be_bytes();
+    assert_eq!(
+        block_on(db.get(&last, &mut buf)),
+        Ok(Some(1024)),
+        "reads work"
+    );
 
     // With one level there is no compaction: a full L0 is RegionFull, not
     // a NeedsCompaction that no compaction could clear.
