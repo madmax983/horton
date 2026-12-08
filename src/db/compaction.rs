@@ -241,12 +241,15 @@ impl<
     }
 
     /// Whether level `l` (above the bottom) wants a job: it is full, or the
-    /// region is under pressure and the level has something to push down —
-    /// any table of an intermediate level (merging it into the level below
-    /// collapses overwritten versions and frees slots), or two L0 tables.
+    /// region is under pressure and the level holds any table to push
+    /// down: merging it into the level below collapses overwritten
+    /// versions and frees slots. That holds at L0 too: a lone L0 table
+    /// merged into the table below frees its slot, and waiting for a
+    /// second one wedged a region whose slots above the reserve are the
+    /// bottom's plus one (issue #93).
     fn wants_job(&self, l: usize, pressure: bool) -> bool {
         let n = self.manifest.level(l).map_or(0, <[_]>::len);
-        n >= TABLES || (pressure && n >= if l == 0 { 2 } else { 1 })
+        n >= TABLES || (pressure && n >= 1)
     }
 
     /// The level the next job drains: the deepest level above the bottom
@@ -257,7 +260,7 @@ impl<
     /// compaction reserve, levels below their trigger would otherwise hold
     /// stale versions (and L0 its partial fill) forever while every flush
     /// is refused. Under pressure the deepest intermediate level with a
-    /// table is pushed down, then L0 once it holds two tables. Every such
+    /// table is pushed down, then L0 once it holds a table. Every such
     /// job moves data strictly deeper, so the chain ends.
     fn full_level(&self) -> Option<usize> {
         if LEVELS < 2 {

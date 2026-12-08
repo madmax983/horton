@@ -167,13 +167,49 @@ fn table_region_exhaustion() {
     block_on(db.flush()).unwrap();
     assert_eq!(db.slot_stats().free, 2, "only the compaction reserve left");
     block_on(db.put(b"d", b"v")).unwrap();
-    let err = block_on(db.flush()).unwrap_err();
-    assert!(matches!(err, Error::RegionFull));
-    // One L0 table is nothing to merge: the region is genuinely full.
+    // One L0 table and one L1 table, at the reserve: pressure merges the
+    // lone L0 table into L1 (issue #93), which frees the slot the flush
+    // of d needs. A few bytes of data are not a full region.
+    assert!(matches!(block_on(db.flush()), Err(Error::NeedsCompaction)));
+    assert!(db.compaction_pending());
+    while block_on(db.compact_step(&mut c)).unwrap() == horton::Progress::More {}
+    assert_eq!(db.level_tables(0).unwrap().len(), 0);
+    assert_eq!(db.level_tables(1).unwrap().len(), 1);
+    block_on(db.flush()).unwrap();
+    // Distinct keys with long values fill the region for real: the bottom
+    // level ends at two full tables, and then no job can free a slot.
+    let big = [b'x'; 1024];
+    let mut n = 0u16;
+    let err = 'fill: loop {
+        let key = n.to_be_bytes();
+        block_on(db.put(&key, &big)).unwrap();
+        n += 1;
+        if !n.is_multiple_of(3) {
+            continue;
+        }
+        loop {
+            match block_on(db.flush()) {
+                Ok(()) => break,
+                Err(Error::NeedsCompaction) => {
+                    while block_on(db.compact_step(&mut c)) == Ok(horton::Progress::More) {}
+                }
+                Err(e) => break 'fill e,
+            }
+        }
+        assert!(n < 1000, "the region never fills");
+    };
+    assert!(matches!(err, Error::RegionFull), "{err:?}");
     assert!(!db.compaction_pending());
-    // State is intact: d from the memtable, the rest from tables.
+    // State is intact: the last keys from the memtable, the rest from tables.
     assert_eq!(db.check_invariants(), Ok(()));
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 1024];
+    for i in 0..n {
+        assert_eq!(
+            block_on(db.get(&i.to_be_bytes(), &mut buf)),
+            Ok(Some(1024)),
+            "key {i}"
+        );
+    }
     for k in *b"abcd" {
         assert_eq!(block_on(db.get(&[k], &mut buf)), Ok(Some(1)), "key {k}");
     }

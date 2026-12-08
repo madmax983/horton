@@ -379,8 +379,9 @@ an open request has work.
 
 - **Selection** (ADR-0010): full levels first, deepest first; then, when
   flush is down to the compaction reserve, pressure pushes intermediate
-  levels and L0 down. A job is admitted only when free slots cover it; an
-  L0 job shrinks to its oldest tables. A non-small table that overlaps
+  levels and L0 down, any level from its first table (ADR-0051). A job
+  is admitted only when free slots cover it; an L0 job shrinks to its
+  oldest tables. A non-small table that overlaps
   nothing below moves down with one manifest edit; small tables are
   rewritten with their small neighbours.
 - **Tight jobs** (ADR-0015): when no job fits, a wanted level gets a
