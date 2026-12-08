@@ -397,7 +397,9 @@ an open request has work.
   the region. If it cannot keep that rule, it drops the output. If a job
   for a wanted level committed nothing, the step returns `RegionFull`; a
   requested job skips its tables. A tight job takes no small neighbour
-  from below its range (ADR-0048, ADR-0052).
+  from below its range (ADR-0048, ADR-0052). A tight job whose one
+  source overlaps nothing below moves it with one manifest edit, at any
+  level and of any size (ADR-0053).
 - **Requested compaction** (ADR-0015): `request_compaction(level)`
   compacts each table from `level` to the bottom once, below the
   triggers too. Above the bottom a table moves down a level; at the

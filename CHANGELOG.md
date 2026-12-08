@@ -33,6 +33,17 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A full region of released or purgeable versions recovers at small
+  blocks** (ADR-0053, issue #98). At the reserve only tight jobs run,
+  and a tight job rewrote a table that overlapped nothing below instead
+  of moving it. A flushed table, or one written under fewer snapshots,
+  can need two outputs, so the job could never retire it. At 512/24/64
+  the store answered `RegionFull` after every snapshot was released
+  (from about two thirds of the distinct keys the region holds), and
+  with no snapshot at 81%. A tight job now moves such a table down with
+  one manifest edit, at any level and of any size. With snapshots held
+  and released, the writes now recover about as far as the same writes
+  with no snapshot, to about 90%.
 - **Held snapshots no longer livelock compaction or wedge writes for
   good at small blocks** (ADR-0052, issues #90 and #91). Where a
   table's one index block ends it before its slot does (512-byte

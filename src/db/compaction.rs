@@ -749,6 +749,30 @@ impl<
             .max(t.last_key.as_slice().len())
     }
 
+    /// Whether the job's source, which overlaps nothing below, moves down
+    /// whole instead of being rewritten. A regular job moves a table that
+    /// is not small, from below level 0. A tight job moves its one table,
+    /// small or not: rewritten, a table can need more than one output (an
+    /// output keeps room in its index for a key's run of versions, which
+    /// a flushed table, or one written under fewer snapshots, did not),
+    /// and then the tight job could never retire it (ADR-0053, issue
+    /// #98). At level 0 that table is its node's oldest (a tight pick
+    /// takes only the oldest, and a request's due tables are older than
+    /// any it did not count), so no older table of its node stays above
+    /// it; reads rank other nodes' tables by version, not level.
+    fn movable(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        src: usize,
+        tight: bool,
+    ) -> bool {
+        if tight {
+            c.n_src == 1
+        } else {
+            src > 0 && !self.is_small(&c.inputs[0].tref)
+        }
+    }
+
     /// The target-level run `[a, b)` of tables overlapping `[first, last]`.
     /// Target tables are disjoint and sorted, so the overlapping ones are
     /// contiguous, and widening the range to cover them cannot reach any
@@ -1061,9 +1085,9 @@ impl<
                 c.reset();
                 return Ok(None);
             }
-            if src > 0 && !rewrite && a == b && !self.is_small(&c.inputs[0].tref) {
-                // Nothing below overlaps and the table is worth keeping whole:
-                // re-parent it with one manifest edit, no data rewritten.
+            // Nothing below overlaps and the table is worth keeping whole:
+            // re-parent it with one manifest edit, no data rewritten.
+            if !rewrite && a == b && self.movable(c, src, pick.tight) {
                 let tref = c.inputs[0].tref;
                 c.reset();
                 self.move_down(src, tref).await?;

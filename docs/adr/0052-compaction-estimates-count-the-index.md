@@ -79,8 +79,8 @@ Not done:
   ADR-0015 promised never to do (`tests/reclaim.rs`).
 - **An index-aware `is_small`.** See 2.
 - **Moving a lone level-0 table down by a manifest edit in a tight
-  job.** It looked needed for a flushed table bigger than one output,
-  but with rule 1 no sweep point needs it, so it is left out.
+  job.** No sweep point up to the limit below needed it. ADR-0053 adds
+  it, at every level, to lift that limit.
 
 ## Consequences
 
@@ -92,7 +92,7 @@ Not done:
   used to end its fill at no free slot; it no longer can, and the
   mutant that test killed ("a request with no free slot skips its
   level") is unreachable through the API (`MUTATION_TRIAGE.md`).
-- Limit, stated honestly: at 512/24/64, after snapshots pinned versions
+- Limit, stated honestly (lifted by ADR-0053, issue #98): at 512/24/64, after snapshots pinned versions
   of more than about two thirds of the distinct keys the region holds,
   the released versions can sit in tables that only a job that grows
   the region first could merge. Tight jobs never do, so `RegionFull`
