@@ -45,7 +45,8 @@ failed on `main` from 60 keys at both shapes.
 1. **Estimates count the index.** `output_capacity(key_len)` is the
    lesser of the slot's `slot − 5` and `sstable::index_output_floor`:
    the most entries one index holds while `should_split`'s margin for a
-   key's run of versions (`key_run_blocks` under the live snapshots)
+   key's run of versions (`key_run_blocks` under the live snapshots,
+   reserved at `20 + KEY_MAX` bytes an entry, as `should_split` does)
    still fits beside them. `key_len` is the longest first or last key
    among the job's sources and targets: the index stores real key
    lengths, and budgeting every job at `KEY_MAX` starved short-key

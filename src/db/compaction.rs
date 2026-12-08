@@ -731,11 +731,11 @@ impl<
     /// Data blocks a compaction output of keys up to `key_len` bytes is
     /// sure to hold before its index block ends it, under the snapshots
     /// live now: each one widens the margin `Compaction::should_split`
-    /// keeps for a key's run of versions.
+    /// keeps for a key's run of versions, which it budgets at `KEY_MAX`.
     const fn index_output_floor(&self, key_len: usize) -> u64 {
         let margin =
             Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(self.n_snapshots);
-        sstable::index_output_floor::<BLOCK>(key_len, margin)
+        sstable::index_output_floor::<BLOCK>(key_len, KEY_MAX, margin)
     }
 
     /// The longest key bound of `t`: the key length its job's index
