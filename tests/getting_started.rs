@@ -65,7 +65,8 @@ impl<const BLOCK: usize> BlockDevice for Bounded<BLOCK> {
     }
 }
 
-// The quick-start shape: only the three sizes a newcomer knows.
+// The smallest shape: only the three required sizes, every knob at its
+// default. (The README quick-start is 4096/64/256.)
 horton::db_types! {
     block: 512,
     key_max: 16,

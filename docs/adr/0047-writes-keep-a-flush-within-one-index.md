@@ -14,8 +14,8 @@ So a memtable of near-maximal entries could need more data blocks than
 one index block names. Its flush failed with `TableTooLarge` on every
 retry and reopen (the WAL replays the same memtable), and the store took
 no more writes (issue #81). Issue #81 drove 512/24/64 to a wedge at 49
-puts and 4096/100/28 with 1,024 entries at 953. The README quick-start
-shape, 512/16/64 with every knob at its default, wedges too: 64
+puts and 4096/100/28 with 1,024 entries at 953. The smallest shape,
+512/16/64 with every knob at its default, wedges too: 64
 full-length TTL puts are 101 bytes each, four to a block, so 16 data
 blocks against an index block that names 14.
 
@@ -45,8 +45,8 @@ check admits 55 full-length entries instead of 20. Slot sizing keeps
 
 Not done:
 
-- **Refusing such shapes at compile time** (the first plan). The README
-  quick-start shape would no longer compile, and neither would any shape
+- **Refusing such shapes at compile time** (the first plan). The
+  smallest shape (512/16/64) would no longer compile, and neither would any shape
   whose memtable is sized for typical entries but could be filled with
   maximal ones.
 - **A flush that writes more than one table.** Every shape would keep its
@@ -58,7 +58,7 @@ Not done:
 - A flush never fails with `TableTooLarge` for lack of index room, on
   any shape that compiles.
 - A shape whose maximal entries outgrow one index block flushes before
-  its memtable is full when its entries are long: the quick-start shape
+  its memtable is full when its entries are long: the smallest shape
   takes 55 full-length puts per flush instead of 64 (64 non-TTL ones
   used to fit; 64 TTL ones wedged). Shapes
   whose entries stay small keep their whole memtable.

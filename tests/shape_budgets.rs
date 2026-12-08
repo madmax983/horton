@@ -281,8 +281,9 @@ macro_rules! sweep {
     };
 }
 
-// The quick-start shape, every knob at its default (issue #81's TTL case).
-sweep!(quick_start_512_16_64, 1500, 512, 16, 64);
+// The smallest shape, every knob at its default (issue #81's TTL case;
+// the README quick-start is 4096/64/256).
+sweep!(smallest_512_16_64, 1500, 512, 16, 64);
 // Issue #81's first shape.
 sweep!(long_keys_512_24_64, 1500, 512, 24, 64);
 sweep!(tiny_512_8_8, 1500, 512, 8, 8);

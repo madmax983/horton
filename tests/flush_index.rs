@@ -12,7 +12,8 @@ mod common;
 use common::{MemDevice, block_on};
 use horton::{Config, Error, GroupOp, Progress, WriteBatch};
 
-// The README quick-start shape, every knob at its default.
+// The smallest shape, every knob at its default (the README quick-start
+// is 4096/64/256).
 horton::db_types! { block: 512, key_max: 16, val_max: 64; type Db = Quick; type Compaction = QuickC; }
 // Issue #81's first shape.
 horton::db_types! { block: 512, key_max: 24, val_max: 64; type Db = Long; type Compaction = LongC; }
@@ -113,11 +114,11 @@ macro_rules! fill {
     }};
 }
 
-/// The quick-start shape wedged on 64 full-length TTL puts: 101 bytes
+/// The smallest shape wedged on 64 full-length TTL puts: 101 bytes
 /// each, 4 to a block, 16 blocks against an index block that names 14.
 /// Each write path now asks for a flush in time, on every path.
 #[test]
-fn the_quick_start_shape_flushes_full_length_ttl_puts() {
+fn the_smallest_shape_flushes_full_length_ttl_puts() {
     for path in [Path::Put, Path::Ttl, Path::Batch, Path::Group] {
         let mut db = open!(Quick, 512, 4);
         let flushes = fill!(db, QuickC, 16, 64, 200, path);

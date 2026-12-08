@@ -33,6 +33,19 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **Held snapshots no longer livelock compaction or wedge writes for
+  good at small blocks** (ADR-0052, issues #90 and #91). Where a
+  table's one index block ends it before its slot does (512-byte
+  blocks; 14 data blocks against an 87-block slot at 512/16/64),
+  compaction sized jobs against the slot. With snapshots held while
+  keys were overwritten, a tight job could rewrite the same full table
+  forever (#90), and a regular job could spend both reserve slots and
+  leave the region with none free, after which no compaction, flush or
+  write ever succeeded, not even after `release_snapshot` and a reopen
+  (#91). Estimates now count what one index names, no commit takes the
+  last free slot unless the job has not grown the region, and a tight
+  job takes no neighbour from below its range.
+  `tests/snapshot_pressure.rs` sweeps both issues' workloads. Both bugs date from at least 0.20.
 - **Region pressure merges a lone level-0 table** (issue #93,
   ADR-0051). Pressure used to select level 0 only at two tables, so a
   region whose slots above the reserve were the bottom's plus one (for
@@ -83,7 +96,8 @@ share.
 - **A memtable of long entries no longer wedges its flush** (ADR-0047,
   issue #81). A flush writes one table with one index block, but nothing
   kept a memtable from needing more data blocks than that index names.
-  A full memtable of near-maximal entries, the README quick-start shape
+  A full memtable of near-maximal entries, the smallest shape (512/16/64,
+  every knob at its default; not the README quick-start's 4096/64/256)
   with 64 full-length TTL puts among them, failed its flush with
   `TableTooLarge` on every retry and reopen, and the store stopped
   taking writes. Every write path now returns `TableFull` before an
