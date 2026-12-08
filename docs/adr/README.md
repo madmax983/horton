@@ -64,6 +64,7 @@ history keeps it); its §9 milestone log now lives in
 | [0050](0050-compression-and-archive-borrow-idle-blocks.md) | Trial compression stages its stream in a block buffer the caller lends (compaction's read buffer, the `Db`'s decompression buffer during a flush) and keeps 16-bit positions in its hash table; the archive review reads through the `Db`'s block scratch. The ESP32-S3 peak drops from 114,336 to 102,008 bytes; encoder output unchanged up to 64 KiB blocks, format unchanged |
 | [0051](0051-pressure-merges-a-lone-level-0-table.md) | Under region pressure a level above the bottom wants a job once it holds any table, level 0 included, so a lone L0 table merges into the level below instead of the store answering `RegionFull` with almost no data (issue #93); behaviour only |
 | [0052](0052-compaction-estimates-count-the-index.md) | Compaction estimates an output at what one index block names when that is less than its slot, no commit takes the last free slot unless the job has not grown the region, and tight jobs take no neighbour from below (issues #90, #91); behaviour only |
+| [0053](0053-tight-jobs-move-what-they-cannot-rewrite.md) | A tight job moves a lone source that overlaps nothing below with a manifest edit, at any level and of any size, instead of rewriting it into outputs that could never retire it (issue #98); behaviour only |
 
 ## Adding a record
 

@@ -223,22 +223,21 @@ fn issue_91_held_snapshots_do_not_spend_the_reserve() {
     assert!(matches!(outcome, Outcome::Full(2, _)), "{outcome:?}");
 }
 
-/// The sweeps from issues #90 and #91 (4 rounds, 3 snapshots held), at
-/// both 512-byte shapes they reproduce at, on 1x and 4x
+/// The sweeps from issues #90, #91 and #98 (4 rounds, 3 snapshots
+/// held), at both 512-byte shapes they reproduce at, on 1x and 4x
 /// `MIN_DEVICE_BLOCKS`: no livelock, a free slot after every step, and a
 /// full recovery once the snapshots are released. On `main` before
-/// ADR-0052 both failed from 60 keys.
+/// ADR-0052 both failed from 60 keys; before ADR-0053 the 24-byte shape
+/// failed from 390.
 ///
-/// Each runs to about two thirds of the distinct keys the region holds
-/// (902 at 16-byte keys, 603 at 24-byte keys). Past that, at 24-byte
-/// keys, the versions the snapshots pinned can leave a region that
-/// compaction cannot shrink without growing it first, which tight jobs
-/// never do, and `RegionFull` stays after the release (see ADR-0052's
-/// Consequences).
+/// Each runs to about 90% of the distinct keys the region holds (902 at
+/// 16-byte keys, 603 at 24-byte keys), about as far as the same writes recover
+/// with no snapshot at all: past that the live data alone fills the
+/// region, which `RegionFull` reports, as designed.
 #[test]
 fn snapshot_sweep_b512k16() {
     for mult in [1, 4] {
-        for keys in (40..=600).step_by(20) {
+        for keys in (40..=800).step_by(40) {
             b512k16::run(b512k16::min_blocks() * mult, keys, 4);
         }
     }
@@ -247,19 +246,42 @@ fn snapshot_sweep_b512k16() {
 #[test]
 fn snapshot_sweep_b512k24() {
     for mult in [1, 4] {
-        for keys in (40..=380).step_by(20) {
+        for keys in (40..=520).step_by(20) {
             b512k24::run(b512k24::min_blocks() * mult, keys, 4);
         }
     }
 }
 
-/// Fewer snapshots over more keys: the 2-round shape of issue #90, up to
-/// about two thirds of what the region holds of distinct keys (902 at
-/// this shape). Past that the live data alone leaves compaction no room,
-/// which `RegionFull` reports, as designed.
+/// Fewer snapshots over more keys: the 2-round shape of issue #90.
 #[test]
 fn one_snapshot_sweep() {
-    for keys in (300..=600).step_by(30) {
+    for keys in (300..=780).step_by(40) {
         b512k16::run(b512k16::min_blocks(), keys, 2);
     }
+    for keys in (300..=520).step_by(20) {
+        b512k24::run(b512k24::min_blocks() * 4, keys, 2);
+    }
+}
+
+/// Issue #98: no snapshot at all, 490 distinct 24-byte keys (81% of what
+/// the region holds). Level 0 held three flushed tables over keys nothing
+/// below held, at the reserve. A flushed table needs more than one
+/// compaction output (an output keeps index room for a key's run of
+/// versions), so the tight job that rewrote it could never retire it,
+/// and the request answered `RegionFull`. A tight job now moves such a
+/// table down instead.
+#[test]
+fn issue_98_a_tight_job_moves_a_table_it_cannot_rewrite() {
+    use b512k24::*;
+    assert_eq!(run(min_blocks(), 490, 1), Outcome::AllWritten);
+}
+
+/// Issue #98's sweep point: 400 keys over four rounds on 4x
+/// `MIN_DEVICE_BLOCKS`. After the release, a level-0 table spanning every
+/// key sat over a bottom level of released versions; it had to move down
+/// two empty levels before it could merge.
+#[test]
+fn issue_98_released_versions_merge_away() {
+    use b512k24::*;
+    run(min_blocks() * 4, 400, 4);
 }
