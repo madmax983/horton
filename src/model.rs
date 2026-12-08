@@ -322,6 +322,53 @@ pub const fn model_tight_commit_ok(outputs: u32, retired: u32) -> bool {
     outputs <= retired
 }
 
+/// Models the commit rule every compaction job keeps (ADR-0052).
+///
+/// `outputs` and `retired` count the job's committed outputs and retired
+/// input tables, this commit included; `free_after` is the free slots
+/// once it lands. A tight job keeps [`model_tight_commit_ok`]. A regular
+/// job may grow the region, but a commit that would leave no slot free,
+/// the one a tight job needs to start, lands only where it keeps
+/// [`model_tight_commit_ok`] too.
+#[must_use]
+pub const fn model_commit_ok(tight: bool, outputs: u32, retired: u32, free_after: u32) -> bool {
+    model_tight_commit_ok(outputs, retired) || (!tight && free_after >= 1)
+}
+
+/// Models the slot accounting of one regular compaction job under
+/// [`model_commit_ok`], like [`model_tight_job`] does for a tight one.
+///
+/// Property (see the tests): with `free >= 1`, no output ever finds the
+/// region without a free slot, and the job ends with a slot free. With
+/// `free >= 2`, a regular job's admission, its first commit always lands.
+#[must_use]
+pub fn model_job(free: u32, retires: &[u32]) -> TightJob {
+    let mut free_now = free;
+    let mut freed = 0u32;
+    let mut commits = 0usize;
+    let mut min_free_at_open = free;
+    for &r in retires {
+        min_free_at_open = min_free_at_open.min(free_now);
+        if free_now == 0 {
+            break;
+        }
+        let outputs = u32::try_from(commits).map_or(u32::MAX, |n| n.saturating_add(1));
+        // The output holds a slot; the commit frees its retired inputs'.
+        let after = free_now - 1 + r;
+        if !model_commit_ok(false, outputs, freed.saturating_add(r), after) {
+            break;
+        }
+        freed = freed.saturating_add(r);
+        free_now = after;
+        commits += 1;
+    }
+    TightJob {
+        free: free_now,
+        commits,
+        min_free_at_open,
+    }
+}
+
 /// Result of [`model_tight_job`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TightJob {
@@ -706,5 +753,56 @@ mod tests {
         // A first output that retires nothing is refused: no change.
         assert_eq!(model_tight_job(2, &[0]).free, 2);
         assert_eq!(model_tight_job(2, &[0]).commits, 0);
+    }
+
+    /// Every sequence of up to 5 outputs, each retiring 0..=3 inputs, from
+    /// 1..=4 free slots, under a regular job's commit rule: no output
+    /// finds the region full, the job ends with a slot free, and from two
+    /// free slots its first commit lands (issue #91's wedge, a job that
+    /// took the last slot, cannot happen).
+    #[test]
+    fn a_job_always_leaves_a_slot_free() {
+        for free in 1..=4u32 {
+            for len in 0..=5u32 {
+                for code in 0..4u32.pow(len) {
+                    let mut retires = [0u32; 5];
+                    let mut c = code;
+                    for r in retires.iter_mut().take(len as usize) {
+                        *r = c % 4;
+                        c /= 4;
+                    }
+                    let retires = &retires[..len as usize];
+                    let job = model_job(free, retires);
+                    assert!(job.min_free_at_open >= 1, "{free} {retires:?}");
+                    assert!(job.free >= 1, "{free} {retires:?}");
+                    if free >= 2 && len > 0 {
+                        assert!(job.commits >= 1, "{free} {retires:?}");
+                    }
+                    // A commit is refused only where it would take the
+                    // last slot and grow the region.
+                    if job.commits < retires.len() {
+                        let outputs = u32::try_from(job.commits).unwrap() + 1;
+                        let freed: u32 = retires[..=job.commits].iter().sum();
+                        let after = job.free - 1 + retires[job.commits];
+                        assert_eq!(after, 0, "{free} {retires:?}");
+                        assert!(outputs > freed, "{free} {retires:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn commit_rule() {
+        // A regular job: a slot stays free, so the commit lands, growth
+        // or not.
+        assert!(model_commit_ok(false, 3, 0, 1));
+        // The last slot, but the region did not grow.
+        assert!(model_commit_ok(false, 2, 2, 0));
+        // The last slot, and the region grew: issue #91.
+        assert!(!model_commit_ok(false, 2, 1, 0));
+        // A tight job never grows the region, a slot free or not.
+        assert!(!model_commit_ok(true, 2, 1, 5));
+        assert!(model_commit_ok(true, 1, 1, 0));
     }
 }

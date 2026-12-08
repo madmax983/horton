@@ -241,3 +241,17 @@ clean tree and all 5 are genuinely caught by pre-existing tests
 (`torn_block_stops_at_prefix`, `crash_during_flush_is_atomic`,
 `crash_across_two_flushes`). No production bugs were found by any
 mutant.
+
+## Unreachable since ADR-0052 (2026-12-08)
+
+### `src/db/compaction.rs` — `manual_select`: the `free_slots() == 0` early `RegionFull`
+`tests/mutants.rs::mut_request_with_no_free_slot_fails` killed the
+mutant that skips the request's level instead of failing, on seed 5's
+fill, which ended with no slot free. That state was the wedge of issue
+#91: a regular job had committed outputs into the last free slot. Since
+ADR-0052 no commit takes the last free slot unless the job has not grown
+the region, flush keeps two, and a request runs alone, so a request
+never starts with none free: `reserve_fill` over seeds 0..1500 never
+ends there. The check stays as a guard; the test became
+`a_fill_never_takes_the_last_free_slot`, which kills the mutant that
+drops the new commit rule instead.

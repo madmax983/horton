@@ -42,7 +42,7 @@ use crate::compact::{
 use crate::device::BlockDevice;
 use crate::error::Error;
 use crate::manifest::{KeyBound, ManifestEdit, TableRef};
-use crate::model::model_tight_commit_ok;
+use crate::model::model_commit_ok;
 use crate::slots::MAX_SLOTS;
 use crate::sstable::{self, RdelEntry};
 
@@ -509,7 +509,7 @@ impl<
             MergeOutcome::More => Ok(Progress::More),
             MergeOutcome::Split => {
                 let out = self.compact_seal_output(c, false, lane).await?;
-                if c.tight && !self.tight_commit_ok(c, out.as_ref(), false) {
+                if !self.commit_ok(c, out.as_ref(), false) {
                     return self.compact_give_up(c, out.is_some(), lane);
                 }
                 self.compact_commit(c, out, false, lane).await?;
@@ -525,7 +525,7 @@ impl<
             }
             MergeOutcome::Exhausted => {
                 let out = self.compact_seal_output(c, true, lane).await?;
-                if c.tight && !self.tight_commit_ok(c, out.as_ref(), true) {
+                if !self.commit_ok(c, out.as_ref(), true) {
                     return self.compact_give_up(c, out.is_some(), lane);
                 }
                 self.compact_commit(c, out, true, lane).await?;
@@ -534,18 +534,54 @@ impl<
         }
     }
 
-    /// Whether a tight job may commit `out`: after the commit, its
-    /// committed outputs must not exceed its retired inputs. The final
-    /// commit retires every input; another commit retires each live input
-    /// whose range ends at or below `out`'s last key (see
+    /// Whether the job in `c` may commit `out` (ADR-0052). A tight job
+    /// keeps the rule of ADR-0015: its committed outputs must not exceed
+    /// its retired inputs, so it never grows the region. A regular job
+    /// may grow it, as it must (its outputs land before its sources
+    /// retire), but never into the last free slot: that is the slot a
+    /// tight job needs, and a commit that took it left a region no
+    /// compaction could shrink again, since flush keeps a reserve of two
+    /// (issue #91). A regular job's commit that would take it lands only
+    /// where the job has not grown the region.
+    ///
+    /// The admission estimates keep a regular job from getting here; this
+    /// is the backstop for when they are wrong. A regular job's first
+    /// commit never trips it alone: the job was admitted with two free
+    /// slots or more, and its output holds one.
+    ///
+    /// The final commit retires every input; another commit retires each
+    /// live input whose range ends at or below `out`'s last key (see
     /// `compact_commit`).
-    fn tight_commit_ok(
+    fn commit_ok(
         &self,
         c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
         out: Option<&TableRef<KEY_MAX>>,
         last_commit: bool,
     ) -> bool {
-        let outputs = c.outputs.saturating_add(u32::from(out.is_some()));
+        let Some(out) = out else {
+            // An empty output adds no table.
+            return true;
+        };
+        let outputs = c.outputs.saturating_add(1);
+        let retired = self.retired_after(c, Some(out), last_commit);
+        let before = c.src_retired.count_ones() + u32::try_from(c.tgt_retired).unwrap_or(u32::MAX);
+        let free_after = self
+            .slots
+            .free_slots()
+            .saturating_add(retired.saturating_sub(before));
+        model_commit_ok(c.tight, outputs, retired, free_after)
+    }
+
+    /// Inputs of the job in `c` retired once `out` commits: every input
+    /// at the final commit; at another, each live input whose range ends
+    /// at or below `out`'s last key (see `compact_commit`), plus those
+    /// already retired.
+    fn retired_after(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        out: Option<&TableRef<KEY_MAX>>,
+        last_commit: bool,
+    ) -> u32 {
         let all = c.n_src + c.n_tgt;
         let retired = if last_commit {
             all
@@ -566,13 +602,13 @@ impl<
                     .count();
             src + tgt
         };
-        model_tight_commit_ok(outputs, u32::try_from(retired).unwrap_or(u32::MAX))
+        u32::try_from(retired).unwrap_or(u32::MAX)
     }
 
-    /// Ends a tight job whose next commit would grow the region: the
-    /// sealed output is dropped (its slot is released, nothing points at
-    /// it) and what the job committed before stays. A manual job skips
-    /// its sources, so the request moves on. Otherwise a job that
+    /// Ends a job whose next commit `commit_ok` refuses: the sealed
+    /// output is dropped (its slot is released, nothing points at it) and
+    /// what the job committed before stays. A manual job skips its
+    /// sources, so the request moves on. Otherwise a tight job that
     /// committed nothing fails with [`Error::RegionFull`]: it cannot free
     /// a slot.
     fn compact_give_up(
@@ -589,9 +625,13 @@ impl<
             self.manual_skip_sources(c);
         }
         let manual = c.manual;
+        // A regular job's first commit always keeps a slot free (it was
+        // admitted with two or more, its output holds one), unless
+        // another lane's job took one since: that job frees it again.
+        let regular = !c.tight;
         self.jobs[lane] = Job::IDLE;
         c.reset();
-        if manual || progressed {
+        if manual || progressed || regular {
             Ok(Progress::Done)
         } else {
             Err(Error::RegionFull)
@@ -688,6 +728,27 @@ impl<
         u64::from(t.block_count).saturating_mul(4) < self.slots.slot_blocks().saturating_mul(3)
     }
 
+    /// Data blocks a compaction output of keys up to `key_len` bytes is
+    /// sure to hold before its index block ends it, under the snapshots
+    /// live now: each one widens the margin `Compaction::should_split`
+    /// keeps for a key's run of versions.
+    const fn index_output_floor(&self, key_len: usize) -> u64 {
+        let margin =
+            Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(self.n_snapshots);
+        sstable::index_output_floor::<BLOCK>(key_len, margin)
+    }
+
+    /// The longest key bound of `t`: the key length its job's index
+    /// entries are estimated at. Keys inside the range may be longer;
+    /// the estimate errs where keys vary, and the commit rule
+    /// (`commit_ok`) holds wherever it does.
+    fn key_len(t: &TableRef<KEY_MAX>) -> usize {
+        t.first_key
+            .as_slice()
+            .len()
+            .max(t.last_key.as_slice().len())
+    }
+
     /// The target-level run `[a, b)` of tables overlapping `[first, last]`.
     /// Target tables are disjoint and sorted, so the overlapping ones are
     /// contiguous, and widening the range to cover them cannot reach any
@@ -708,17 +769,28 @@ impl<
     }
 
     /// Data an output table holds, in blocks: its slot minus bloom, index,
-    /// and footer, minus the split margin (a key may need a block more).
-    fn output_capacity(&self) -> u64 {
-        self.slots.slot_blocks().saturating_sub(5).max(1)
+    /// and footer, minus the split margin (a key may need a block more);
+    /// or fewer, where the output's one index block, naming one data
+    /// block per entry of `18 + key_len` bytes, ends it first. At 512-byte
+    /// blocks and 16-byte keys an index names 14 data blocks while a slot
+    /// at `MIN_DEVICE_BLOCKS` holds 87: budgeted against the slot, a job
+    /// that needed six slots was admitted with two and spent the reserve
+    /// (ADR-0052, issue #91).
+    fn output_capacity(&self, key_len: usize) -> u64 {
+        self.slots
+            .slot_blocks()
+            .saturating_sub(5)
+            .min(self.index_output_floor(key_len))
+            .max(1)
     }
 
-    /// Free slots a merge over sources holding `src_data` blocks needs: the
-    /// output it writes, plus room for the sources' data, which drains
-    /// into committed outputs before the sources retire (targets retire as
-    /// the merge passes them, freeing a slot per slot they fill).
-    fn job_need(&self, src_data: u64) -> u64 {
-        1 + src_data.div_ceil(self.output_capacity())
+    /// Free slots a merge over sources holding `src_data` blocks of keys
+    /// up to `key_len` bytes needs: the output it writes, plus room for
+    /// the sources' data, which drains into committed outputs before the
+    /// sources retire (targets retire as the merge passes them, freeing a
+    /// slot per slot they fill).
+    fn job_need(&self, src_data: u64, key_len: usize) -> u64 {
+        1 + src_data.div_ceil(self.output_capacity(key_len))
     }
 
     /// Selects the next compaction job into `c`, or moves a table down
@@ -999,7 +1071,13 @@ impl<
             }
             // Admission: the budget must cover the estimate, or, for a tight
             // job, the free slots must hold its one output.
-            if (tight && free == 0) || (!tight && self.job_need(src_data) > budget) {
+            let key_len = c.inputs[..c.n_src]
+                .iter()
+                .map(|i| Self::key_len(&i.tref))
+                .chain(tgt_tables[a..b].iter().map(Self::key_len))
+                .max()
+                .unwrap_or(KEY_MAX);
+            if (tight && free == 0) || (!tight && self.job_need(src_data, key_len) > budget) {
                 c.reset();
                 return Ok(None);
             }
@@ -1009,24 +1087,20 @@ impl<
             // adjacent in key order, so the widened range swallows no other
             // table; the node filter keeps the job pure-node.
             //
-            // A neighbour below the run joins a tight job only when no
-            // input holds range tombstones (outputs then split on data
-            // alone, and a small table leaves room for more). A tight job
-            // can end after its first output: the next may find no slot, or
-            // may not commit (it would retire nothing). A first output that
-            // took only that neighbour, its range-tombstone share filling
-            // the rest, would rewrite it unchanged for the next tight job
-            // to join again (ADR-0048). One above the run comes after the
+            // A neighbour below the run never joins a tight job. A tight
+            // job can end after its first output: the next may find no
+            // slot, or may not commit (it would retire nothing). A first
+            // output that took only that neighbour would rewrite it
+            // unchanged, retiring just it, for the next tight job to join
+            // again, forever. Range tombstones filling the output's share
+            // did that (ADR-0048); so does a neighbour "small" against its
+            // slot that is in fact full, its one index block having ended
+            // it (issue #90, ADR-0052). One above the run comes after the
             // job's own keys.
             let joins = |t: &TableRef<KEY_MAX>| {
                 t.node_id == node && self.is_small(t) && !self.is_busy(t, busy)
             };
-            let no_rdel = c.inputs[..c.n_src]
-                .iter()
-                .map(|i| &i.tref)
-                .chain(&tgt_tables[a.saturating_sub(1)..b])
-                .all(|t| t.rdel_blocks == 0);
-            if a > 0 && (!tight || no_rdel) && joins(&tgt_tables[a - 1]) {
+            if a > 0 && !tight && joins(&tgt_tables[a - 1]) {
                 a -= 1;
             }
             if b < tgt_tables.len() && joins(&tgt_tables[b]) {
@@ -1040,7 +1114,11 @@ impl<
             c.n_tgt = b - a;
             c.tight = tight;
             c.manual = pick.manual;
-            let need = if tight { 1 } else { self.job_need(src_data) };
+            let need = if tight {
+                1
+            } else {
+                self.job_need(src_data, key_len)
+            };
             match self.compact_start(c, tgt, first, last, (lane, need)).await {
                 // An L0 job whose range-tombstone budget leaves its slot too
                 // little room: merge only the oldest of those tables (ADR-0048,
@@ -1094,6 +1172,7 @@ impl<
         };
         c.reset();
         let mut src_data = 0u64;
+        let mut key_len = 0usize;
         if src == 0 {
             // Level 0 drains oldest first: with one of the node's tables
             // in another job, a job here would take newer data down
@@ -1106,9 +1185,11 @@ impl<
             }
             for t in src_tables.iter().filter(|t| eligible(t)) {
                 let d = src_data + data(t);
-                if c.n_src > 0 && (pick.tight || c.n_src >= limit || self.job_need(d) > budget) {
+                let k = key_len.max(Self::key_len(t));
+                if c.n_src > 0 && (pick.tight || c.n_src >= limit || self.job_need(d, k) > budget) {
                     break;
                 }
+                key_len = k;
                 push(c, *t);
                 src_data = d;
             }

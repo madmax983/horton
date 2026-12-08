@@ -381,15 +381,23 @@ an open request has work.
   flush is down to the compaction reserve, pressure pushes intermediate
   levels and L0 down, any level from its first table (ADR-0051). A job
   is admitted only when free slots cover it; an L0 job shrinks to its
-  oldest tables. A non-small table that overlaps
+  oldest tables. The estimate counts an output's data at what its slot
+  holds or what one index block names, whichever is less, the index at
+  `18 + key` bytes per data block for the job's longest key bound and a
+  key's run of versions under the live snapshots held back (ADR-0052).
+  A non-small table that overlaps
   nothing below moves down with one manifest edit; small tables are
   rewritten with their small neighbours.
+- **The last free slot** (ADR-0052): no commit leaves the region without
+  a free slot unless the job has not grown it. A regular job's commit
+  that would is dropped and the job ends; what it committed stays.
 - **Tight jobs** (ADR-0015): when no job fits, a wanted level gets a
   tight job. It needs one free slot. It commits an output only when its
   committed outputs do not exceed its retired inputs, so it never grows
   the region. If it cannot keep that rule, it drops the output. If a job
   for a wanted level committed nothing, the step returns `RegionFull`; a
-  requested job skips its tables.
+  requested job skips its tables. A tight job takes no small neighbour
+  from below its range (ADR-0048, ADR-0052).
 - **Requested compaction** (ADR-0015): `request_compaction(level)`
   compacts each table from `level` to the bottom once, below the
   triggers too. Above the bottom a table moves down a level; at the

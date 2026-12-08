@@ -328,6 +328,26 @@ pub(crate) const fn tight_data_room<const BLOCK: usize>() -> usize {
     }
 }
 
+/// Data blocks a compaction output is sure to hold before its one index
+/// block ends it: the most `n` for which `n` index entries of keys up to
+/// `key_max` bytes, the trailer, and `margin` more entries still fit the
+/// index's room. `Compaction::should_split` ends an output only once that
+/// sum would overflow, so every output that ends on its index holds more
+/// than this many data blocks (ADR-0052, issues #90 and #91). At least 1.
+#[must_use]
+pub(crate) const fn index_output_floor<const BLOCK: usize>(key_max: usize, margin: u64) -> u64 {
+    let room = index_room::<BLOCK>();
+    let entry = 18 + key_max;
+    // `margin` is a handful of blocks: the narrowing is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    let reserved = (margin as usize).saturating_mul(entry + 2);
+    let mut n = room / entry;
+    while n > 1 && n * entry + index_tail(n) + reserved > room {
+        n -= 1;
+    }
+    if n == 0 { 1 } else { n as u64 }
+}
+
 /// Whether one index block holds `blocks` entries of keys up to
 /// `key_max` bytes, its trailer included (ADR-0034).
 #[must_use]
@@ -4120,6 +4140,35 @@ mod tests {
     /// not fit, and a shape whose compaction must write one key's run of
     /// such blocks into one table is refused at compile time (`Db`'s
     /// `ASSERT_INDEX`). Realistic shapes keep ample room.
+    /// The floor of an output's data blocks (ADR-0052): the most entries
+    /// that still leave `margin` more of `20 + key` bytes in the index's
+    /// room, so `should_split` cannot have ended the output earlier.
+    #[test]
+    fn the_index_output_floor_is_where_should_split_can_first_end_an_output() {
+        use super::{index_output_floor, index_room, index_tail};
+        for key in [1usize, 8, 16, 24, 64, 200, 236] {
+            for margin in 0..6u64 {
+                let n = index_output_floor::<512>(key, margin);
+                assert!(n >= 1);
+                let used = |n: u64| {
+                    let n = usize::try_from(n).unwrap();
+                    n * (18 + key) + index_tail(n) + usize::try_from(margin).unwrap() * (20 + key)
+                };
+                if n > 1 {
+                    assert!(used(n) <= index_room::<512>(), "{key} {margin}");
+                }
+                assert!(used(n + 1) > index_room::<512>(), "{key} {margin}");
+            }
+        }
+        // Issue #91's shape: 512-byte blocks, 16-byte keys. One index
+        // names 14 data blocks; an output ends after 12 with no snapshot.
+        assert!(super::index_holds::<512>(14, 16) && !super::index_holds::<512>(15, 16));
+        assert_eq!(index_output_floor::<512>(16, 0), 14);
+        assert_eq!(index_output_floor::<512>(16, 2), 12);
+        // A 4 KiB index of 8-byte keys names far more than a slot holds.
+        assert!(index_output_floor::<4096>(8, 2) > 140);
+    }
+
     #[test]
     fn the_index_must_hold_one_keys_run_with_its_trailer() {
         use super::index_holds;

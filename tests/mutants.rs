@@ -1084,21 +1084,33 @@ fn mut_tight_give_up_after_progress_is_done() {
     assert!(end <= 22, "27 -> {end}");
 }
 
-/// Kills: a request that skips its level when no slot is free. With no
-/// free slot nothing can run, so the step fails with `RegionFull` and
-/// the request stays open.
+/// Seed 5's fill ended with no slot free: a regular job had committed
+/// outputs into the last one, the wedge of issue #91. It killed the
+/// mutant "a request that skips its level when no slot is free", which
+/// no fill reaches any more: a commit never takes the last free slot
+/// (ADR-0052; seeds 0..1500 scanned, see `MUTATION_TRIAGE.md`). The fill
+/// now stops with a slot free, and the request runs and gives the region
+/// back.
 #[test]
-fn mut_request_with_no_free_slot_fails() {
+fn a_fill_never_takes_the_last_free_slot() {
     let (mut db, mut c, ..) = reserve_fill(5);
     let full = db.slot_stats();
-    assert_eq!(full.free, 0);
+    assert!(full.free >= 1, "{full:?}");
     db.request_compaction(0).unwrap();
-    assert!(matches!(
-        block_on(db.compact_step(&mut c)),
-        Err(Error::RegionFull)
-    ));
-    assert!(db.compaction_pending());
-    assert_eq!(db.slot_stats(), full);
+    for _ in 0..3_000 {
+        if !db.compaction_pending() || block_on(db.compact_step(&mut c)).is_err() {
+            break;
+        }
+        // An open output may hold the last slot; a commit never does.
+        let s = db.slot_stats();
+        assert!(s.free + s.reserved >= 1, "{s:?}");
+        assert_eq!(db.check_invariants(), Ok(()));
+    }
+    assert!(
+        db.slot_stats().used <= full.used,
+        "{full:?} -> {:?}",
+        db.slot_stats()
+    );
 }
 
 /// Kills: a tight job that does not count its committed outputs (it then
