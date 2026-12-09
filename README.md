@@ -28,7 +28,7 @@ store over one file.
   with your `BlockDevice::poll_flush`. A batch lands whole or not at
   all, even when power is cut in the middle of it.
 
-> **Status: pre-1.0 (v0.21), experimental.** The on-disk format changes
+> **Status: pre-1.0 (v0.22), experimental.** The on-disk format changes
 > between minor versions, and an image of another version is rejected,
 > never misread. So a firmware update to a new horton minor version
 > cannot open the data already on the device: `open()` returns
@@ -137,7 +137,7 @@ What to design around:
 
 ```toml
 [dependencies]
-horton = "0.21"
+horton = "0.22"
 ```
 
 Condensed from [`examples/quickstart.rs`](examples/quickstart.rs), which
@@ -446,8 +446,8 @@ or give it a bigger region.
 
 ### Format changes
 
-v0.21 keeps v0.20's format: the two open each other's images and
-archives. Otherwise a new horton minor version rejects the old image as a whole
+v0.22 and v0.21 keep v0.20's format: the three open each other's
+images and archives. Otherwise a new horton minor version rejects the old image as a whole
 (`CorruptManifest` from `open()`), and archived tables carry the old
 format too, so they do not ingest into the new version either. To keep
 the data across such an update, read it out with a `Scan` under the old
