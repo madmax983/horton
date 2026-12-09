@@ -11,7 +11,14 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
-**The on-disk format is unchanged.**
+## [0.22.0] - 2026-12-09
+
+**The on-disk format is unchanged** (manifest `hrtman11`, SSTable
+`hrtsst05`): v0.22 opens v0.21 and v0.20 images and archives, and they
+open v0.22's. A minor release, not 0.21.1, because the compression and
+table-writer API changed (below). Three compaction fixes for stores
+that livelocked, wedged for good or answered `RegionFull` early (#90,
+#91, #93, #98), and an ESP32-S3 profile 12 KiB smaller.
 
 ### Changed
 
