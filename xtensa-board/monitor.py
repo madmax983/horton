@@ -3,8 +3,8 @@
 
 Prints the board's output with a timestamp, saves it to a log, survives
 the port vanishing while you cut power, and checks every power cut:
-the record number a boot reports as `recovered` must be at least the
-last `ack` this monitor saw before that boot. Ctrl-C prints a summary.
+the record number every boot reports as `recovered` must be at least
+the highest `ack` (or earlier `recovered`) this monitor has seen. Ctrl-C prints a summary.
 
     python monitor.py COM5                 (Windows)
     python monitor.py /dev/ttyUSB0         (Linux)
@@ -36,32 +36,37 @@ class Checker:
         self.fails = 0
         self.cut_ok = 0
         self.cut_bad = 0
-        self.last_ack = None
-        self.pending = None  # last ack of the previous boot, to check
+        # The highest record known durable: every ack seen and every
+        # recovery reported, across all boots. A later recovery below it
+        # lost an acknowledged record, however many resets came between.
+        self.floor = None
+        self.last_ack = None  # this boot's last ack, for the message
 
     def line(self, text):
         """Returns a verdict line to print, or None."""
         if BOOT in text:
             self.boots += 1
-            # A boot interrupted before its `recovered` line still owes
-            # the earlier acks: keep the highest one outstanding.
-            if self.last_ack is not None:
-                self.pending = max(self.pending or 0, self.last_ack)
             self.last_ack = None
             return None
         m = ACK.match(text)
         if m:
-            self.last_ack = int(m.group(1))
+            n = int(m.group(1))
+            self.last_ack = n
+            self.floor = n if self.floor is None else max(self.floor, n)
             return None
         m = RECOVERED.match(text)
-        if m and self.pending is not None:
-            acked, self.pending = self.pending, None
+        if m:
             got = None if m.group(1) == "none" else int(m.group(1))
-            if got is None or got < acked:
+            floor = self.floor
+            if got is not None:
+                self.floor = got if floor is None else max(floor, got)
+            if floor is None:
+                return None  # a fresh chip: nothing owed yet
+            if got is None or got < floor:
                 self.cut_bad += 1
-                return f">>> POWER-CUT CHECK FAIL: ack {acked} was printed, boot recovered {got}"
+                return f">>> POWER-CUT CHECK FAIL: record {floor} was acked, boot recovered {got}"
             self.cut_ok += 1
-            return f">>> POWER-CUT CHECK PASS: last ack seen {acked}, recovered {got} ({got - acked} more were durable but unacked)"
+            return f">>> POWER-CUT CHECK PASS: highest ack {floor}, recovered {got} ({got - floor} more were durable but unacked)"
         if text.startswith("BOARD PASS"):
             self.passes += 1
         elif text.startswith("BOARD FAIL"):

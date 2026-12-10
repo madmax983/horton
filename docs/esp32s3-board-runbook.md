@@ -174,14 +174,14 @@ records. Interrupt it while the `ack` lines scroll:
 After every interruption the monitor prints one of these:
 
 ```
->>> POWER-CUT CHECK PASS: last ack seen 4211, recovered 4212 (1 more were durable but unacked)
->>> POWER-CUT CHECK FAIL: ack 4211 was printed, boot recovered 4190
+>>> POWER-CUT CHECK PASS: highest ack 4211, recovered 4212 (1 more were durable but unacked)
+>>> POWER-CUT CHECK FAIL: record 4211 was acked, boot recovered 4190
 ```
 
 **Pass**, for every interruption:
 
 - `>>> POWER-CUT CHECK PASS`. `recovered` may be a few higher than the
-  last ack seen: a `put` can be durable before its `ack` line reaches
+  highest ack seen so far: a `put` can be durable before its `ack` line reaches
   the PC, and up to about 10 lines can still be in the UART buffer at
   the cut. It must never be lower.
 - The boot's `verify: 256 slots consistent` and `BOARD PASS` lines.

@@ -74,6 +74,9 @@ jobs:
           python3 -m esptool --chip esp32s3 image-info horton-board.bin | tee image-info.txt
           # Byte-accessed data must load through the data bus (ADR-0056).
           grep -q "DRAM" image-info.txt
+      - name: Test the serial monitor's power-cut checker
+        working-directory: xtensa-board
+        run: python3 -m unittest -v test_monitor
       - uses: actions/upload-artifact@v4
         with:
           name: horton-board
