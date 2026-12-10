@@ -32,9 +32,13 @@ flash and a procedure to follow.
 - **Silicon-only setup**, all in `main.rs`: the RTC, timer-group and
   super watchdogs are disabled, because with no second-stage
   bootloader they reset the chip within seconds. The image lives in
-  SRAM1 only (`0x4037_8000..0x403D_0000`, stack `0x3FCE_0000..0x3FCF_0000`)
-  and leaves SRAM0 and SRAM2 alone, since the caches and the ROM can
-  claim them. The loaded image stays below the ROM loader's stack
+  SRAM1 only and leaves SRAM0 and SRAM2 alone, since the caches and the
+  ROM can claim them. Code and literal pools go through the instruction
+  bus (IRAM from `0x4037_8000`), which allows only aligned 32-bit
+  access. Strings, statics and `.bss` go through the data bus, at the
+  DRAM alias of the first byte after the code. The stack is DRAM
+  `0x3FCE_0000..0x3FCF_0000`. (The QEMU smoke keeps everything on the
+  instruction bus, which QEMU does not police.) The loaded image stays below the ROM loader's stack
   (DRAM `0x3FCE_9710`), so loading cannot overwrite the loader. The
   stack does reuse the ROM's stack and data, which is safe because
   nothing calls the ROM, and `_start` clears the older bits of

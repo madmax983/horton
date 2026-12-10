@@ -63,7 +63,9 @@ jobs:
             --flash-mode dio --flash-freq 80m --flash-size 4MB \
             -o horton-board.bin target/xtensa-esp32s3-none-elf/release/horton-board
           cp target/xtensa-esp32s3-none-elf/release/horton-board horton-board.elf
-          python3 -m esptool --chip esp32s3 image-info horton-board.bin
+          python3 -m esptool --chip esp32s3 image-info horton-board.bin | tee image-info.txt
+          # Byte-accessed data must load through the data bus (ADR-0056).
+          grep -q "DRAM" image-info.txt
       - uses: actions/upload-artifact@v4
         with:
           name: horton-board
