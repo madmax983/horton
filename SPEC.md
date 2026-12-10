@@ -42,7 +42,9 @@ queued as the PROOF step (SPEC-PROOF-RED-GREEN-REFACTOR).
 - Host (x86_64, macOS, Linux) for development and tests.
 - **ESP32-S3** (xtensa) under Tallow: `FlashBlockDevice` over SPI NOR
   flash with 4 KiB sectors, the `Esp32S3*` profile in `src/profile.rs`,
-  and a QEMU smoke test (`xtensa-smoke/`, `xtensa-check.sh`).
+  a QEMU smoke test (`xtensa-smoke/`, `xtensa-check.sh`), and a
+  silicon smoke test on the chip's own flash (`xtensa-board/`,
+  ADR-0056, `docs/esp32s3-board-runbook.md`).
 
 ## 2. Data model
 

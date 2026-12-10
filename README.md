@@ -471,8 +471,14 @@ the memtable sizes do not.
   Espressif's QEMU and runs put/get/delete/flush/compact/scan/snapshot on
   a RAM disk. The SPI flash driver follows ESP-IDF v5.2's register
   sequences and is tested against a mock NOR chip (`tests/esp32s3.rs`).
-  Flash timing and power-loss behavior on silicon are unverified, and
-  the NOR endurance figures in ADR-0012 are analysis, not measurements.
+  A board smoke for real silicon ([`xtensa-board/`](xtensa-board/),
+  ADR-0056) runs the ESP32-S3 profile on the chip's own SPI flash,
+  through resets and power cuts, and measures RAM on the target; CI
+  builds its image, and
+  [`docs/esp32s3-board-runbook.md`](docs/esp32s3-board-runbook.md) is
+  the procedure. Until a board run is recorded, flash timing and
+  power-loss behavior on silicon are unverified, and the NOR endurance
+  figures in ADR-0012 are analysis, not measurements.
 - **Other targets.** Nothing for ARM Cortex-M (`thumbv*`) or RISC-V
   (`riscv32*`) is built or tested in CI.
 
@@ -718,6 +724,7 @@ deterministic instruction-count harnesses for valgrind:
 | `examples/ground_station/` | The browser modules (two crates of their own) and their tests |
 | `examples/kvstore/` | The host key-value store and its RocksDB comparison |
 | `xtensa-smoke/` | The bare-metal ESP32-S3 QEMU smoke test (a crate of its own) |
+| `xtensa-board/` | The ESP32-S3 silicon smoke test and its serial monitor (a crate of its own; [runbook](docs/esp32s3-board-runbook.md)) |
 | `docs/` | ADRs, the architecture review, design notes, history |
 
 ## Documents

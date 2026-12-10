@@ -215,9 +215,15 @@ extern "C" {
 }
 
 /// Interrupts off, a known `PS` (window overflow on), our own stack.
+///
+/// `WINDOWSTART` keeps only this frame's register window live, so the
+/// ROM loader's frames are never spilled. Their stack (DRAM
+/// `0x3FCE_9710..0x3FCE_B710`) lies inside ours, and a late spill would
+/// land in it.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // SAFETY: runs once, first; the new stack is reserved by memory.x.
+    // SAFETY: runs once, first; the new stack is reserved by memory.x,
+    // and nothing below this frame is ever returned to.
     unsafe {
         asm!(
             "movi {t}, 0",
@@ -225,9 +231,15 @@ pub extern "C" fn _start() -> ! {
             "movi {t}, 0x40",
             "slli {t}, {t}, 12",
             "wsr {t}, PS",
+            "rsr {t}, WINDOWBASE",
+            "ssl {t}",
+            "movi {u}, 1",
+            "sll {u}, {u}",
+            "wsr {u}, WINDOWSTART",
             "rsync",
             "mov a1, {top}",
             t = out(reg) _,
+            u = out(reg) _,
             top = in(reg) core::ptr::addr_of!(_stack_top),
             options(nostack, nomem),
         );
@@ -264,8 +276,7 @@ fn sp() -> usize {
 
 /// Fills the unused stack below the current frame with a pattern.
 fn paint_stack() {
-    // SAFETY: only the address is taken.
-    let mut p = unsafe { core::ptr::addr_of_mut!(_stack_bottom) };
+    let mut p = core::ptr::addr_of_mut!(_stack_bottom);
     let end = (sp() - 256) as *mut u32;
     while p < end {
         // SAFETY: [_stack_bottom, sp - 256) is reserved stack nobody uses yet.
@@ -279,13 +290,8 @@ fn paint_stack() {
 /// Bytes of stack ever used: from the top down to the deepest word whose
 /// paint was overwritten.
 fn stack_high_water() -> usize {
-    // SAFETY: only the addresses are taken.
-    let (mut p, top) = unsafe {
-        (
-            core::ptr::addr_of_mut!(_stack_bottom),
-            core::ptr::addr_of!(_stack_top) as usize,
-        )
-    };
+    let mut p = core::ptr::addr_of_mut!(_stack_bottom);
+    let top = core::ptr::addr_of!(_stack_top) as usize;
     // SAFETY: reads within the reserved stack region.
     unsafe {
         while (p as usize) < top && core::ptr::read_volatile(p) == STACK_PAINT {
@@ -346,13 +352,9 @@ unsafe fn board_main() -> ! {
     let comp = unsafe { &mut *core::ptr::addr_of_mut!(COMPACTION) };
 
     workload::ram_report(db, comp, &mut con);
-    // SAFETY: only the linker symbols' addresses are taken.
-    let (image, bss) = unsafe {
-        (
-            core::ptr::addr_of!(_image_end) as usize - core::ptr::addr_of!(_image_start) as usize,
-            core::ptr::addr_of!(_bss_end) as usize - core::ptr::addr_of!(_bss_start) as usize,
-        )
-    };
+    let image =
+        core::ptr::addr_of!(_image_end) as usize - core::ptr::addr_of!(_image_start) as usize;
+    let bss = core::ptr::addr_of!(_bss_end) as usize - core::ptr::addr_of!(_bss_start) as usize;
     let _ = writeln!(
         con,
         "ram: image {image} bytes (code+rodata+data), bss {bss} bytes, Db+Compaction statics {}",

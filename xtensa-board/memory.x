@@ -14,6 +14,14 @@
  *
  * (IRAM 0x403D_0000 is the same SRAM as DRAM 0x3FCE_0000.)
  *
+ * The ROM uses DRAM 0x3FCD_7E00 .. 0x3FCE_9704 only in download mode,
+ * its stack at 0x3FCE_9710 .. 0x3FCE_B710 while it loads us, and keeps
+ * its .bss/.data at 0x3FCE_D710 .. 0x3FCF_0000. The ASSERT below keeps
+ * the loaded image (and .bss) under DRAM 0x3FCE_0000, below the ROM's
+ * stack, so loading never overwrites the loader.
+ * The stack reuses ROM memory: nothing here calls into the ROM, and
+ * _start stops the ROM's register windows from being spilled.
+ *
  * Xtensa code loads constants with PC-relative `l32r`, whose pools live in
  * `.literal*` sections: every literal must be placed BEFORE the code that
  * loads it.
