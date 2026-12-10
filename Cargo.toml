@@ -24,6 +24,8 @@ exclude = [
     "MUTATION_TRIAGE.md",
     "docs/history/",
     "docs/ARCHITECTURE_REVIEW.md",
+    # Runs the board firmware's workload, which is not in the package.
+    "tests/board_workload.rs",
 ]
 
 [package.metadata.docs.rs]

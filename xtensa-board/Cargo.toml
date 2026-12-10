@@ -1,0 +1,13 @@
+[package]
+name = "horton-board"
+version = "0.1.0"
+edition = "2021"
+description = "ESP32-S3 silicon smoke test for horton: SPI flash, power-cut recovery, RAM report over UART0 and USB"
+publish = false
+
+[dependencies]
+horton = { path = ".." }
+
+# Small code: the image loads into SRAM1 next to the database's statics.
+[profile.release]
+opt-level = "s"

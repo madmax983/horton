@@ -3,3 +3,7 @@ Cargo.lock
 xtensa-smoke/target/
 xtensa-smoke/build/
 .cargo-home/
+xtensa-board/target/
+xtensa-board/*.bin
+xtensa-board/*.elf
+xtensa-board/*.log
