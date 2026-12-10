@@ -209,6 +209,8 @@ extern "C" {
     static mut _bss_start: u8;
     static mut _bss_end: u8;
     static _image_start: u8;
+    static _text_end: u8;
+    static _data_start: u8;
     static _image_end: u8;
     static mut _stack_bottom: u32;
     static _stack_top: u8;
@@ -352,12 +354,15 @@ unsafe fn board_main() -> ! {
     let comp = unsafe { &mut *core::ptr::addr_of_mut!(COMPACTION) };
 
     workload::ram_report(db, comp, &mut con);
-    let image =
-        core::ptr::addr_of!(_image_end) as usize - core::ptr::addr_of!(_image_start) as usize;
+    // Code is on the instruction bus and data on the data bus, so each
+    // span is measured within its own alias.
+    let code = core::ptr::addr_of!(_text_end) as usize - core::ptr::addr_of!(_image_start) as usize;
+    let data = core::ptr::addr_of!(_image_end) as usize - core::ptr::addr_of!(_data_start) as usize;
     let bss = core::ptr::addr_of!(_bss_end) as usize - core::ptr::addr_of!(_bss_start) as usize;
     let _ = writeln!(
         con,
-        "ram: image {image} bytes (code+rodata+data), bss {bss} bytes, Db+Compaction statics {}",
+        "ram: image {} bytes (code {code}, rodata+data {data}), bss {bss} bytes, Db+Compaction statics {}",
+        code + data,
         core::mem::size_of_val(db) + core::mem::size_of_val(comp)
     );
 
