@@ -199,11 +199,17 @@ fn esp32s3_futures_fit_ram_budget() {
         2048,
         "the compressor owns more than its 16-bit hash table again"
     );
+    // ADR-0054: the flush's table writer builds its index in the `Db`'s
+    // read scratch, so the future holds one block (the writer's data
+    // block), not two; and `open` recovers the manifest through that
+    // scratch instead of a block of its own.
     let flush = max_of(&|n| n == "flush");
     assert!(
-        flush < 2 * 4096 + 4096,
-        "flush future {flush} holds a staging block again"
+        flush < 2 * 4096,
+        "flush future {flush} holds a staging or an index block again"
     );
+    let open = max_of(&|n| n == "open");
+    assert!(open < 4096, "open future {open} holds a block buffer again");
     let archive = max_of(&|n| n == "archive_commit");
     assert!(
         archive < 2 * 4096,

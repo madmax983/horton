@@ -11,6 +11,17 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Changed
+
+- **The ESP32-S3 profile peaks at 97,920 bytes, down from 102,008**
+  (ADR-0054). A flush builds its table's index block in the `Db`'s
+  block scratch instead of its own (`flush()` −4,088), and `open()`
+  recovers the manifest through that scratch (−4,096). Tables are
+  byte-identical. **API (additive):** `TableWriter` takes an optional
+  fourth type parameter, the index block's storage (default
+  `[u8; BLOCK]`, owned), and `TableWriter::with_index` builds one over
+  a lent `&mut [u8; BLOCK]`.
+
 ## [0.22.0] - 2026-12-09
 
 **The on-disk format is unchanged** (manifest `hrtman11`, SSTable
