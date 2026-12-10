@@ -97,23 +97,21 @@ impl<
         base: u64,
         buf: &mut [u8; BLOCK],
     ) -> Result<u32, Error<D::Error>> {
-        sstable::write_rdel_blocks::<D, BLOCK>(
-            device,
-            base,
-            buf,
-            table.iter().filter_map(|e| {
-                if e.range_del {
-                    Some(sstable::RdelEntry {
-                        start: e.key,
-                        end: e.val,
-                        seq: e.seq,
-                    })
-                } else {
-                    None
-                }
-            }),
-        )
-        .await
+        sstable::write_rdel_blocks::<D, BLOCK>(device, base, buf, Self::rdel_entries(table)).await
+    }
+
+    /// The memtable's range tombstones, in key order.
+    fn rdel_entries(
+        table: &MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>,
+    ) -> impl Iterator<Item = sstable::RdelEntry<'_>> {
+        table
+            .iter()
+            .filter(|e| e.range_del)
+            .map(|e| sstable::RdelEntry {
+                start: e.key,
+                end: e.val,
+                seq: e.seq,
+            })
     }
 
     /// Builds the flushed table's [`TableRef`]. Key bounds and `max_seq`
@@ -216,17 +214,7 @@ impl<
                 .map(sstable::SstEntry::from),
         )?;
         let rdel_plan =
-            sstable::plan_rdel_blocks::<D::Error, BLOCK>(self.table.iter().filter_map(|e| {
-                if e.range_del {
-                    Some(sstable::RdelEntry {
-                        start: e.key,
-                        end: e.val,
-                        seq: e.seq,
-                    })
-                } else {
-                    None
-                }
-            }))?;
+            sstable::plan_rdel_blocks::<D::Error, BLOCK>(Self::rdel_entries(&self.table))?;
         // The entry count is known, so the filter's size and its probe
         // count are exact.
         let k = sstable::TableWriter::<BLOCK, BLOOM_BYTES, KEY_MAX>::probes_for(plan.entry_count);
@@ -251,13 +239,20 @@ impl<
         // is never reached — but a mismatch fails loudly instead of
         // overrunning the slot. The rdel section is written through the
         // writer's data buffer, idle between `seal_data` and `finish_meta`.
+        // The writer builds its index in the `Db`'s read scratch, which
+        // nothing else touches until the manifest commit below, after the
+        // writer is done (ADR-0054).
         let mut scratch = self.cfg.compresses(0).then(CompressScratch::<BLOCK>::new);
         {
             let device = self.wal.device_mut();
             let mut cs = Compressor::lend(&mut scratch, self.decomp_scratch.get_mut());
             let table = &self.table;
-            let mut w = sstable::TableWriter::<BLOCK, BLOOM_BYTES, KEY_MAX>::new(base, k)
-                .with_block_limit(plan.data_blocks);
+            let mut w = sstable::TableWriter::<BLOCK, BLOOM_BYTES, KEY_MAX, _>::with_index(
+                base,
+                k,
+                self.get_scratch.get_mut(),
+            )
+            .with_block_limit(plan.data_blocks);
             for e in table
                 .iter()
                 .filter(|e| !e.range_del)

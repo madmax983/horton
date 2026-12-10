@@ -39,8 +39,8 @@ future, and the executor stores the future: in a static task arena
 
 | Future | Bytes | Notes |
 |---|---|---|
-| `flush()` | 11,504 | table writer (data + index blocks) and the compressor's hash table; the stream stages in the `Db`'s decompression buffer (ADR-0050) |
-| `open()` | 7,216 | WAL recovery |
+| `flush()` | 7,416 | table writer (its data block) and the compressor's hash table; the index builds in the `Db`'s block scratch (ADR-0054), the stream stages in its decompression buffer (ADR-0050) |
+| `open()` | 3,120 | WAL recovery; the manifest is recovered through the `Db`'s block scratch (ADR-0054) |
 | `archive_commit()` | 6,104 | the resurrection review's entry stream over the candidate: one cursor, reading through the `Db`'s block scratch (ADR-0050) |
 | `compact_step()` | 3,072 | merge state lives in the caller's `Compaction` |
 | `get()` | 1,432 | blocks are read through the `Db`'s shared buffers; a table's reader is built from its manifest record, with no footer read to hold state for (ADR-0021) |
@@ -55,7 +55,7 @@ peak is therefore
 
 ```
 structs + max(largest &mut self future, get + largest scan future)
-= 90,504 + max(11,504, 1,432 + 1,424) = 102,008 bytes
+= 90,504 + max(7,416, 1,432 + 1,424) = 97,920 bytes
 ```
 
 Budget: **114,688 bytes (112 KiB)**, `ESP32S3_RAM_BUDGET` in
@@ -110,6 +110,12 @@ History:
   review's entry stream reads through the `Db`'s block scratch and is
   built in place instead of moved out of an `async` constructor
   (`archive_commit()` −11,576). `flush()` is now the largest future.
+- 97,920 bytes after v0.22, 16,768 under the budget (ADR-0054). A
+  flush's table writer builds its index block in the `Db`'s block
+  scratch, which nothing else touches until the writer is done
+  (`flush()` −4,088), and `open()` recovers the manifest through the
+  same scratch instead of a block of its own (−4,096). The tables
+  written are byte-identical. `flush()` is still the largest future.
 
 ## Context
 

@@ -55,7 +55,7 @@ crate::db_types! {
 /// History: 64 KiB until v0.13; 96 KiB for block compression's ~20 KiB of
 /// caller-owned scratch; 112 KiB once the futures were counted (F8 in
 /// `docs/ARCHITECTURE_REVIEW.md` — `flush` was ~17 KiB, most of it its
-/// table writer and compression scratch). Since ADR-0050 the profile
-/// peaks at 102,008 bytes, 12 KiB under. The S3's 512 KiB SRAM still
+/// table writer and compression scratch). Since ADR-0050 and ADR-0054
+/// the profile peaks at 97,920 bytes, 16 KiB under. The S3's 512 KiB SRAM still
 /// leaves ample room for the kernel, stacks, and drivers.
 pub const ESP32S3_RAM_BUDGET: usize = 114_688;

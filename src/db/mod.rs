@@ -1103,10 +1103,12 @@ impl<
             Self::MIN_SLOT_BLOCKS,
         )
         .ok_or(Error::BadConfig)?;
-        let mut scratch = [0u8; BLOCK];
+        // Recovery reads through the read scratch: nothing else can use
+        // it during a `&mut self` call (ADR-0054).
         let layout = self.manifest_layout();
         let (manifest, fresh) =
-            Manifest::recover_from(self.wal.device_mut(), &mut scratch, layout).await?;
+            Manifest::recover_from(self.wal.device_mut(), self.get_scratch.get_mut(), layout)
+                .await?;
         self.manifest = manifest;
         if fresh {
             // Nothing was ever committed: the whole WAL region is live.

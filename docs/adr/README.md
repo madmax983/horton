@@ -65,6 +65,7 @@ history keeps it); its §9 milestone log now lives in
 | [0051](0051-pressure-merges-a-lone-level-0-table.md) | Under region pressure a level above the bottom wants a job once it holds any table, level 0 included, so a lone L0 table merges into the level below instead of the store answering `RegionFull` with almost no data (issue #93); behaviour only |
 | [0052](0052-compaction-estimates-count-the-index.md) | Compaction estimates an output at what one index block names when that is less than its slot, no commit takes the last free slot unless the job has not grown the region, and tight jobs take no neighbour from below (issues #90, #91); behaviour only |
 | [0053](0053-tight-jobs-move-what-they-cannot-rewrite.md) | A tight job moves a lone source that overlaps nothing below with a manifest edit, at any level and of any size, instead of rewriting it into outputs that could never retire it (issue #98); behaviour only |
+| [0054](0054-flush-and-open-borrow-the-block-scratch.md) | A flush's table writer builds its index in the `Db`'s block scratch, and `open()` recovers the manifest through it: `flush()` −4,088 and `open()` −4,096 bytes on the ESP32-S3 profile, peak 97,920; tables byte-identical, format unchanged |
 
 ## Adding a record
 

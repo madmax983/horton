@@ -54,6 +54,7 @@
 //! table whose index would overflow that fails cleanly with
 //! [`Error::TableTooLarge`].
 
+use core::borrow::BorrowMut;
 use core::future::poll_fn;
 
 use crate::cache::CachePort;
@@ -1019,11 +1020,21 @@ pub struct FinishedTable<const KEY_MAX: usize> {
 /// The table occupies a contiguous run starting at `base`: the caller must
 /// have reserved at least the blocks the merge will actually emit (see
 /// [`plan_table`] for the exact shape of a known entry sequence).
-pub struct TableWriter<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize> {
+pub struct TableWriter<
+    const BLOCK: usize,
+    const BLOOM_BYTES: usize,
+    const KEY_MAX: usize,
+    I = [u8; BLOCK],
+> {
     base: u64,
     k: u8,
     data: [u8; BLOCK],
-    index: [u8; BLOCK],
+    /// The index block being built: owned by default, or a block the
+    /// caller lends for the table's lifetime
+    /// ([`with_index`](Self::with_index)). Its prior contents do not
+    /// matter: the entries overwrite it from the front, and
+    /// `finish_meta` zeroes the gap before the trailer (ADR-0054).
+    index: I,
     bloom: [u8; BLOOM_BYTES],
     /// Bytes of `bloom` the filter occupies now: the full length while
     /// entries are pushed, the stored length once `finish_meta` has
@@ -1056,6 +1067,19 @@ pub struct TableWriter<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_M
 impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     TableWriter<BLOCK, BLOOM_BYTES, KEY_MAX>
 {
+    /// Starts a table at `base` with `k` bloom probes per key, owning its
+    /// index block.
+    #[must_use]
+    pub const fn new(base: u64, k: u8) -> Self {
+        Self::with_index(base, k, [0u8; BLOCK])
+    }
+}
+
+impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize, I>
+    TableWriter<BLOCK, BLOOM_BYTES, KEY_MAX, I>
+where
+    I: BorrowMut<[u8; BLOCK]>,
+{
     /// Bloom probes per key for a table expected to hold `entries`
     /// entries: [`bloom_k`] for the filter such a table stores. Pass the
     /// result to [`new`](Self::new). An estimate that is off costs a few
@@ -1069,14 +1093,17 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
     /// The filter bytes the writer fills: the full shape's.
     const FULL_BLOOM: usize = BloomShape::full(BLOOM_BYTES, BLOCK).len;
 
-    /// Starts a table at `base` with `k` bloom probes per key.
+    /// Starts a table at `base` with `k` bloom probes per key, building
+    /// its index in `index`: a `&mut [u8; BLOCK]` the caller lends keeps
+    /// a block out of the writer, for a caller with a block idle for the
+    /// table's lifetime (a flush, ADR-0054). Its contents do not matter.
     #[must_use]
-    pub const fn new(base: u64, k: u8) -> Self {
+    pub const fn with_index(base: u64, k: u8, index: I) -> Self {
         Self {
             base,
             k,
             data: [0u8; BLOCK],
-            index: [0u8; BLOCK],
+            index,
             bloom: [0u8; BLOOM_BYTES],
             bloom_now: Self::FULL_BLOOM,
             restarts: [0u16; 128],
@@ -1325,7 +1352,7 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
         )
         .await?;
         append_index::<D::Error, BLOCK>(
-            &mut self.index,
+            self.index.borrow_mut(),
             &mut self.index_len,
             usize::try_from(self.data_blocks).map_err(|_| Error::TableTooLarge)?,
             Some(&self.block_first[..self.block_first_len]),
@@ -1414,11 +1441,11 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
             .checked_add(u64::from(shape.blocks))
             .ok_or(Error::TableTooLarge)?;
         let entries = usize::try_from(self.data_blocks).map_err(|_| Error::TableTooLarge)?;
-        write_index_tail::<D::Error, BLOCK>(&mut self.index, self.index_len, entries)?;
+        write_index_tail::<D::Error, BLOCK>(self.index.borrow_mut(), self.index_len, entries)?;
         seal_block(
             device,
             index_id,
-            &mut self.index,
+            self.index.borrow_mut(),
             BLOCK - CRC_LEN,
             None,
             None,
@@ -4944,6 +4971,7 @@ mod partial_inflate_tests {
     use crate::Error;
     use crate::compress::{CompressScratch, Compressor};
     use crate::device::BlockDevice;
+    use core::borrow::BorrowMut;
     use core::future::Future;
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -5011,8 +5039,15 @@ mod partial_inflate_tests {
     /// some of them tombstones and some with an expiry; written with
     /// compression (`compressible`) or with every block raw.
     fn table<const B: usize>(keys: u32, compressible: bool) -> (Ram<B>, u64) {
-        // Key, value, sequence number, tombstone, expiry.
-        type Row = (Vec<u8>, Vec<u8>, u64, bool, u64);
+        let rows = table_rows::<B>(keys, compressible);
+        write_rows(&rows, compressible, TableWriter::<B, 64, 32>::new(0, 3))
+    }
+
+    /// Key, value, sequence number, tombstone, expiry.
+    type Row = (Vec<u8>, Vec<u8>, u64, bool, u64);
+
+    /// The rows [`table`] writes.
+    fn table_rows<const B: usize>(keys: u32, compressible: bool) -> Vec<Row> {
         let mut entries: Vec<Row> = Vec::new();
         let mut seq = 10_000u64;
         let mut x = 0x9E37_79B9u32;
@@ -5046,15 +5081,23 @@ mod partial_inflate_tests {
             }
             seq -= 10;
         }
+        entries
+    }
+
+    /// Writes `entries` at block 0 through `w`, an owned or a lent index.
+    fn write_rows<const B: usize, I: BorrowMut<[u8; B]>>(
+        entries: &[Row],
+        compressible: bool,
+        mut w: TableWriter<B, 64, 32, I>,
+    ) -> (Ram<B>, u64) {
         let mut dev = Ram(std::vec![[0u8; B]; 512]);
-        let mut w = TableWriter::<B, 64, 32>::new(0, 3);
         let mut scratch = CompressScratch::<B>::new();
         let mut stage = [0u8; B];
         let mut cs = compressible.then_some(Compressor {
             scratch: &mut scratch,
             out: &mut stage,
         });
-        for (key, val, seq, tomb, expire) in &entries {
+        for (key, val, seq, tomb, expire) in entries {
             let e = SstEntry {
                 key,
                 val: if *tomb { &[] } else { val },
@@ -5066,6 +5109,24 @@ mod partial_inflate_tests {
         }
         let done = block_on(w.finish(&mut dev, cs.as_mut())).unwrap();
         (dev, done.data_blocks)
+    }
+
+    /// ADR-0054: a writer building its index in a lent block writes the
+    /// same table, byte for byte, as one owning it, whatever the lent
+    /// block held before.
+    #[test]
+    fn a_lent_index_block_writes_the_same_table() {
+        for compressible in [false, true] {
+            let rows = table_rows::<BLOCK>(950, compressible);
+            let owned = write_rows(&rows, compressible, TableWriter::<BLOCK, 64, 32>::new(0, 3));
+            for junk in [0x00u8, 0xA5, 0xFF] {
+                let mut index = [junk; BLOCK];
+                let w = TableWriter::<BLOCK, 64, 32, _>::with_index(0, 3, &mut index);
+                let lent = write_rows(&rows, compressible, w);
+                assert_eq!(lent.1, owned.1, "data blocks, junk {junk:#x}");
+                assert!(lent.0.0 == owned.0.0, "device image, junk {junk:#x}");
+            }
+        }
     }
 
     /// A bit flipped in the RAM copy of a cached index block never
