@@ -14,12 +14,14 @@ crate::db_types! {
     levels: 4,
     tables_per_level: 4,
     bloom_bytes: 64,
-    cache_blocks: 2;
+    cache_blocks: 2,
+    compaction_cursors: 5;
 
     /// ESP32-S3 profile: the [`Db`](crate::Db) instantiation for 4 KiB SPI-flash sectors.
     ///
     /// Keys to 32 bytes, values to 64, a 16-entry memtable over a 2 KiB arena,
-    /// 4 levels of up to 4 tables each, a 2-slot block cache. `BLOCK = 4096`
+    /// 4 levels of up to 4 tables each, a 2-slot block cache, 5 compaction
+    /// cursors (ADR-0055). `BLOCK = 4096`
     /// is the SPI flash sector size, required by
     /// [`FlashBlockDevice`](crate::flash::FlashBlockDevice).
     ///
@@ -55,7 +57,7 @@ crate::db_types! {
 /// History: 64 KiB until v0.13; 96 KiB for block compression's ~20 KiB of
 /// caller-owned scratch; 112 KiB once the futures were counted (F8 in
 /// `docs/ARCHITECTURE_REVIEW.md` — `flush` was ~17 KiB, most of it its
-/// table writer and compression scratch). Since ADR-0050 and ADR-0054
-/// the profile peaks at 97,920 bytes, 16 KiB under. The S3's 512 KiB SRAM still
+/// table writer and compression scratch). Since ADR-0050, ADR-0054 and
+/// ADR-0055 the profile peaks at 84,168 bytes, 29 KiB under. The S3's 512 KiB SRAM still
 /// leaves ample room for the kernel, stacks, and drivers.
 pub const ESP32S3_RAM_BUDGET: usize = 114_688;

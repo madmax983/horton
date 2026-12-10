@@ -298,7 +298,7 @@ compacting.
 
 [`horton::profile`](src/profile.rs) is a measured ESP32-S3 shape: 4 KiB
 blocks, 32-byte keys, 64-byte values, a 16-entry memtable, 4 × 4 tables,
-a 2-block cache. It needs 97,920 bytes: 90,504 of structs, plus the
+a 2-block cache, 5 compaction cursors. It needs 84,168 bytes: 76,752 of structs, plus the
 largest future (`flush`, 7,416 bytes). `tests/profile.rs`
 fails the test suite past 114,688 bytes (112 KiB). The breakdown, the futures
 and the history are in [`BUDGET.md`](BUDGET.md).

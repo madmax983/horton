@@ -739,9 +739,9 @@ impl<
     ///
     /// Returns the error of [`Db::compact_step`]. The drainer does not
     /// poison itself.
-    pub async fn compact_step(
+    pub async fn compact_step<const CURSORS: usize>(
         &mut self,
-        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> Result<Progress, Error<D::Error>> {
         self.db.compact_step(scratch).await
     }

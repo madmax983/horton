@@ -28,8 +28,8 @@ not counted here.
 |---|---|---|
 | `Db` | 25,976 | memtable (with its sorted view: ADR-0026), WAL stage block, manifest, slot map, two shared read buffers (point reads and the block scratch of every `&mut self` call), 2-slot block cache (each slot a 4 KiB image, a tag and 16 chunk sums: ADR-0016), the region layout, the requested-compaction state |
 | `Scan` | 10,880 | one decoded block (with the partial inflate it may keep: ADR-0039), the physical read buffer, cursors; block buffers lent with `use_block_pool` are the caller's and not counted (the profile lends none) |
-| `Compaction` | 53,648 | 8 merge cursors (one logical block each) sharing one physical read buffer, which also stages each compressed output block (ADR-0050), the output table writer, the compressor's 2 KiB hash table, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
-| **Structs** | **90,504** | |
+| `Compaction` | 39,896 | 5 merge cursors (`compaction_cursors: 5`, ADR-0055; one logical block each) sharing one physical read buffer, which also stages each compressed output block (ADR-0050), the output table writer, the compressor's 2 KiB hash table, the range-tombstone coverage stream (2,728 bytes: F16, F22) |
+| **Structs** | **76,752** | |
 
 ## Measured futures
 
@@ -55,7 +55,7 @@ peak is therefore
 
 ```
 structs + max(largest &mut self future, get + largest scan future)
-= 90,504 + max(7,416, 1,432 + 1,424) = 97,920 bytes
+= 76,752 + max(7,416, 1,432 + 1,424) = 84,168 bytes
 ```
 
 Budget: **114,688 bytes (112 KiB)**, `ESP32S3_RAM_BUDGET` in
@@ -116,6 +116,14 @@ History:
   (`flush()` −4,088), and `open()` recovers the manifest through the
   same scratch instead of a block of its own (−4,096). The tables
   written are byte-identical. `flush()` is still the largest future.
+- 84,168 bytes, 30,520 under the budget (ADR-0055). The profile's
+  `Compaction` holds 5 merge cursors instead of 8 (−13,752: three
+  cursors of 4,280, and their input and range-tombstone slots). A
+  level-0 job reads at most 4 tables plus the level below, so only a
+  requested bottom-level consolidation changes: it merges at most 4
+  small tables at once instead of 7. Over 18 workload runs on the
+  profile (random, sequential, delete-heavy, minimum-size device),
+  device writes, jobs and capacity were identical.
 
 ## Context
 
