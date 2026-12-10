@@ -43,7 +43,10 @@ class Checker:
         """Returns a verdict line to print, or None."""
         if BOOT in text:
             self.boots += 1
-            self.pending = self.last_ack
+            # A boot interrupted before its `recovered` line still owes
+            # the earlier acks: keep the highest one outstanding.
+            if self.last_ack is not None:
+                self.pending = max(self.pending or 0, self.last_ack)
             self.last_ack = None
             return None
         m = ACK.match(text)
