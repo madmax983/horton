@@ -57,7 +57,8 @@ use crate::manifest::{KeyBound, Manifest, TableRef};
 use crate::slots::MAX_SLOTS;
 use crate::sstable::{self, PushOutcome, SstEntry, TableWriter};
 
-/// Maximum tables merged in one compaction job (spec `KMAX = 8`).
+/// Maximum tables merged in one compaction job (spec `KMAX = 8`): the
+/// default, and the most, merge cursors a [`Compaction`] holds.
 pub const COMPACTION_KMAX: usize = 8;
 
 /// Range tombstones the merge tracks as deciding the current key's cover
@@ -122,16 +123,24 @@ enum KeyState {
 /// across jobs — a finished job leaves it idle, and the next call selects a
 /// fresh job when some level is full again. The type parameters must match
 /// the [`Db`](crate::db::Db) it drives.
+///
+/// `CURSORS` is the merge cursors it holds, one block each: from 2 up to
+/// [`COMPACTION_KMAX`] (the default), and more than the `Db`'s tables per
+/// level, since a level-0 job reads every level-0 table plus the level
+/// below. Fewer cursors cost less RAM; the only job they change is a
+/// bottom-level consolidation, which merges at most `CURSORS - 1` small
+/// tables at once (ADR-0055).
 pub struct Compaction<
     const BLOCK: usize,
     const KEY_MAX: usize,
     const VAL_MAX: usize,
     const BLOOM_BYTES: usize,
+    const CURSORS: usize = COMPACTION_KMAX,
 > {
     pub(crate) state: State,
     /// The job's source tables — all of L0, or one table of a deeper
     /// level — each read through its own cursor (`cursors[..n_src]`).
-    pub(crate) inputs: [Input<KEY_MAX>; COMPACTION_KMAX],
+    pub(crate) inputs: [Input<KEY_MAX>; CURSORS],
     pub(crate) n_src: usize,
     /// Sources already retired by a progress commit (bit `i` for
     /// `inputs[i]`): their whole range lies behind the committed outputs,
@@ -261,7 +270,7 @@ pub struct Compaction<
     /// the output writer seals a block, so it stages the compressed
     /// stream then (ADR-0050).
     pub(crate) raw: [u8; BLOCK],
-    pub(crate) cursors: [Cursor<BLOCK, KEY_MAX, VAL_MAX>; COMPACTION_KMAX],
+    pub(crate) cursors: [Cursor<BLOCK, KEY_MAX, VAL_MAX>; CURSORS],
     /// The key currently being merged: a sealed output block may interrupt
     /// a key mid-versions, and matching on these bytes resumes it exactly
     /// (thresholds already served are not served twice).
@@ -275,7 +284,7 @@ pub struct Compaction<
     /// tombstone stream. Each is taken once, before the key it starts at
     /// (or, past the last key, at the end): counted into the current
     /// output's share (ADR-0048) and, for a key, into its coverage.
-    cover: RdelMerger<KEY_MAX>,
+    cover: RdelMerger<KEY_MAX, CURSORS>,
     /// Where the tombstone stream stands.
     cover_state: CoverState,
     /// The next merged tombstone, not yet taken (valid in
@@ -444,23 +453,42 @@ pub(crate) enum MergeOutcome {
     Exhausted,
 }
 
-impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM_BYTES: usize>
-    Default for Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>
+impl<
+    const BLOCK: usize,
+    const KEY_MAX: usize,
+    const VAL_MAX: usize,
+    const BLOOM_BYTES: usize,
+    const CURSORS: usize,
+> Default for Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM_BYTES: usize>
-    Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>
+impl<
+    const BLOCK: usize,
+    const KEY_MAX: usize,
+    const VAL_MAX: usize,
+    const BLOOM_BYTES: usize,
+    const CURSORS: usize,
+> Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>
 {
+    /// `CURSORS` is in range: two cursors (a source and a target) at
+    /// least, and no more than `src_retired`'s bits and the range-tombstone
+    /// merge's heads.
+    const CURSORS_OK: () = assert!(
+        CURSORS >= 2 && CURSORS <= COMPACTION_KMAX,
+        "a Compaction holds 2 to COMPACTION_KMAX merge cursors"
+    );
+
     /// Fresh idle scratch.
     #[must_use]
     pub const fn new() -> Self {
+        let () = Self::CURSORS_OK;
         Self {
             state: State::Idle,
-            inputs: [Input::EMPTY; COMPACTION_KMAX],
+            inputs: [Input::EMPTY; CURSORS],
             n_src: 0,
             src_retired: 0,
             target_level: 0,
@@ -491,7 +519,7 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
             compress: CompressScratch::new(),
             output_blocks: OutputBlocks::Compressed,
             raw: [0u8; BLOCK],
-            cursors: [Cursor::EMPTY; COMPACTION_KMAX],
+            cursors: [Cursor::EMPTY; CURSORS],
             key: [0u8; KEY_MAX],
             key_len: 0,
             key_state: KeyState::Idle,
@@ -552,6 +580,13 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize, const BLOOM
         self.tight = false;
         self.manual = false;
         self.outputs = 0;
+    }
+
+    /// Tables the current job reads as its sources (`0` when idle): at
+    /// most `CURSORS - 1`, since one cursor reads the level below.
+    #[must_use]
+    pub const fn sources(&self) -> usize {
+        self.n_src
     }
 
     /// True when this scratch holds a job whose next step is a merge
@@ -1464,8 +1499,8 @@ impl<const KEY_MAX: usize> RdelStats<KEY_MAX> {
 ///
 /// [`Error::CorruptBlock`] on CRC failure or malformed entries, or
 /// [`Error::Device`] on I/O failure.
-pub(crate) struct RdelMerger<const KEY_MAX: usize> {
-    heads: [RdelHead<KEY_MAX>; COMPACTION_KMAX],
+pub(crate) struct RdelMerger<const KEY_MAX: usize, const HEADS: usize = COMPACTION_KMAX> {
+    heads: [RdelHead<KEY_MAX>; HEADS],
     n: usize,
     pending: OwnedRdel<KEY_MAX>,
     has_pending: bool,
@@ -1651,10 +1686,10 @@ async fn fill_rdel_head<D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize
     }
 }
 
-impl<const KEY_MAX: usize> RdelMerger<KEY_MAX> {
+impl<const KEY_MAX: usize, const HEADS: usize> RdelMerger<KEY_MAX, HEADS> {
     /// A merger over nothing: exhausted from the start.
     pub(crate) const EMPTY: Self = Self {
-        heads: [RdelHead::new(0, 0, KeyBound::EMPTY); COMPACTION_KMAX],
+        heads: [RdelHead::new(0, 0, KeyBound::EMPTY); HEADS],
         n: 0,
         pending: OwnedRdel::empty(),
         has_pending: false,
@@ -1676,7 +1711,7 @@ impl<const KEY_MAX: usize> RdelMerger<KEY_MAX> {
         bottommost: bool,
         oldest_snapshot: u64,
     ) -> Self {
-        let n_src = sources.len().min(COMPACTION_KMAX - 1);
+        let n_src = sources.len().min(HEADS - 1);
         let heads = core::array::from_fn(|i| {
             if i < n_src && retired & (1u8 << i) == 0 {
                 let t = &sources[i].tref;
@@ -1976,7 +2011,7 @@ pub(crate) async fn count_rdel_merge<D, const BLOCK: usize, const KEY_MAX: usize
 where
     D: BlockDevice,
 {
-    let mut merger = RdelMerger::new(
+    let mut merger = RdelMerger::<KEY_MAX>::new(
         sources,
         0,
         !targets.ids.is_empty(),

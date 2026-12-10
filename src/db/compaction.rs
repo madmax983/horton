@@ -36,8 +36,8 @@
 use super::{COMPACTION_LANES, Db, Job, Lane, MAX_SNAPSHOTS};
 use crate::cache::CachePort;
 use crate::compact::{
-    COMPACTION_KMAX, Compaction, Input, MergeOutcome, Progress, RdelDrop, RdelMerger, RdelStats,
-    State, TargetView, count_rdel_merge, init_cursor, ranges_overlap,
+    Compaction, Input, MergeOutcome, Progress, RdelDrop, RdelMerger, RdelStats, State, TargetView,
+    count_rdel_merge, init_cursor, ranges_overlap,
 };
 use crate::device::BlockDevice;
 use crate::error::Error;
@@ -324,9 +324,9 @@ impl<
     /// (compaction never silently drops entries); [`Error::Device`] on I/O
     /// failure. A failed step abandons the job: progress already committed
     /// stays, and the next step selects afresh.
-    pub async fn compact_step(
+    pub async fn compact_step<const CURSORS: usize>(
         &mut self,
-        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> Result<Progress, Error<D::Error>> {
         self.compact_step_lane(Lane::First.index(), true, scratch)
             .await
@@ -384,22 +384,29 @@ impl<
     ///
     /// As [`compact_step`](Db::compact_step). [`Error::RegionFull`] is
     /// returned only when no job is in flight in the other lane.
-    pub async fn compact_step_in(
+    pub async fn compact_step_in<const CURSORS: usize>(
         &mut self,
         lane: Lane,
-        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> Result<Progress, Error<D::Error>> {
         self.compact_step_lane(lane.index(), false, scratch).await
     }
 
     /// One step of the job in `lane`. `only` is `compact_step`'s rule:
     /// one job at a time, so selecting one abandons every lane's.
-    async fn compact_step_lane(
+    async fn compact_step_lane<const CURSORS: usize>(
         &mut self,
         lane: usize,
         only: bool,
-        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        scratch: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> Result<Progress, Error<D::Error>> {
+        const {
+            assert!(
+                TABLES < CURSORS,
+                "the Compaction needs more cursors than the Db has tables per level: \
+                 an L0 job reads every L0 table plus the level below"
+            );
+        }
         self.ensure_open()?;
         // The lanes the caller steps, for the reserve flush keeps.
         if only {
@@ -486,9 +493,9 @@ impl<
     /// One merge quantum of the active job, plus whatever it triggers: a
     /// full output is sealed, progress committed, and the next output
     /// opened; an exhausted merge is sealed and committed in full.
-    async fn compact_advance(
+    async fn compact_advance<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         lane: usize,
     ) -> Result<Progress, Error<D::Error>> {
         // A detached quantum (`Compaction::merge_detached`) may have run
@@ -552,9 +559,9 @@ impl<
     /// The final commit retires every input; another commit retires each
     /// live input whose range ends at or below `out`'s last key (see
     /// `compact_commit`).
-    fn commit_ok(
+    fn commit_ok<const CURSORS: usize>(
         &self,
-        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         out: Option<&TableRef<KEY_MAX>>,
         last_commit: bool,
     ) -> bool {
@@ -576,9 +583,9 @@ impl<
     /// at the final commit; at another, each live input whose range ends
     /// at or below `out`'s last key (see `compact_commit`), plus those
     /// already retired.
-    fn retired_after(
+    fn retired_after<const CURSORS: usize>(
         &self,
-        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         out: Option<&TableRef<KEY_MAX>>,
         last_commit: bool,
     ) -> u32 {
@@ -611,9 +618,9 @@ impl<
     /// sources, so the request moves on. Otherwise a tight job that
     /// committed nothing fails with [`Error::RegionFull`]: it cannot free
     /// a slot.
-    fn compact_give_up(
+    fn compact_give_up<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         sealed: bool,
         lane: usize,
     ) -> Result<Progress, Error<D::Error>> {
@@ -689,9 +696,9 @@ impl<
     /// these minima exactly: same-node compares sequence numbers, foreign
     /// compares `(seal_wall, node_id)`, and a drop must clear every
     /// outside table, i.e. the minimum.
-    fn outside_set(
+    fn outside_set<const CURSORS: usize>(
         &self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         first: KeyBound<KEY_MAX>,
         last: KeyBound<KEY_MAX>,
     ) {
@@ -760,9 +767,9 @@ impl<
     /// takes only the oldest, and a request's due tables are older than
     /// any it did not count), so no older table of its node stays above
     /// it; reads rank other nodes' tables by version, not level.
-    fn movable(
+    fn movable<const CURSORS: usize>(
         &self,
-        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         src: usize,
         tight: bool,
     ) -> bool {
@@ -834,9 +841,9 @@ impl<
     ///
     /// [`Error::RegionFull`] when some level or the request wants a job
     /// but no job can start.
-    async fn compact_select(
+    async fn compact_select<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         lane: usize,
     ) -> Result<Selected, Error<D::Error>> {
         if LEVELS < 2 {
@@ -910,9 +917,9 @@ impl<
     /// # Errors
     ///
     /// [`Error::RegionFull`] when no slot is free.
-    async fn manual_select(
+    async fn manual_select<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         lane: usize,
     ) -> Result<Option<Selected>, Error<D::Error>> {
         self.manual_settle();
@@ -949,7 +956,10 @@ impl<
 
     /// Skips the live sources of the job in `c` for the rest of the
     /// request.
-    fn manual_skip_sources(&mut self, c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>) {
+    fn manual_skip_sources<const CURSORS: usize>(
+        &mut self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) {
         for i in 0..c.n_src {
             if c.src_retired & (1u8 << i) == 0
                 && let Some(slot) = self.slot_of(&c.inputs[i].tref)
@@ -971,9 +981,9 @@ impl<
     /// foreign side drains down through its own selectable jobs, so the
     /// veto always clears — or the sweeper carries the cold range off. A
     /// request skips the vetoed tables.
-    async fn try_select(
+    async fn try_select<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         src: usize,
         pick: Pick,
         lane: usize,
@@ -1016,9 +1026,9 @@ impl<
     /// another job does with that table (moves it down, or merges it
     /// with the level below) happens beside the range, not in it. A
     /// table move counts as a job here, for the level it moves into.
-    async fn try_select_group(
+    async fn try_select_group<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         src: usize,
         node: u32,
         pick: Pick,
@@ -1171,9 +1181,9 @@ impl<
     ///   down.
     ///
     /// A manual pick takes only due tables.
-    fn pick_sources(
+    fn pick_sources<const CURSORS: usize>(
         &self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         src: usize,
         node: u32,
         pick: Pick,
@@ -1187,7 +1197,7 @@ impl<
         let data = |t: &TableRef<KEY_MAX>| {
             u64::from(t.block_count).saturating_sub(u64::from(t.bloom_blocks) + 2)
         };
-        let push = |c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>, t| {
+        let push = |c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>, t| {
             c.inputs[c.n_src] = Input {
                 level: src,
                 tref: t,
@@ -1221,10 +1231,10 @@ impl<
             let due = src_tables.iter().position(eligible)?;
             let joins = |t: &TableRef<KEY_MAX>| t.node_id == node && self.is_small(t);
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo + 1 < COMPACTION_KMAX && joins(&src_tables[lo - 1]) {
+            while lo > 0 && hi - lo + 1 < CURSORS && joins(&src_tables[lo - 1]) {
                 lo -= 1;
             }
-            while hi < src_tables.len() && hi - lo + 1 < COMPACTION_KMAX && joins(&src_tables[hi]) {
+            while hi < src_tables.len() && hi - lo + 1 < CURSORS && joins(&src_tables[hi]) {
                 hi += 1;
             }
             for t in &src_tables[lo..hi] {
@@ -1281,9 +1291,9 @@ impl<
     /// Sets up the merge for the inputs `compact_select` chose: the
     /// tombstone-drop gates, the snapshot keep-set, the per-output budgets,
     /// the first output's slot, and the input cursors.
-    async fn compact_start(
+    async fn compact_start<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         tgt: usize,
         first: KeyBound<KEY_MAX>,
         last: KeyBound<KEY_MAX>,
@@ -1346,7 +1356,7 @@ impl<
                 &c.inputs[..c.n_src],
                 &targets,
                 &mut c.raw,
-                c.cursors[COMPACTION_KMAX - 1].block_mut(),
+                c.cursors[CURSORS - 1].block_mut(),
                 c.bottommost,
                 c.oldest_snapshot,
             )
@@ -1413,9 +1423,9 @@ impl<
     /// Makes the job in `c` its lane's: stamps a generation into both and
     /// records what other lanes must keep off (its input tables' slots
     /// and its target level), and what it was admitted for.
-    fn job_begin(
+    fn job_begin<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         tgt: usize,
         lane: usize,
         need: u64,
@@ -1448,9 +1458,9 @@ impl<
     }
 
     /// Reserves a slot for the next output and points a fresh writer at it.
-    fn compact_open_output(
+    fn compact_open_output<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         lane: usize,
     ) -> Result<(), Error<D::Error>> {
         let slot = self.slots.reserve().ok_or(Error::RegionFull)?;
@@ -1469,9 +1479,9 @@ impl<
     }
 
     /// `last`, lowered to the live inputs' last key where it is above it.
-    fn clip_to_live_inputs(
+    fn clip_to_live_inputs<const CURSORS: usize>(
         &self,
-        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         last: KeyBound<KEY_MAX>,
     ) -> KeyBound<KEY_MAX> {
         let cap = self.live_inputs_last(c);
@@ -1495,9 +1505,9 @@ impl<
     /// the last output), so the outputs stay disjoint and every covered key
     /// is covered by exactly the output holding it. A non-final output's
     /// range therefore ends exactly at its last key.
-    async fn compact_seal_output(
+    async fn compact_seal_output<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         last_output: bool,
         lane: usize,
     ) -> Result<Option<TableRef<KEY_MAX>>, Error<D::Error>> {
@@ -1625,9 +1635,9 @@ impl<
 
     /// The largest last key of the job's live inputs: no key the job
     /// merges lies above it.
-    fn live_inputs_last(
+    fn live_inputs_last<const CURSORS: usize>(
         &self,
-        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> KeyBound<KEY_MAX> {
         let mut last = KeyBound::EMPTY;
         for i in 0..c.n_src {
@@ -1653,9 +1663,9 @@ impl<
     ///
     /// Slots settle strictly after the visibility point: the output's
     /// reservation becomes a used slot, and retired inputs' slots are free.
-    async fn compact_commit(
+    async fn compact_commit<const CURSORS: usize>(
         &mut self,
-        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         out: Option<TableRef<KEY_MAX>>,
         last_commit: bool,
         lane: usize,

@@ -66,6 +66,7 @@ history keeps it); its §9 milestone log now lives in
 | [0052](0052-compaction-estimates-count-the-index.md) | Compaction estimates an output at what one index block names when that is less than its slot, no commit takes the last free slot unless the job has not grown the region, and tight jobs take no neighbour from below (issues #90, #91); behaviour only |
 | [0053](0053-tight-jobs-move-what-they-cannot-rewrite.md) | A tight job moves a lone source that overlaps nothing below with a manifest edit, at any level and of any size, instead of rewriting it into outputs that could never retire it (issue #98); behaviour only |
 | [0054](0054-flush-and-open-borrow-the-block-scratch.md) | A flush's table writer builds its index in the `Db`'s block scratch, and `open()` recovers the manifest through it: `flush()` −4,088 and `open()` −4,096 bytes on the ESP32-S3 profile, peak 97,920; tables byte-identical, format unchanged |
+| [0055](0055-compaction-cursors-per-shape.md) | `Compaction` takes its merge-cursor count as a const parameter (default 8); the ESP32-S3 profile holds 5, which caps a requested bottom-level consolidation at 4 small tables per job: `Compaction` −13,752 bytes, peak 84,168; format unchanged |
 
 ## Adding a record
 

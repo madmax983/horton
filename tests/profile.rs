@@ -68,7 +68,7 @@ fn db_types_aliases_match_the_positional_spelling() {
     ) -> Esp32S3RevScan<'static, Dummy> {
         x
     }
-    fn comp(x: horton::Compaction<4096, 32, 64, 64>) -> Esp32S3Compaction {
+    fn comp(x: horton::Compaction<4096, 32, 64, 64, 5>) -> Esp32S3Compaction {
         x
     }
     // The identity functions type-check only if the types are equal.

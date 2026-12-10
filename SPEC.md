@@ -409,7 +409,9 @@ an open request has work.
   up, or that a foreign table vetoes, is skipped. When no slot is free,
   `compact_step` returns `RegionFull`. The request is in memory only.
 - **Merge:** k-way over at most 8 cursors (sources, plus one
-  concatenating cursor over the target level's tables), minimum key,
+  concatenating cursor over the target level's tables; a `Compaction`
+  may hold fewer, which caps a bottom-level consolidation at one source
+  fewer than its cursors: ADR-0055), minimum key,
   highest sequence first. Per key it keeps the **keep-set**: the newest
   version plus the newest at or below each live snapshot.
 - **Outputs split** at key boundaries when a slot's data budget is nearly

@@ -11,7 +11,20 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Added
+
+- **`Compaction` takes its merge-cursor count** as an optional fifth
+  const parameter, `CURSORS` (2 to `COMPACTION_KMAX`, default 8;
+  `compaction_cursors:` in `db_types!`), and `Compaction::sources()`
+  reports the tables the current job reads (ADR-0055). Each cursor is a
+  block of RAM. Fewer cursors cap a requested bottom-level consolidation
+  at `CURSORS - 1` small tables per job; it must exceed
+  `tables_per_level` (a compile-time check in `compact_step`).
+
 ### Changed
+
+- **The ESP32-S3 profile holds 5 compaction cursors** and peaks at
+  84,168 bytes (`Compaction` −13,752; ADR-0055).
 
 - **The ESP32-S3 profile peaks at 97,920 bytes, down from 102,008**
   (ADR-0054). A flush builds its table's index block in the `Db`'s
