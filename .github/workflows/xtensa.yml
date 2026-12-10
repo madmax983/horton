@@ -24,6 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          # espup queries the GitHub API for the toolchain release; the
+          # anonymous rate limit fails runs when several start at once.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           ldproxy: false
           default: true
@@ -45,6 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          # espup queries the GitHub API for the toolchain release; the
+          # anonymous rate limit fails runs when several start at once.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           ldproxy: false
           default: true
