@@ -183,8 +183,13 @@ fn two_openers() -> Result<()> {
                     .spawn()
             })
             .collect::<Result<Vec<_>>>()?;
-        for (key, child) in keys.iter().zip(children) {
-            let put = child.wait_with_output()?;
+        // Wait for both before any check: a check's own open would race
+        // the other put for the lock.
+        let puts = children
+            .into_iter()
+            .map(smop::sh::ChildProcess::wait_with_output)
+            .collect::<Result<Vec<_>>>()?;
+        for (key, put) in keys.iter().zip(puts) {
             if put.success() {
                 expect(&db, &["get", key], "1")?;
             } else {
