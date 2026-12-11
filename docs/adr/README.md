@@ -67,6 +67,7 @@ history keeps it); its §9 milestone log now lives in
 | [0053](0053-tight-jobs-move-what-they-cannot-rewrite.md) | A tight job moves a lone source that overlaps nothing below with a manifest edit, at any level and of any size, instead of rewriting it into outputs that could never retire it (issue #98); behaviour only |
 | [0054](0054-flush-and-open-borrow-the-block-scratch.md) | A flush's table writer builds its index in the `Db`'s block scratch, and `open()` recovers the manifest through it: `flush()` −4,088 and `open()` −4,096 bytes on the ESP32-S3 profile, peak 97,920; tables byte-identical, format unchanged |
 | [0055](0055-compaction-cursors-per-shape.md) | `Compaction` takes its merge-cursor count as a const parameter (default 8); the ESP32-S3 profile holds 5, which caps a requested bottom-level consolidation at 4 small tables per job: `Compaction` −13,752 bytes, peak 84,168; format unchanged |
+| [0056](0056-board-smoke-on-silicon.md) | A board smoke (`xtensa-board/`) runs the ESP32-S3 profile on a real chip's SPI flash: ROM-loaded image, watchdogs off, a register-free workload that the host also runs over simulated NOR with power cuts, acks checked across power cuts by `monitor.py`, RAM measured on the target; CI publishes the flashable image |
 
 ## Adding a record
 

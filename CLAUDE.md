@@ -16,7 +16,7 @@ and protocol) and `docs/adr/` (why it is the way it is).
 - **Red does not merge.** A PR is done when every CI job is green.
 - **Assume your change reaches further than you think.** Code behind a
   feature flag (`multiwriter`) or the `horton_loom` cfg and the separate crates
-  (`examples/ground_station`, `xtensa-smoke`) are not built by a plain
+  (`examples/ground_station`, `xtensa-smoke`, `xtensa-board`) are not built by a plain
   `cargo clippy` or `cargo test`. Run the commands below before you
   call anything clean.
 
@@ -69,6 +69,17 @@ node examples/ground_station/test.mjs target/flight_recorder/flash.img --newest 
 node examples/ground_station/live-test.mjs 300 --export target/live-export
 cargo run --release --example flight_recorder -- restore --dir target/live-export
 (cd examples/ground_station && node browser-test.mjs && node live-browser-test.mjs)   # need playwright
+```
+
+The ESP32-S3 firmware (`xtensa-board/`, the silicon smoke, ADR-0056)
+builds only with the ESP toolchain (`espup install --targets esp32s3`).
+`.github/workflows/xtensa.yml` builds it on pull requests that touch the
+ESP32-S3 port and publishes the flashable image; its workload runs on
+the host in `tests/board_workload.rs`, which plain `cargo test` covers:
+
+```sh
+./xtensa-check.sh
+(cd xtensa-board && CARGO_INCREMENTAL=0 cargo build --release)
 ```
 
 `.github/workflows/ci.yml` is the source of truth. If this list and CI

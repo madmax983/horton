@@ -13,6 +13,16 @@ misread (SPEC §4.5).
 
 ### Added
 
+- **A board smoke for a real ESP32-S3** (`xtensa-board/`, ADR-0056):
+  the ESP32-S3 profile on 1 MiB of the chip's own SPI flash through
+  `esp32s3::SpiFlash`, a functional suite, a record stream that every
+  boot verifies against a model, acks that `monitor.py` checks across
+  resets and power cuts, and horton's RAM measured on the target. Its
+  workload also runs on the host over simulated NOR with torn power
+  cuts (`tests/board_workload.rs`). The `xtensa` workflow builds the
+  flashable image and runs on pull requests that touch the ESP32-S3
+  port. The procedure is `docs/esp32s3-board-runbook.md`.
+
 - **`Compaction` takes its merge-cursor count** as an optional fifth
   const parameter, `CURSORS` (2 to `COMPACTION_KMAX`, default 8;
   `compaction_cursors:` in `db_types!`), and `Compaction::sources()`

@@ -1,0 +1,4 @@
+[toolchain]
+# The ESP Rust fork that espup installs (rustup toolchain "esp"); stable
+# rustc has no xtensa backend.
+channel = "esp"
