@@ -117,12 +117,25 @@ write errors.
 `Db::manifest_unsure`. Before any call that writes to the device
 (`flush`, `compact_step`, `put` and the other mutations, `write`,
 `write_group`, `ingest_table`), `settle_manifest` commits the manifest
-in RAM, unchanged. It goes to the copy the failed commit was writing,
-because the sequence number did not move, so it overwrites whatever of
-that commit landed. A torn settle leaves that copy corrupt and recovery
-takes the other copy, which is the manifest in RAM. Any successful
-commit clears the flag. `tests/manifest_commit_error.rs` is the
-regression test: it failed with `CorruptBlock` before the fix.
+in RAM, unchanged, through `Manifest::recommit_after_failure`. That
+commit goes to the copy the failed commit was writing, so it overwrites
+whatever of that commit landed.
+
+It does not reuse the failed commit's sequence number. It skips
+`copies` numbers instead, which lands on the same copy. Review found
+why: with a manifest that spans blocks, a same-number rewrite torn
+after its first block leaves blocks of two manifests with the same
+`seq` and `count`, and they pass as one copy. Under a fresh number, a
+torn settle mixes two numbers, which recovery rejects, and it takes the
+previous copy, which is the manifest in RAM. A settle that fails keeps
+its skip, so every attempt has a number of its own. Any successful
+commit clears the flag.
+
+`tests/manifest_commit_error.rs` holds the regression tests:
+- The `Db` test failed with `CorruptBlock` before the fix.
+- The `Manifest` test cuts the settle at every block. It shows that a
+  same-number retry mixes the two manifests and that the settle never
+  does.
 
 ## Consequences
 

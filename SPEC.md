@@ -336,8 +336,9 @@ and its table refs.
 - **Commit:** write copy `(seq + 1) % copies` block by block (only the
   blocks the body fills), then `flush()`. It is the single atomic commit
   point. A commit that fails with a device error may still have landed,
-  so the `Db` commits the manifest in RAM over that copy (same `seq`)
-  before its next write of any kind (ADR-0058).
+  so the `Db` commits the manifest in RAM over that copy before its
+  next write of any kind. It uses `seq + copies`, so a torn rewrite
+  never passes as one copy with the failed commit's blocks (ADR-0058).
 - **Recovery:** a copy is intact only when every block's CRC holds and all
   agree on `seq` and `count`; the newest intact copy wins. A commit torn
   anywhere falls back to the previous copy. No intact copy but a blank

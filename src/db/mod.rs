@@ -941,14 +941,18 @@ impl<
     }
 
     /// After a manifest commit failed with a device error, commits the
-    /// manifest in RAM, unchanged, to the copy that commit was writing:
-    /// it has the same sequence number, so it overwrites whatever of the
-    /// failed commit landed, and recovery can no longer pick a manifest
-    /// that names a slot this `Db` is about to write (ADR-0058). Every
-    /// call that writes to the device runs it first. A no-op otherwise.
+    /// manifest in RAM, unchanged, to the copy that commit was writing
+    /// ([`Manifest::recommit_after_failure`]), so recovery can no longer
+    /// pick a manifest that names a slot this `Db` is about to write
+    /// (ADR-0058). Every call that writes to the device runs it first.
+    /// A no-op otherwise.
     pub(crate) async fn settle_manifest(&mut self) -> Result<(), Error<D::Error>> {
         if self.manifest_unsure {
-            self.commit_manifest(&ManifestEdit::EMPTY).await?;
+            let layout = self.manifest_layout();
+            self.manifest
+                .recommit_after_failure(self.wal.device_mut(), self.get_scratch.get_mut(), layout)
+                .await?;
+            self.manifest_unsure = false;
         }
         Ok(())
     }

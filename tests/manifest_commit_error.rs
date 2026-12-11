@@ -186,3 +186,152 @@ fn the_next_write_settles_the_manifest_first() {
     assert_eq!(read(&db, b"a"), Ok(Some(b"1".to_vec())));
     assert_eq!(read(&db, b"b"), Ok(Some(b"2".to_vec())));
 }
+
+type BigManifest = horton::Manifest<2, 8, 256>;
+
+/// A 512-byte device that fails its next flush (after the writes have
+/// landed) and can lose power after a number of writes.
+#[derive(Clone, Default)]
+struct Cut512 {
+    inner: MemDevice<512>,
+    fail_flush: bool,
+    /// Writes that still land; after them nothing does.
+    left: Option<usize>,
+    writes: usize,
+}
+
+impl BlockDevice for Cut512 {
+    type Error = Fault;
+    const BLOCK: usize = 512;
+
+    fn poll_read_block(
+        &self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Poll<Result<(), Fault>> {
+        let _ = self.inner.poll_read_block(cx, id, buf);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write_block(
+        &mut self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &[u8],
+    ) -> Poll<Result<(), Fault>> {
+        self.writes += 1;
+        match self.left {
+            Some(0) => return Poll::Ready(Ok(())),
+            Some(n) => self.left = Some(n - 1),
+            None => {}
+        }
+        let _ = self.inner.poll_write_block(cx, id, buf);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
+        if core::mem::take(&mut self.fail_flush) {
+            return Poll::Ready(Err(Fault));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn big_ref(id: u32) -> horton::TableRef<256> {
+    let key = |c: u8| horton::KeyBound::from_slice(&[c; 20]).unwrap();
+    horton::TableRef {
+        id,
+        first_block: 100 + u64::from(id) * 8,
+        block_count: 4,
+        first_key: key(b'a' + u8::try_from(id).unwrap()),
+        last_key: key(b'a' + u8::try_from(id).unwrap()),
+        max_seq: 10,
+        min_seq: 0,
+        entry_count: 5,
+        rdel_blocks: 0,
+        bloom_blocks: 1,
+        bloom_k: 0,
+        bloom_len: 0,
+        node_id: 0,
+        seal_wall: 0,
+    }
+}
+
+/// The settle rewrites the copy the failed commit was writing. Under the
+/// failed commit's own sequence number, with a manifest that spans blocks
+/// and the same block count, a rewrite torn part way leaves blocks of two
+/// manifests that pass as one copy (found in review). Under a fresh
+/// number (`recommit_after_failure`), recovery takes a whole manifest at
+/// every cut.
+#[test]
+fn a_same_sequence_rewrite_is_never_mixed_with_the_failed_commit() {
+    let stride = BigManifest::max_blocks::<512>();
+    let layout = horton::ManifestLayout::pair(0, stride);
+    let mut scratch = [0u8; 512];
+    let mut dev = Cut512::default();
+    let mut m = BigManifest::new();
+    for id in 0..8 {
+        let mut e = horton::ManifestEdit::new();
+        e.add::<Fault>(1, big_ref(id)).unwrap();
+        block_on(m.commit_edit(&e, &mut dev, &mut scratch, layout)).unwrap();
+    }
+    // The failed commit adds a ninth table. Its blocks land; the flush
+    // reports an error, so `m` stays as it was.
+    let before = dev.writes;
+    let mut e = horton::ManifestEdit::new();
+    e.add::<Fault>(1, big_ref(8)).unwrap();
+    dev.fail_flush = true;
+    assert_eq!(
+        block_on(m.commit_edit(&e, &mut dev, &mut scratch, layout)),
+        Err(Error::Device(Fault))
+    );
+    let failed_blocks = dev.writes - before;
+    let eight: Vec<_> = m.level(1).unwrap().to_vec();
+    let mut nine = eight.clone();
+    nine.push(big_ref(8));
+
+    // How many blocks the settle's commit writes.
+    let mut probe = dev.clone();
+    let mut pm = m;
+    let before = probe.writes;
+    block_on(pm.commit_to(&mut probe, &mut scratch, layout)).unwrap();
+    let settle_blocks = probe.writes - before;
+    assert!(
+        settle_blocks >= 2 && settle_blocks == failed_blocks,
+        "the two commits should span the same number of blocks: {failed_blocks} vs {settle_blocks}"
+    );
+
+    let recover = |d: &Cut512| {
+        let mut d = d.clone();
+        d.left = None;
+        let mut scratch = [0u8; 512];
+        block_on(BigManifest::recover_from(&mut d, &mut scratch, layout)).map(|(r, _)| r)
+    };
+    let mut mixed = false;
+    for cut in 0..=settle_blocks + 1 {
+        // As `Db::settle_manifest` does it.
+        let mut d = dev.clone();
+        d.left = Some(cut);
+        let mut sm = m;
+        let _ = block_on(sm.recommit_after_failure(&mut d, &mut scratch, layout));
+        let r = recover(&d).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
+        let got = r.level(1).unwrap();
+        assert!(
+            got == eight.as_slice() || got == nine.as_slice(),
+            "cut {cut}: recovery mixed two manifests"
+        );
+
+        // A plain retry under the same number: some cut mixes them.
+        let mut d = dev.clone();
+        d.left = Some(cut);
+        let mut sm = m;
+        let _ = block_on(sm.commit_to(&mut d, &mut scratch, layout));
+        let whole = recover(&d).is_ok_and(|r| {
+            let got = r.level(1).unwrap();
+            got == eight.as_slice() || got == nine.as_slice()
+        });
+        mixed |= !whole;
+    }
+    assert!(mixed, "a same-number retry torn part way should mix");
+}
