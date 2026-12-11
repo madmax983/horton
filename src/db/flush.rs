@@ -47,15 +47,7 @@ impl<
         // Every issued mutation has left the WAL: the memtable is empty,
         // and a failed commit's records were never acknowledged.
         edit.note_flushed(self.next_seq);
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         self.wal_head_moved(full);
         Ok(())
     }
@@ -191,6 +183,9 @@ impl<
     /// [`Error::Device`] on I/O failure.
     pub async fn flush(&mut self) -> Result<(), Error<D::Error>> {
         self.ensure_open()?;
+        // A manifest a failed commit may have left names the slot this
+        // flush is about to write: settle it first (ADR-0058).
+        self.settle_manifest().await?;
         // Every acked mutation must be durable in the WAL or the new table.
         self.sync_wal().await?;
         if self.table.is_empty() {
@@ -303,15 +298,7 @@ impl<
         // Every issued mutation is now in a table or behind `wal_head`:
         // raise the persisted replay floor with this same commit.
         edit.note_flushed(self.next_seq);
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied; claim the slot.
         self.slots.claim(slot);
         // The flushed contents now live in the table; drop the memtable.

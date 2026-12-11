@@ -256,7 +256,10 @@ impl<
         let last = base.checked_add(nu64 - 1).ok_or(Error::CounterExhausted)?;
         // Blocks a failed commit left unflushed are flushed before this
         // group adds its own (see `Unapplied`). Then drain anything left
-        // staged, as `write` does: the group's blocks start clean.
+        // staged, as `write` does: the group's blocks start clean. A
+        // manifest a failed commit may have left is settled first
+        // (ADR-0058).
+        self.settle_manifest().await?;
         self.sync_unapplied().await?;
         if self.wal.staged_bytes() > 0 {
             self.wal.commit().await?;
