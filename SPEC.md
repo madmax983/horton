@@ -335,7 +335,9 @@ and its table refs.
 
 - **Commit:** write copy `(seq + 1) % copies` block by block (only the
   blocks the body fills), then `flush()`. It is the single atomic commit
-  point.
+  point. A commit that fails with a device error may still have landed,
+  so the `Db` commits the manifest in RAM over that copy (same `seq`)
+  before its next write of any kind (ADR-0058).
 - **Recovery:** a copy is intact only when every block's CRC holds and all
   agree on `seq` and `count`; the newest intact copy wins. A commit torn
   anywhere falls back to the previous copy. No intact copy but a blank
@@ -646,6 +648,14 @@ the WAL region bounds the commits between flushes.
   data, move the clock past every TTL, and show that compaction frees the
   region; range
   deletes; bottom-level rewrites; every crash point of a rewrite.
+- **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
+  fixes the shape, the medium (block, volatile cache, NOR), the faults
+  (transient errors, `Pending`, torn power cuts, read flips), the
+  workload and the interleaving of writer ops, detached reads and
+  detached merges; every read is checked against the model, and every
+  reopen against it with the in-flight write landed whole or not at
+  all. A failing seed replays with `HORTON_DST_SEED`; `cargo xtask dst`
+  soaks fresh seeds nightly.
 - Regression tests for every architecture-review finding
   (`tests/review_findings.rs`, never `#[ignore]`d).
 - `cargo miri` over a subset; the RAM gate (`tests/profile.rs`); benches

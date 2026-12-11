@@ -145,6 +145,36 @@ pub fn package() -> Result<()> {
     })
 }
 
+/// `dst`: the deterministic simulation (`tests/dst.rs`, ADR-0058) over
+/// `seeds` seeds per sweep from `from`, in release. `cargo test` already
+/// sweeps a fixed range; this explores new seeds. A failure prints its
+/// seed and the command that replays it.
+pub fn dst(seeds: u64, from: Option<u64>, steps: u64) -> Result<()> {
+    let from = from.unwrap_or_else(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        gates::fresh_seed(nanos)
+    });
+    let title = format!("dst: {seeds} seeds x 4 sweeps from {from:#x}, {steps} ops each");
+    step(&title, || {
+        cargo()
+            .args([
+                "test",
+                "--release",
+                "--test",
+                "dst",
+                "sweep",
+                "--",
+                "--nocapture",
+            ])
+            .env("HORTON_DST_SEEDS", seeds.to_string())
+            .env("HORTON_DST_FROM", format!("{from:#x}"))
+            .env("HORTON_DST_STEPS", steps.to_string())
+            .run()
+    })
+}
+
 /// `ci`: every job that needs only the pinned stable toolchain.
 pub fn ci() -> Result<()> {
     fmt()?;

@@ -22,7 +22,7 @@ use crate::cache::{BlockCache, CachePort, CacheStats};
 use crate::compact::COMPACTION_KMAX;
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{Manifest, ManifestLayout, TableRef};
+use crate::manifest::{Manifest, ManifestEdit, ManifestLayout, TableRef};
 use crate::memtable::MemTable;
 use crate::slots::{MAX_SLOTS, SlotMap};
 use crate::sstable;
@@ -442,6 +442,13 @@ pub struct Db<
     /// so capacity checks count them, and the next write flushes the
     /// device before adding blocks of its own.
     unapplied: Unapplied,
+    /// A manifest commit failed with a device error, so the copy it was
+    /// writing may hold that commit, landed in full, newer than the
+    /// manifest in RAM (ADR-0058). It names a table slot RAM calls free,
+    /// or a WAL head RAM has not moved to. Until a commit lands, the
+    /// next write of any kind first commits the manifest in RAM over it
+    /// ([`settle_manifest`](Db::settle_manifest)).
+    manifest_unsure: bool,
     /// WAL blocks the last commit refused with `WalFull` needed: the next
     /// flush wraps the region when fewer are left (a batch may span
     /// blocks, ADR-0029). 1 otherwise: wrap when none is left.
@@ -718,6 +725,7 @@ impl<
             cfg: config,
             next_seq: 0,
             unapplied: Unapplied::NONE,
+            manifest_unsure: false,
             wal_wanted: 1,
             snapshots: [0u64; MAX_SNAPSHOTS],
             n_snapshots: 0,
@@ -904,6 +912,47 @@ impl<
     }
 
     /// Where the manifest's copies live.
+    /// Commits the manifest as `edit` leaves it, through
+    /// [`Manifest::commit_edit`]. A device error leaves the manifest in
+    /// RAM as it was, but the copy being written may hold the commit
+    /// anyway (a write that reports an error may still reach the medium,
+    /// ADR-0029), so the next write settles it first
+    /// ([`settle_manifest`](Db::settle_manifest)).
+    pub(crate) async fn commit_manifest(
+        &mut self,
+        edit: &ManifestEdit<KEY_MAX>,
+    ) -> Result<(), Error<D::Error>> {
+        let layout = self.manifest_layout();
+        let r = self
+            .manifest
+            .commit_edit(
+                edit,
+                self.wal.device_mut(),
+                self.get_scratch.get_mut(),
+                layout,
+            )
+            .await;
+        match r {
+            Ok(()) => self.manifest_unsure = false,
+            Err(Error::Device(_)) => self.manifest_unsure = true,
+            Err(_) => {}
+        }
+        r
+    }
+
+    /// After a manifest commit failed with a device error, commits the
+    /// manifest in RAM, unchanged, to the copy that commit was writing:
+    /// it has the same sequence number, so it overwrites whatever of the
+    /// failed commit landed, and recovery can no longer pick a manifest
+    /// that names a slot this `Db` is about to write (ADR-0058). Every
+    /// call that writes to the device runs it first. A no-op otherwise.
+    pub(crate) async fn settle_manifest(&mut self) -> Result<(), Error<D::Error>> {
+        if self.manifest_unsure {
+            self.commit_manifest(&ManifestEdit::EMPTY).await?;
+        }
+        Ok(())
+    }
+
     const fn manifest_layout(&self) -> ManifestLayout {
         if self.cfg.manifest_ring == 0 {
             ManifestLayout::pair(self.cfg.manifest_a, self.cfg.manifest_b)
@@ -1406,6 +1455,7 @@ impl<
             .next_seq
             .checked_add(1)
             .ok_or(Error::CounterExhausted)?;
+        self.settle_manifest().await?;
         self.sync_unapplied().await?;
         let mark = self.stage_mark();
         let appended = match m {
@@ -1560,6 +1610,7 @@ impl<
             return Ok(self.next_seq);
         }
         let need_arena = self.plan_write(ops)?;
+        self.settle_manifest().await?;
         self.sync_unapplied().await?;
         // Drain any previously staged data so the batch starts on a fresh
         // block. (In practice the stage is always empty between Db calls —
