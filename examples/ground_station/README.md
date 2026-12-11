@@ -27,7 +27,7 @@ sync.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo run --release --example flight_recorder -- --fresh --fast --ticks 12000   # make a recording
-examples/ground_station/build.sh                  # build both modules into web/, copy the recording
+cargo xtask wasm-build                            # build both modules into web/, copy the recording
 python3 -m http.server -d examples/ground_station/web 8000
 ```
 

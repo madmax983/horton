@@ -10,7 +10,7 @@
 #                             Default: $HOME/export-esp.sh. Skipped with a
 #                             message if the file does not exist.
 #   HORTON_XTENSA_CARGO_HOME  Private CARGO_HOME for this build (absolute
-#                             path; ../xtensa-check.sh honors it too).
+#                             path; `cargo xtask xtensa-check` honors it too).
 #                             Default: <this script's dir>/.cargo-home
 #   HORTON_QEMU               qemu-system-xtensa binary with the esp32s3
 #                             machine (Espressif's QEMU fork).

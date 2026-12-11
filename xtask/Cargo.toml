@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "horton's CI jobs as Rust: `cargo xtask <job>` (ADR-0057)"
+license = "MIT OR Apache-2.0"
+
+# A workspace of its own, like the ground station and the board firmware:
+# the library at the root stays a lone, dependency-free package, and its
+# Cargo.lock and `cargo test` never see smop's dependency tree.
+[workspace]
+
+[dependencies]
+smop = { version = "0.4", default-features = false, features = ["sh", "fs", "path", "cli", "json", "script"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }

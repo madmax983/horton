@@ -8,7 +8,8 @@ on:
     paths:
       - "xtensa-board/**"
       - "xtensa-smoke/**"
-      - "xtensa-check.sh"
+      - "xtask/**"
+      - ".cargo/config.toml"
       - "src/esp32s3.rs"
       - "src/flash.rs"
       - "src/profile.rs"
@@ -23,6 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # The pinned stable toolchain builds the xtask; the xtask calls
+      # `cargo +esp` for the ESP fork that the next action installs.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
       - uses: esp-rs/xtensa-toolchain@v1.5
         env:
           # espup queries the GitHub API for the toolchain release; the
@@ -32,12 +39,9 @@ jobs:
           ldproxy: false
           default: true
           buildtargets: esp32s3
-      - run: ./xtensa-check.sh
+      # A fresh runner has no cached build-std crates, so allow fetching.
+      - run: cargo xtask xtensa-check
         env:
-          # The repo's rust-toolchain.toml pins stable; this gate needs the
-          # ESP fork that the action installed as `esp`.
-          RUSTUP_TOOLCHAIN: esp
-          # A fresh runner has no cached build-std crates, so allow fetching.
           HORTON_XTENSA_OFFLINE: "0"
 
   # The silicon smoke (ADR-0056): build the firmware, turn it into a
@@ -48,6 +52,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # The pinned stable toolchain builds the xtask; the xtask calls
+      # `cargo +esp` for the ESP fork that the next action installs.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
       - uses: esp-rs/xtensa-toolchain@v1.5
         env:
           # espup queries the GitHub API for the toolchain release; the
@@ -57,26 +67,9 @@ jobs:
           ldproxy: false
           default: true
           buildtargets: esp32s3
-      - name: Build the firmware
-        working-directory: xtensa-board
-        env:
-          RUSTUP_TOOLCHAIN: esp
-          CARGO_INCREMENTAL: "0"
-        run: cargo build --release
-      - name: Make the flash image
-        working-directory: xtensa-board
-        run: |
-          python3 -m pip install --quiet "esptool>=5,<6"
-          python3 -m esptool --chip esp32s3 elf2image \
-            --flash-mode dio --flash-freq 80m --flash-size 4MB \
-            -o horton-board.bin target/xtensa-esp32s3-none-elf/release/horton-board
-          cp target/xtensa-esp32s3-none-elf/release/horton-board horton-board.elf
-          python3 -m esptool --chip esp32s3 image-info horton-board.bin | tee image-info.txt
-          # Byte-accessed data must load through the data bus (ADR-0056).
-          grep -q "DRAM" image-info.txt
-      - name: Test the serial monitor's power-cut checker
-        working-directory: xtensa-board
-        run: python3 -m unittest -v test_monitor
+      # Builds the firmware, makes the flash image, checks it loads data
+      # through DRAM, and tests monitor.py's power-cut checker.
+      - run: cargo xtask board
       - uses: actions/upload-artifact@v4
         with:
           name: horton-board

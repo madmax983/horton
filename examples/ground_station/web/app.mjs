@@ -57,7 +57,7 @@ document.addEventListener('drop', async (e) => {
   if (f) await openBytes(await f.arrayBuffer(), f.name);
 });
 
-// build.sh copies the latest recording next to the page when there is one.
+// `cargo xtask wasm-build` copies the latest recording next to the page when there is one.
 fetch('flash.img', { method: 'HEAD' }).then((r) => {
   if (!r.ok) return;
   $('sample').hidden = false;

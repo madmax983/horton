@@ -8,3 +8,6 @@ xtensa-board/*.bin
 xtensa-board/*.elf
 xtensa-board/*.log
 __pycache__/
+xtask/target/
+# The xtask is a binary: pin its dependencies.
+!xtask/Cargo.lock
