@@ -19,7 +19,7 @@ exclude = [
     ".github/",
     "CLAUDE.md",
     "push_main.py",
-    "xtensa-check.sh",
+    ".cargo/",
     "rust-toolchain.toml",
     "MUTATION_TRIAGE.md",
     "docs/history/",

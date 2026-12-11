@@ -466,7 +466,7 @@ the memtable sizes do not.
   modules, and CI lints and tests them.
 - **ESP32-S3 (`xtensa-esp32s3-none-elf`).** The library (default
   features, `--lib` only) builds with the ESP Rust fork
-  (`./xtensa-check.sh`; a manual CI workflow runs it). A bare-metal smoke
+  (`cargo xtask xtensa-check`; CI runs it on pull requests that touch the port). A bare-metal smoke
   binary ([`xtensa-smoke/`](xtensa-smoke/run-smoke.sh)) boots under
   Espressif's QEMU and runs put/get/delete/flush/compact/scan/snapshot on
   a RAM disk. The SPI flash driver follows ESP-IDF v5.2's register
@@ -543,7 +543,7 @@ opens in the viewer and `flight_recorder -- restore` reads its archive.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo run --release --example flight_recorder -- --fresh --fast --ticks 12000
-examples/ground_station/build.sh
+cargo xtask wasm-build
 python3 -m http.server -d examples/ground_station/web 8000   # / and /live.html
 ```
 

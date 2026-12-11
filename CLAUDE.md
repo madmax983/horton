@@ -16,74 +16,51 @@ and protocol) and `docs/adr/` (why it is the way it is).
 - **Red does not merge.** A PR is done when every CI job is green.
 - **Assume your change reaches further than you think.** Code behind a
   feature flag (`multiwriter`) or the `horton_loom` cfg and the separate crates
-  (`examples/ground_station`, `xtensa-smoke`, `xtensa-board`) are not built by a plain
-  `cargo clippy` or `cargo test`. Run the commands below before you
-  call anything clean.
+  (`examples/ground_station`, `xtensa-smoke`, `xtensa-board`, `xtask`) are not built by a plain
+  `cargo clippy` or `cargo test`. Run `cargo xtask ci` (and the jobs below
+  it) before you call anything clean.
 
 ## Before pushing: what CI runs
 
-```sh
-L="-D warnings -W clippy::pedantic -W clippy::nursery"
-cargo fmt --all --check
-cargo clippy --all-targets -- $L
-cargo clippy --all-targets --features multiwriter -- $L   # tests/drainer.rs etc. only build here
-RUSTFLAGS="--cfg horton_loom" cargo clippy --all-targets --features multiwriter -- $L
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features multiwriter
-cargo test                                   # and --release
-cargo test --features multiwriter
-RUSTFLAGS="--cfg horton_loom" cargo test --release --features multiwriter --test loom_ring
-cargo run --example quickstart
-cargo run --release --example flight_recorder -- torture 300
-```
-
-The host key-value store (`examples/kvstore`, CI runs it on Linux, macOS
-and Windows; `cargo test` also runs its unit tests, `test = true` in
-`Cargo.toml`):
+Every CI job is a subcommand of `cargo xtask` (`xtask/`, built on the
+`smop` crate, ADR-0057); the workflows only install toolchains and call
+it. Run the same commands from the repository root:
 
 ```sh
-cargo test --release --example kvstore
-cargo run --release --example kvstore -- demo
-cargo run --release --example kvstore -- crash 25
-cargo run --release --example kvstore -- --no-sync crash 25
-cargo run --release --example kvstore -- --no-sync bench --num 30000
-# plus the put/get/scan/del/delrange/compact checks, the bad-input
-# checks (issue 46) and the two-opener race (issue 44) in ci.yml's
-# kvstore job
+cargo xtask ci          # fmt, clippy, features (multiwriter + loom), test
+                        # (debug and release), kvstore, bench-build, package
+cargo xtask --help      # every job; each also runs on its own
 ```
 
-The kvstore's `FileDevice` has `cfg(unix)` and `cfg(windows)` halves;
-only one of them builds on your machine. Keep them in step.
-
-The ground station (`examples/ground_station` and `examples/ground_station/live`,
-two crates of their own, wasm32):
+The jobs that need more than the pinned stable toolchain:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-for c in examples/ground_station examples/ground_station/live; do
-  (cd "$c" && cargo fmt --check &&
-    cargo clippy --release --target wasm32-unknown-unknown -- $L)
-done
-cargo run --release --example flight_recorder -- --fresh --fast --ticks 12000
-examples/ground_station/build.sh
-node examples/ground_station/test.mjs target/flight_recorder/flash.img --newest 11999
-node examples/ground_station/live-test.mjs 300 --export target/live-export
-cargo run --release --example flight_recorder -- restore --dir target/live-export
-(cd examples/ground_station && node browser-test.mjs && node live-browser-test.mjs)   # need playwright
+cargo xtask ground-station        # wasm lint, record, build, Node tests and
+                                  # Playwright (--no-browser to skip those)
+cargo xtask miri                  # needs nightly with miri
+cargo xtask msrv                  # needs the rust-version toolchain (1.88)
+cargo xtask xtensa-check          # ESP fork: espup install --targets esp32s3
+cargo xtask board                 # the ESP32-S3 firmware and its flash image
 ```
 
-The ESP32-S3 firmware (`xtensa-board/`, the silicon smoke, ADR-0056)
-builds only with the ESP toolchain (`espup install --targets esp32s3`).
-`.github/workflows/xtensa.yml` builds it on pull requests that touch the
-ESP32-S3 port and publishes the flashable image; its workload runs on
-the host in `tests/board_workload.rs`, which plain `cargo test` covers:
+`clippy` also lints and unit-tests the xtask itself. A CI check belongs
+in the xtask, not in workflow YAML: add it to the job's module in
+`xtask/src/`, and give a pure check a unit test in `gates.rs`.
 
-```sh
-./xtensa-check.sh
-(cd xtensa-board && CARGO_INCREMENTAL=0 cargo build --release)
-```
+The kvstore (`examples/kvstore`) runs on Linux, macOS and Windows in CI.
+Its `FileDevice` has `cfg(unix)` and `cfg(windows)` halves; only one of
+them builds on your machine. Keep them in step.
 
-`.github/workflows/ci.yml` is the source of truth. If this list and CI
-disagree, CI wins; update this file.
+The ESP32-S3 firmware (`xtensa-board/`, ADR-0056) builds only with the
+ESP toolchain. `.github/workflows/xtensa.yml` runs `xtensa-check` and
+`board` on pull requests that touch the port (or the xtask) and
+publishes the flashable image; the board's workload runs on the host in
+`tests/board_workload.rs`, which plain `cargo test` covers.
+
+`xtask/src/` is the source of truth for what a job checks, and
+`.github/workflows/` for where it runs. If this file disagrees, they win;
+update this file.
 
 ## Rules the code keeps
 

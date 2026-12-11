@@ -2,7 +2,7 @@
 // recording through the page's own button, and checks what a person would
 // see. Complements test.mjs, which checks the data itself.
 //
-//   ./build.sh                       # builds the module, copies the recording
+//   cargo xtask wasm-build           # (repo root) builds the module, copies the recording
 //   npm install --no-save playwright # or have it installed globally
 //   node browser-test.mjs
 
@@ -22,7 +22,7 @@ try {
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
     await page.goto(url);
-    await page.click('#sample'); // needs web/flash.img: run ./build.sh after recording
+    await page.click('#sample'); // needs web/flash.img: run `cargo xtask wasm-build` after recording
     await page.waitForSelector('#report:not([hidden])');
 
     assert.match(await page.textContent('#integrity'), /Intact/);

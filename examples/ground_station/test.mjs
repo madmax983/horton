@@ -4,8 +4,9 @@
 //
 //   node test.mjs <flash.img> [--newest N]
 //
-// Build the module first (./build.sh). CI runs this on a clean recording
-// and on one killed with SIGKILL mid-write.
+// Build the module first (`cargo xtask wasm-build` from the repository
+// root). CI runs this on a clean recording and on one killed with SIGKILL
+// mid-write.
 
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';

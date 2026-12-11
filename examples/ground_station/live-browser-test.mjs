@@ -12,7 +12,8 @@
 // 4. download flash.img and open it with the dump viewer's module;
 // 5. erase everything, and check the logger starts fresh.
 //
-//   ./build.sh && node live-browser-test.mjs
+//   cargo xtask wasm-build   # from the repository root, then here:
+//   node live-browser-test.mjs
 
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';

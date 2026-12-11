@@ -1,0 +1,4 @@
+# `cargo xtask <job>` runs one CI job (ADR-0057). Run it from the
+# repository root. `cargo xtask --help` lists the jobs.
+[alias]
+xtask = "run --quiet --manifest-path xtask/Cargo.toml --"

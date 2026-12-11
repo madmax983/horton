@@ -22,6 +22,11 @@ misread (SPEC §4.5).
   cuts (`tests/board_workload.rs`). The `xtensa` workflow builds the
   flashable image and runs on pull requests that touch the ESP32-S3
   port. The procedure is `docs/esp32s3-board-runbook.md`.
+- **`cargo xtask <job>`** (`xtask/`, ADR-0057): every CI job's steps are
+  Rust on the `smop` crate, and the workflows only install toolchains
+  and call it, so `cargo xtask ci` runs locally what CI runs, on any OS.
+  `xtensa-check.sh` and the ground station's `build.sh` are replaced by
+  `cargo xtask xtensa-check` and `cargo xtask wasm-build`.
 
 - **`Compaction` takes its merge-cursor count** as an optional fifth
   const parameter, `CURSORS` (2 to `COMPACTION_KMAX`, default 8;
