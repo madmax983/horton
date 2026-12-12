@@ -677,7 +677,8 @@ What the tests check:
   `Pending`, fails transiently and loses power at any write. Every read
   is checked against the model, and every reopen too. A failure prints
   its seed and the command that replays it; `cargo xtask dst` soaks
-  fresh seeds.
+  fresh seeds nightly and files a GitHub issue for each failure
+  (ADR-0059).
 - **Lifecycle and differential fuzzers** (`tests/lifecycle.rs`,
   `tests/fuzz_differential.rs`): long random operation sequences with
   reopen, WAL wrap, archive and re-ingest, checked after every op against

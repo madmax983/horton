@@ -247,20 +247,33 @@ mod small {
 /// Runs one seed. On failure, prints the seed, how to replay it and the
 /// run's last events, then fails.
 fn run_seed(seed: u64, steps: u64) -> Summary {
+    try_seed(seed, steps).unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// Runs one seed. On failure, prints one self-contained report (the
+/// xtask parses it to file an issue: `gates::dst_failures`) and returns
+/// the panic.
+fn try_seed(seed: u64, steps: u64) -> std::thread::Result<Summary> {
     let plan = Plan::new(seed, steps);
-    match run_plan(plan) {
-        Ok(summary) => summary,
-        Err(panic) => {
-            eprintln!(
-                "\nDST seed {seed:#x} failed: {plan:?}\n\
-                 replay: HORTON_DST_SEED={seed:#x} HORTON_DST_STEPS={steps} \
-                 cargo test --test dst replay -- --nocapture\n\
-                 last events, oldest first:\n{}",
-                trace::dump()
-            );
-            resume_unwind(panic)
-        }
-    }
+    run_plan(plan).inspect_err(|panic| {
+        let why = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("(no message)");
+        // One `eprintln!` holds stderr's lock for the whole report, so
+        // the sweeps running beside it cannot interleave lines into it.
+        eprintln!(
+            "\nDST seed {seed:#x} failed: {plan:?}\n\
+             panic: {}\n\
+             replay: HORTON_DST_SEED={seed:#x} HORTON_DST_STEPS={steps} \
+             cargo test --release --test dst replay -- --nocapture\n\
+             last events, oldest first:\n{}\
+             DST end of seed {seed:#x}",
+            why.replace('\n', "\n       "),
+            trace::dump()
+        );
+    })
 }
 
 /// Runs `plan`, catching a failure.
@@ -300,10 +313,22 @@ fn sweep(part: u64) {
         env_u64("HORTON_DST_SEEDS").unwrap_or(if cfg!(debug_assertions) { 24 } else { 200 });
     let from = env_u64("HORTON_DST_FROM").unwrap_or(0xD57_0000);
     let steps = steps();
+    // Nightly runs keep going past a failing seed, so one run reports
+    // every seed that fails (`cargo xtask dst --file-issues`).
+    let keep_going = std::env::var_os("HORTON_DST_KEEP_GOING").is_some();
+    let mut failed = Vec::new();
     let mut total = Summary::default();
     for i in 0..seeds {
         let seed = from + i * PARTS + part;
-        let s = run_seed(seed, steps);
+        let s = if keep_going {
+            let Ok(s) = try_seed(seed, steps) else {
+                failed.push(seed);
+                continue;
+            };
+            s
+        } else {
+            run_seed(seed, steps)
+        };
         total.generations += s.generations;
         total.ops += s.ops;
         total.polls += s.polls;
@@ -329,6 +354,11 @@ fn sweep(part: u64) {
     for (k, v) in &total.coverage {
         eprintln!("  {k}: {v}");
     }
+    assert!(
+        failed.is_empty(),
+        "dst sweep {part}: {} seeds failed: {failed:#x?}",
+        failed.len()
+    );
     assert!(
         total.stats.cuts > seeds,
         "power cuts should fire in most generations"

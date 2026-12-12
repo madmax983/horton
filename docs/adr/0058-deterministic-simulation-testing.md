@@ -95,7 +95,8 @@ flowchart LR
 - `cargo xtask dst [--seeds N] [--from S] [--steps K]` soaks fresh
   seeds. With no `--from`, it draws one from the clock and prints it.
   `.github/workflows/dst.yml` runs it nightly and on demand, so random
-  seeds never gate a PR.
+  seeds never gate a PR. Since ADR-0059 a failing nightly seed also
+  files a GitHub issue.
 
 ### What it found: a failed manifest commit that landed
 

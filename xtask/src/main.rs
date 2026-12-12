@@ -5,6 +5,7 @@
 //! on your machine to run what CI runs. `cargo xtask ci` runs every job
 //! that needs nothing but the pinned stable toolchain.
 
+mod dst;
 mod gates;
 mod ground_station;
 mod jobs;
@@ -68,6 +69,11 @@ enum Job {
         /// Writer ops per seed.
         #[arg(long, default_value_t = 1500)]
         steps: u64,
+        /// Run every seed even after one fails, then file a GitHub issue
+        /// per failing seed (or comment on the open one that names it).
+        /// Needs `gh` and `GITHUB_REPOSITORY`; the nightly workflow sets it.
+        #[arg(long)]
+        file_issues: bool,
     },
     /// The library builds on its declared `rust-version`.
     Msrv,
@@ -97,7 +103,12 @@ fn main() {
             Job::WasmBuild => ground_station::wasm_build(),
             Job::Miri => jobs::miri(),
             Job::BenchBuild => jobs::bench_build(),
-            Job::Dst { seeds, from, steps } => jobs::dst(seeds, from, steps),
+            Job::Dst {
+                seeds,
+                from,
+                steps,
+                file_issues,
+            } => dst::job(seeds, from, steps, file_issues),
             Job::Msrv => jobs::msrv(),
             Job::Package => jobs::package(),
             Job::XtensaCheck => xtensa::check(),
