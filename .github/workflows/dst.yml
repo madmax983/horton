@@ -1,0 +1,47 @@
+name: dst
+
+# Deterministic simulation testing over fresh seeds (ADR-0058). The test
+# job of ci.yml already sweeps a fixed range of seeds on every push; this
+# soaks seeds nobody has run, every night and on demand. A failure prints
+# its seed and the one-line command that replays it.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds per sweep (four sweeps run at once)
+        default: "250"
+      from:
+        description: First seed (decimal or 0x hex); empty draws one from the clock
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dst:
+    name: dst soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # Installs the toolchain and components pinned in rust-toolchain.toml.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          workspaces: |
+            . -> target
+            xtask -> target
+      - name: cargo xtask dst
+        env:
+          SEEDS: ${{ inputs.seeds || '250' }}
+          FROM: ${{ inputs.from }}
+        run: cargo xtask dst --seeds "$SEEDS" ${FROM:+--from "$FROM"}

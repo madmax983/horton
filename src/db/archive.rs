@@ -181,6 +181,9 @@ impl<
         R::Error: Into<D::Error>,
     {
         self.ensure_open()?;
+        // A manifest a failed commit may have left names the slot this
+        // ingest is about to write: settle it first (ADR-0058).
+        self.settle_manifest().await?;
         // The source device must speak the same block size: the copy
         // buffer is `BLOCK` bytes and the trait contract requires
         // `buf.len() == R::BLOCK` on every call.
@@ -286,15 +289,7 @@ impl<
         // older ingested version under highest-sequence-wins.
         edit.raise_seq_high(self.next_seq.max(sealed.max_seq));
         edit.add::<D::Error>(0, sealed.placed_at(base, bloom_blocks, bloom_k, bloom_len))?;
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied; claim the slot —
         // strictly after the visibility point.
         self.next_seq = self.next_seq.max(sealed.max_seq);
@@ -410,15 +405,7 @@ impl<
         {
             return Ok(false);
         }
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         Ok(true)
     }
 
@@ -507,15 +494,7 @@ impl<
             return Ok(false);
         }
         edit.raise_seq_high(self.next_seq);
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied; free the table's slot
         // strictly after the visibility point.
         // The table's blocks are unreachable now; drop its cache entries

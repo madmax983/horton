@@ -670,6 +670,14 @@ What the tests check:
   blocks and manifest copies, and `tests/group_commit_crash.rs` models a
   volatile write cache in which each pending write lands, is lost or
   tears.
+- **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
+  fixes a whole run of random writes, reads, flushes, compactions,
+  detached reads and detached merges, interleaved by a seeded scheduler
+  over a block device, a volatile write cache or NOR flash that returns
+  `Pending`, fails transiently and loses power at any write. Every read
+  is checked against the model, and every reopen too. A failure prints
+  its seed and the command that replays it; `cargo xtask dst` soaks
+  fresh seeds.
 - **Lifecycle and differential fuzzers** (`tests/lifecycle.rs`,
   `tests/fuzz_differential.rs`): long random operation sequences with
   reopen, WAL wrap, archive and re-ingest, checked after every op against

@@ -11,7 +11,27 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A manifest commit that fails with a device error but lands** (a
+  write that reports EIO after reaching the medium, a NOR program that
+  fails after its last byte, a device flush that lands part of its
+  cache) no longer lets recovery pick a manifest naming a table slot the
+  `Db` had reused: acknowledged writes could read back as
+  `CorruptBlock` after the next power cut. The `Db` now commits the
+  manifest in RAM over that copy before its next write of any kind
+  (ADR-0058, `tests/manifest_commit_error.rs`). Format unchanged.
+
 ### Added
+
+- **Deterministic simulation testing** (`tests/dst.rs`, ADR-0058): a
+  seed fixes the store's shape, the medium (block device, volatile write
+  cache, or NOR flash through `FlashBlockDevice`), transient errors,
+  `Pending` returns, torn power cuts, read flips, the workload and the
+  interleaving of writer ops, detached reads and detached merges; every
+  read and every reopen is checked against the model, and a failing seed
+  replays from `HORTON_DST_SEED`. `cargo test` sweeps a fixed range;
+  `cargo xtask dst` and the nightly `dst` workflow soak fresh seeds.
 
 - **A board smoke for a real ESP32-S3** (`xtensa-board/`, ADR-0056):
   the ESP32-S3 profile on 1 MiB of the chip's own SPI flash through

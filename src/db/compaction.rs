@@ -408,6 +408,9 @@ impl<
             );
         }
         self.ensure_open()?;
+        // A manifest a failed commit may have left names slots this step
+        // may write: settle it first (ADR-0058).
+        self.settle_manifest().await?;
         // The lanes the caller steps, for the reserve flush keeps.
         if only {
             self.lanes_driven = 1;
@@ -1277,15 +1280,7 @@ impl<
             .stage_remove::<D::Error>(&mut edit, src, tref.id)?;
         edit.add::<D::Error>(src + 1, tref)?;
         edit.raise_seq_high(self.next_seq);
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await
+        self.commit_manifest(&edit).await
     }
 
     /// Sets up the merge for the inputs `compact_select` chose: the
@@ -1724,15 +1719,7 @@ impl<
         // Compaction may drop the tables holding the newest sequences
         // (bottommost tombstones): persist the counter so it never regresses.
         edit.raise_seq_high(self.next_seq);
-        let layout = self.manifest_layout();
-        self.manifest
-            .commit_edit(
-                &edit,
-                self.wal.device_mut(),
-                self.get_scratch.get_mut(),
-                layout,
-            )
-            .await?;
+        self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied. Settle the slots and
         // drop the retired tables' cache entries (hygiene — ids never
         // repeat, so stale entries could never be read).

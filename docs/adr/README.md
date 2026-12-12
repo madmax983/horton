@@ -69,6 +69,7 @@ history keeps it); its §9 milestone log now lives in
 | [0055](0055-compaction-cursors-per-shape.md) | `Compaction` takes its merge-cursor count as a const parameter (default 8); the ESP32-S3 profile holds 5, which caps a requested bottom-level consolidation at 4 small tables per job: `Compaction` −13,752 bytes, peak 84,168; format unchanged |
 | [0056](0056-board-smoke-on-silicon.md) | A board smoke (`xtensa-board/`) runs the ESP32-S3 profile on a real chip's SPI flash: ROM-loaded image, watchdogs off, a register-free workload that the host also runs over simulated NOR with power cuts, acks checked across power cuts by `monitor.py`, RAM measured on the target; CI publishes the flashable image |
 | [0057](0057-ci-jobs-in-xtask.md) | Every CI job is `cargo xtask <job>` (a separate `xtask/` workspace on smop); workflows only install toolchains and call it; `xtensa-check.sh` and the ground station's `build.sh` become `cargo xtask xtensa-check` / `wasm-build` |
+| [0058](0058-deterministic-simulation-testing.md) | Deterministic simulation testing (`tests/dst.rs`): a seed fixes shape, medium, faults, workload and the interleaving of writer ops, detached reads and merges, checked against the model; `cargo xtask dst` soaks fresh seeds nightly. It found that a manifest commit failing with a device error may land: the next write now commits the manifest in RAM over it first; format unchanged |
 
 ## Adding a record
 

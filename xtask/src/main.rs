@@ -55,6 +55,20 @@ enum Job {
     Miri,
     /// `cargo build --release --benches`.
     BenchBuild,
+    /// Deterministic simulation testing over fresh seeds (ADR-0058). The
+    /// test suite sweeps fixed seeds; this soaks new ones.
+    Dst {
+        /// Seeds per sweep (the suite runs four sweeps at once).
+        #[arg(long, default_value_t = 250)]
+        seeds: u64,
+        /// First seed, decimal or `0x` hex. Default: drawn from the clock
+        /// and printed, so a failure names a seed to replay.
+        #[arg(long, value_parser = gates::parse_seed)]
+        from: Option<u64>,
+        /// Writer ops per seed.
+        #[arg(long, default_value_t = 1500)]
+        steps: u64,
+    },
     /// The library builds on its declared `rust-version`.
     Msrv,
     /// `cargo publish --dry-run`: the package builds from its own tarball.
@@ -83,6 +97,7 @@ fn main() {
             Job::WasmBuild => ground_station::wasm_build(),
             Job::Miri => jobs::miri(),
             Job::BenchBuild => jobs::bench_build(),
+            Job::Dst { seeds, from, steps } => jobs::dst(seeds, from, steps),
             Job::Msrv => jobs::msrv(),
             Job::Package => jobs::package(),
             Job::XtensaCheck => xtensa::check(),

@@ -23,6 +23,24 @@ pub fn image_has_dram_segment(image_info: &str) -> bool {
     image_info.contains("DRAM")
 }
 
+/// A seed from the command line: decimal, or hex after `0x`.
+pub fn parse_seed(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    s.strip_prefix("0x")
+        .map_or_else(|| s.parse(), |hex| u64::from_str_radix(hex, 16))
+        .map_err(|e| format!("{s:?} is not a seed: {e}"))
+}
+
+/// A first seed for a fresh simulation sweep, from the clock's
+/// nanoseconds: spread out (so two runs a second apart share no seeds)
+/// and below `2^48`, so a sweep's seeds never wrap.
+pub const fn fresh_seed(nanos: u128) -> u64 {
+    // The low 64 bits carry all the variation a clock has.
+    #[allow(clippy::cast_possible_truncation)]
+    let n = nanos as u64;
+    n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16
+}
+
 /// Turns `env -0` output into pairs.
 pub fn parse_env0(dump: &[u8]) -> Vec<(String, String)> {
     dump.split(|&b| b == 0)
@@ -44,6 +62,23 @@ mod tests {
             "//! A finding is never `#[ignore]`d.\n#[test]\n  #[ignore = \"open\"]\nfn f() {}\n";
         assert_eq!(ignored_tests(src), vec!["3: #[ignore = \"open\"]"]);
         assert!(ignored_tests("#[test]\nfn g() {}\n").is_empty());
+    }
+
+    #[test]
+    fn seeds_parse_in_decimal_and_hex() {
+        assert_eq!(parse_seed("42"), Ok(42));
+        assert_eq!(parse_seed("0xd570000"), Ok(0xD57_0000));
+        assert_eq!(parse_seed(" 0x10 "), Ok(16));
+        assert!(parse_seed("0xzz").is_err());
+        assert!(parse_seed("seed").is_err());
+    }
+
+    #[test]
+    fn fresh_seeds_differ_and_leave_room_for_a_sweep() {
+        let a = fresh_seed(1_765_000_000_000_000_000);
+        let b = fresh_seed(1_765_000_000_000_000_001);
+        assert_ne!(a, b);
+        assert!(a < 1 << 48 && b < 1 << 48);
     }
 
     #[test]

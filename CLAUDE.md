@@ -38,6 +38,9 @@ The jobs that need more than the pinned stable toolchain:
 rustup target add wasm32-unknown-unknown
 cargo xtask ground-station        # wasm lint, record, build, Node tests and
                                   # Playwright (--no-browser to skip those)
+cargo xtask dst                   # deterministic simulation over fresh seeds
+                                  # (nightly in dst.yml; cargo test sweeps
+                                  # fixed seeds)
 cargo xtask miri                  # needs nightly with miri
 cargo xtask msrv                  # needs the rust-version toolchain (1.88)
 cargo xtask xtensa-check          # ESP fork: espup install --targets esp32s3
@@ -47,6 +50,11 @@ cargo xtask board                 # the ESP32-S3 firmware and its flash image
 `clippy` also lints and unit-tests the xtask itself. A CI check belongs
 in the xtask, not in workflow YAML: add it to the job's module in
 `xtask/src/`, and give a pure check a unit test in `gates.rs`.
+
+A failing `tests/dst.rs` seed prints its plan, its last events and a
+replay command (`HORTON_DST_SEED=… cargo test --test dst replay --
+--nocapture`). A bug a seed finds also gets a focused regression test:
+seeds are tied to the harness and change meaning when it changes.
 
 The kvstore (`examples/kvstore`) runs on Linux, macOS and Windows in CI.
 Its `FileDevice` has `cfg(unix)` and `cfg(windows)` halves; only one of

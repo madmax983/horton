@@ -1251,6 +1251,36 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         Ok(())
     }
 
+    /// Commits the manifest, unchanged, after a commit failed with a
+    /// device error: to the copy that commit was writing, under a
+    /// sequence number no earlier commit used.
+    ///
+    /// The failed commit may have landed some or all of its blocks there
+    /// under `seq + 1`. A plain retry would reuse that number, and if it
+    /// were torn, its blocks and the failed commit's would carry the same
+    /// `seq` and `count` and pass as one copy. This skips `copies`
+    /// numbers instead, which lands on the same copy: a torn rewrite then
+    /// mixes blocks of two sequence numbers, which recovery rejects, and
+    /// takes the previous copy (ADR-0058). The skip stays even if this
+    /// commit fails too, so each attempt has a number of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CounterExhausted`] when the sequence counter overflows;
+    /// [`Error::Device`] on I/O failure.
+    pub async fn recommit_after_failure<D: BlockDevice, const BLOCK: usize>(
+        &mut self,
+        device: &mut D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+    ) -> Result<(), Error<D::Error>> {
+        self.seq = self
+            .seq
+            .checked_add(u64::from(layout.copies()))
+            .ok_or(Error::CounterExhausted)?;
+        self.commit_to(device, scratch, layout).await
+    }
+
     /// Stages removing table `id` from `level` into `edit`. Returns
     /// `false` (and stages nothing) when the table is not there.
     ///
