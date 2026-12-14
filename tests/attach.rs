@@ -154,24 +154,32 @@ fn ingest_roundtrip() {
     assert!(get(&db, b"a0").is_none());
 
     // Re-attach: every key comes back.
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     for i in 0..4u8 {
         assert_eq!(get(&db, &[b'a', b'0' + i]), Some(vec![b'v', b'0' + i]));
         assert_eq!(get(&db, &[b'b', b'0' + i]), Some(vec![b'w', b'0' + i]));
     }
 
-    // Idempotent: the same descriptor attaches exactly once.
-    assert!(!block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    // Idempotent: the same descriptor attaches exactly once. The copy
+    // has a fresh local id (ids are never reused, so not the archived
+    // table's 0).
+    let again = block_on(db.ingest_table(&sealed, &remote, 0)).unwrap();
+    assert!(!again.attached);
     let tables = db.level_tables(0).unwrap();
     assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].id, 0);
+    assert_eq!(tables[0].id, 1);
+    assert_eq!(again.id, 1);
 
-    // Reclaimed blocks are reusable: a fresh flush reuses id 1 and does
+    // Reclaimed blocks are reusable: a fresh flush takes id 2 and does
     // not disturb the re-attached table.
     put_keys(&mut db, &[(b"c0", b"z0")]);
     let ids: Vec<u32> = db.level_tables(0).unwrap().iter().map(|t| t.id).collect();
     assert_eq!(ids.len(), 2);
-    assert!(ids.contains(&0) && ids.contains(&1));
+    assert!(ids.contains(&1) && ids.contains(&2));
     assert_eq!(get(&db, b"c0"), Some(b"z0".to_vec()));
     assert_eq!(get(&db, b"a0"), Some(b"v0".to_vec()));
 }
@@ -186,7 +194,11 @@ fn ingest_highest_seq_wins() {
 
     // Newer local value shadows the re-attached older copy.
     put_keys(&mut db, &[(b"k1", b"v_new")]);
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     assert_eq!(get(&db, b"k1"), Some(b"v_new".to_vec()));
     // Keys that exist only remotely come back.
     assert_eq!(get(&db, b"k2"), Some(b"v2".to_vec()));
@@ -212,7 +224,11 @@ fn ingest_scan_merges() {
     let (remote, sealed) = upload(&db, 0, 0);
     assert!(block_on(db.archive_commit(0, 0)).unwrap());
     put_keys(&mut db, &[(b"b", b"2")]);
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
 
     let mut scan = Scan::new(&db);
     block_on(scan.seek(b"", None, u64::MAX)).unwrap();
@@ -242,7 +258,11 @@ fn ingest_snapshot_coherent() {
 
     let snap = db.snapshot().unwrap();
     put_keys(&mut db, &[(b"k2", b"x")]);
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
 
     // The snapshot taken while the table was archived still reads the
     // re-attached value at its watermark.
@@ -270,7 +290,11 @@ fn ingest_advances_table_id_on_fresh_db() {
 
     let mut db = TestDb::new(MemDevice::<BLOCK>::new(), test_config());
     block_on(db.open()).unwrap();
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     put_keys(&mut db, &[(b"n", b"w")]);
     let ids: Vec<u32> = db.level_tables(0).unwrap().iter().map(|t| t.id).collect();
     assert!(ids.contains(&0) && ids.contains(&1));
@@ -286,7 +310,11 @@ fn ingest_then_compact() {
     let (remote, sealed) = upload(&db, 0, 0);
     assert!(block_on(db.archive_commit(0, 0)).unwrap());
     put_keys(&mut db, &[(b"b", b"2")]);
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     put_keys(&mut db, &[(b"d", b"4")]);
     put_keys(&mut db, &[(b"e", b"5")]);
     assert_eq!(db.level_tables(0).unwrap().len(), 4);
@@ -358,7 +386,11 @@ fn ingest_rejects_corrupt_remote() {
 
     // Repair and the very same descriptor attaches cleanly.
     remote.blocks_mut()[foot as usize][100] ^= 0xff;
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     assert_eq!(get(&db, b"k"), Some(b"v".to_vec()));
 }
 
@@ -403,26 +435,40 @@ fn ingest_rejects_mismatched_block_size() {
     );
 }
 
+/// The descriptor's id plays no part in ingest: a descriptor that
+/// differs only in its id is a retry of the attached table, and one that
+/// differs elsewhere under the same id is a different table (or bad
+/// bytes, refused by validation), never an id conflict.
 #[test]
-fn ingest_id_conflict() {
+fn ingest_ignores_the_source_id() {
     let mut db = TestDb::new(MemDevice::<BLOCK>::new(), test_config());
     block_on(db.open()).unwrap();
     put_keys(&mut db, &[(b"k", b"v")]);
     let (remote, sealed) = upload(&db, 0, 0);
     assert!(block_on(db.archive_commit(0, 0)).unwrap());
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    let first = block_on(db.ingest_table(&sealed, &remote, 0)).unwrap();
+    assert!(first.attached);
+    assert_ne!(first.id, sealed.id, "a fresh local id, not the source's");
 
-    // Same id, different descriptor: refuse rather than graft garbage.
+    // Same id, a descriptor that does not fit the bytes: validation
+    // refuses it rather than grafting garbage.
     let bad = SealedTable {
         block_count: sealed.block_count + 1,
         ..sealed
     };
-    assert!(matches!(
-        block_on(db.ingest_table(&bad, &remote, 0)),
-        Err(Error::IngestConflict { id: 0 })
-    ));
-    // The good descriptor is still idempotent.
-    assert!(!block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(block_on(db.ingest_table(&bad, &remote, 0)).is_err());
+    // The good descriptor is still idempotent, under any source id.
+    for id in [sealed.id, 77] {
+        let again = block_on(db.ingest_table(&SealedTable { id, ..sealed }, &remote, 0)).unwrap();
+        assert_eq!(
+            again,
+            horton::Ingested {
+                id: first.id,
+                attached: false
+            }
+        );
+    }
+    assert_eq!(db.level_tables(0).unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +525,11 @@ fn archive_commit_rejects_resurrection_after_reingest() {
     assert!(get(&db, b"k").is_none());
 
     // Re-ingest the value table into L0: the delete still wins by seq.
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     assert!(get(&db, b"k").is_none());
 
     // Archiving the tombstone's (bottommost!) table would resurrect v_old.
@@ -532,7 +582,11 @@ fn ingest_crash_atomicity() {
     let count_dev = CountDevice::new(dev);
     let mut db = TestDb::new(count_dev, test_config());
     block_on(db.open()).unwrap();
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     let writes = db.into_device().writes();
     // 4 block copies + index/footer relocation writes + 1 manifest commit.
     assert_eq!(writes, 7);
@@ -561,10 +615,10 @@ fn ingest_crash_atomicity() {
         }
         // Retry converges: exactly one copy of the table afterwards.
         let again = block_on(db.ingest_table(&sealed, &remote, 0)).unwrap();
-        assert_eq!(again, crash_at != writes, "crash_at={crash_at}");
+        assert_eq!(again.attached, crash_at != writes, "crash_at={crash_at}");
         let tables = db.level_tables(0).unwrap();
         assert_eq!(tables.len(), 1, "crash_at={crash_at}");
-        assert_eq!(tables[0].id, 0);
+        assert_eq!(tables[0].id, again.id);
         assert_eq!(get(&db, b"k2"), Some(b"v2".to_vec()));
     }
 }
