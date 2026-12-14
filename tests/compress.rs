@@ -547,7 +547,11 @@ fn archive_ingest_preserves_compressed_blocks() {
     assert!(db.archive_plan(0, table_id).is_none());
 
     // Ingest: graft the table back from the remote bytes.
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     for i in 0..20u32 {
         let k = format!("arc:{i:04}");
         let want = [

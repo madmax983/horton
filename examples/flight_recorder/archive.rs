@@ -102,7 +102,7 @@ pub fn ingest(
                     while block_on(db.compact_step(scratch))? == horton::Progress::More {}
                 }
             }
-            other => return other,
+            other => return other.map(|i| i.attached),
         }
     }
 }

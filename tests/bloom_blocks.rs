@@ -356,13 +356,15 @@ fn a_table_with_several_bloom_blocks_survives_archive_and_reattach() {
         block_on(dst.put(&key(1_000_000 + i), b"d")).unwrap();
     }
     block_on(dst.flush()).unwrap();
-    assert!(block_on(dst.ingest_table(&sealed, &remote, 0)).unwrap());
+    let ingested = block_on(dst.ingest_table(&sealed, &remote, 0)).unwrap();
+    assert!(ingested.attached);
     dst.check_invariants().unwrap();
+    // The copy carries a local id of `dst`'s own, not the source's.
     let got = *dst
         .level_tables(0)
         .unwrap()
         .iter()
-        .find(|x| x.id == t.id)
+        .find(|x| x.id == ingested.id)
         .unwrap();
     assert_ne!(got.first_block, t.first_block, "the table moved");
     assert_eq!(got.bloom_blocks, t.bloom_blocks);

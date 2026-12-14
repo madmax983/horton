@@ -146,8 +146,8 @@ impl<
     /// scratch.
     ///
     /// A level's tables are the ones it holds when the request reaches
-    /// that level. When a table's job gives up, or a foreign table vetoes
-    /// it, the request skips that table. When no slot is free,
+    /// that level. When a table's job gives up, the request skips that
+    /// table. When no slot is free,
     /// [`compact_step`](Db::compact_step) returns [`Error::RegionFull`]. A
     /// new request replaces an open one, and a running job ends (what it
     /// committed stays). A requested job that fails with an error is
@@ -793,23 +793,52 @@ impl<
         }
     }
 
-    /// The target-level run `[a, b)` of tables overlapping `[first, last]`.
-    /// Target tables are disjoint and sorted, so the overlapping ones are
-    /// contiguous, and widening the range to cover them cannot reach any
-    /// further table.
+    /// The tables of `node` in a level, in key order. Below level 0 they
+    /// are disjoint; other nodes' tables may sit among and over them
+    /// (ADR-0067).
+    fn of_node(
+        tables: &[TableRef<KEY_MAX>],
+        node: u32,
+    ) -> impl Iterator<Item = &TableRef<KEY_MAX>> + Clone {
+        tables.iter().filter(move |t| t.node_id == node)
+    }
+
+    /// The run `[a, b)` of `node`'s tables in a target level that overlap
+    /// `[first, last]`, as positions among that node's tables
+    /// ([`of_node`](Self::of_node)). They are disjoint and in key order,
+    /// so the overlapping ones are contiguous, and widening the range to
+    /// cover them cannot reach any further table of the node.
     fn overlap_run(
         tables: &[TableRef<KEY_MAX>],
+        node: u32,
         first: KeyBound<KEY_MAX>,
         last: KeyBound<KEY_MAX>,
     ) -> (usize, usize) {
-        let a = tables.partition_point(|t| t.last_key.as_slice() < first.as_slice());
-        let mut b = a;
-        while b < tables.len()
-            && ranges_overlap(first, last, tables[b].first_key, tables[b].last_key)
-        {
-            b += 1;
-        }
+        let mine = Self::of_node(tables, node);
+        let a = mine
+            .clone()
+            .take_while(|t| t.last_key.as_slice() < first.as_slice())
+            .count();
+        let b = a + mine
+            .skip(a)
+            .take_while(|t| ranges_overlap(first, last, t.first_key, t.last_key))
+            .count();
         (a, b)
+    }
+
+    /// Whether another job holds a table of the run `[a, b)` of `node`'s
+    /// tables (see [`overlap_run`](Self::overlap_run)).
+    fn run_busy(
+        &self,
+        tables: &[TableRef<KEY_MAX>],
+        node: u32,
+        (a, b): (usize, usize),
+        busy: u64,
+    ) -> bool {
+        Self::of_node(tables, node)
+            .skip(a)
+            .take(b - a)
+            .any(|t| self.is_busy(t, busy))
     }
 
     /// Data an output table holds, in blocks: its slot minus bloom, index,
@@ -925,7 +954,7 @@ impl<
 
     /// Selects a job for the request at its current level: an
     /// admitted job first, then a tight one. When no job can take the due
-    /// tables (a foreign table vetoes them), they are skipped.
+    /// tables with a slot free, they are skipped.
     ///
     /// # Errors
     ///
@@ -952,9 +981,9 @@ impl<
         if self.slots.free_slots() == 0 {
             return Err(Error::RegionFull);
         }
-        // With a free slot, only a veto stops a job, and it skipped the
-        // vetoed tables. If none was skipped, skip the level's due tables,
-        // so the request always moves on.
+        // With a free slot, no job here can take the due tables (another
+        // lane's job holds what they need, say). Unless a job skipped some
+        // already, skip them all, so the request always moves on.
         if self.manual_skip == skipped {
             for t in self.manifest.level(l).unwrap_or(&[]) {
                 if self.is_due(t)
@@ -989,11 +1018,13 @@ impl<
     /// Jobs are pure-node: every input and target table shares one
     /// `node_id`, so table-level origin proxies stay sound (see
     /// [`crate::version`]). At L0 each node group is tried oldest-first;
-    /// a deeper level tries its cheapest table's node. A foreign target
-    /// table overlapping the job's range vetoes the job (`Ok(None)`): the
-    /// foreign side drains down through its own selectable jobs, so the
-    /// veto always clears — or the sweeper carries the cold range off. A
-    /// request skips the vetoed tables.
+    /// a deeper level tries its cheapest table's node. A job's targets
+    /// are its node's tables that overlap its range; other nodes' tables
+    /// there are left in place, over or under the job's outputs. Only one
+    /// node's tables must stay disjoint within a level (ADR-0067): reads
+    /// rank every covering table by version, so the overlap costs a read
+    /// a table probe, and a node's tables keep merging however the nodes
+    /// interleave (issue #102).
     async fn try_select<const CURSORS: usize>(
         &mut self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
@@ -1025,20 +1056,23 @@ impl<
 
     /// Selects a job for one node group at level `src` (sources from
     /// `pick_sources`), or moves its table down outright. `None` when the
-    /// group has no job: no source, nothing fits, a foreign target
-    /// table overlaps the range (veto), or the job cannot run beside
-    /// the one in another lane.
+    /// group has no job: no source, nothing fits, or the job cannot run
+    /// beside the one in another lane.
     ///
     /// Beside another job, a job must write to a different level and
     /// share no table with it. Two jobs writing one level could give it
-    /// overlapping tables: each merges the tables of that level its own
-    /// range overlaps, and neither sees the other's outputs. Sharing no
-    /// table is then enough for the rest: a job's targets are *all* the
-    /// tables of its target level that its range overlaps, so a table
-    /// outside its inputs lies outside its range there, and whatever
-    /// another job does with that table (moves it down, or merges it
-    /// with the level below) happens beside the range, not in it. A
-    /// table move counts as a job here, for the level it moves into.
+    /// overlapping tables of one node: each merges the tables of that
+    /// level its own range overlaps, and neither sees the other's
+    /// outputs. Sharing no table is then enough for the rest: a job's
+    /// targets are *all* its node's tables of its target level that its
+    /// range overlaps, so a table of its node outside its inputs lies
+    /// outside its range there, and whatever another job does with that
+    /// table (moves it down, or merges it with the level below) happens
+    /// beside the range, not in it. Another node's table may lie in the
+    /// range; this job neither reads nor writes it, and the drop gates
+    /// it set at select time only grow more careful if another job
+    /// merges it (an output's wall is its inputs' greatest). A table
+    /// move counts as a job here, for the level it moves into.
     async fn try_select_group<const CURSORS: usize>(
         &mut self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
@@ -1085,26 +1119,14 @@ impl<
                 first = first.min(input.tref.first_key);
                 last = last.max(input.tref.last_key);
             }
-            let (mut a, mut b) = Self::overlap_run(tgt_tables, first, last);
+            // The targets are the node's own tables the range overlaps.
+            // Other nodes' tables there stay where they are: a level may
+            // hold them over the node's own (ADR-0067), and reads rank
+            // every covering table by version, not by level.
+            let (mut a, mut b) = Self::overlap_run(tgt_tables, node, first, last);
             // A target another job holds: `pick_sources` chose sources whose
             // targets are free where it could, so this group has no job now.
-            if tgt_tables[a..b].iter().any(|t| self.is_busy(t, busy)) {
-                c.reset();
-                return Ok(None);
-            }
-            // Veto: a foreign target table overlapping the job's range means
-            // the two nodes' ranges still interleave at the target level —
-            // merging now would conflate origins. The foreign side drains
-            // down through its own selectable jobs, so the veto always
-            // clears; this group is retried on a later pass. A request skips
-            // the vetoed tables.
-            if tgt_tables
-                .iter()
-                .any(|t| t.node_id != node && ranges_overlap(first, last, t.first_key, t.last_key))
-            {
-                if pick.manual && pick.tight {
-                    self.manual_skip_sources(c);
-                }
+            if self.run_busy(tgt_tables, node, (a, b), busy) {
                 c.reset();
                 return Ok(None);
             }
@@ -1121,18 +1143,25 @@ impl<
             let key_len = c.inputs[..c.n_src]
                 .iter()
                 .map(|i| Self::key_len(&i.tref))
-                .chain(tgt_tables[a..b].iter().map(Self::key_len))
+                .chain(
+                    Self::of_node(tgt_tables, node)
+                        .skip(a)
+                        .take(b - a)
+                        .map(Self::key_len),
+                )
                 .max()
                 .unwrap_or(KEY_MAX);
             if (tight && free == 0) || (!tight && self.job_need(src_data, key_len) > budget) {
                 c.reset();
                 return Ok(None);
             }
-            // Consolidation: a small same-node neighbour just outside either
-            // edge of the run joins the job, so small tables merge into full
-            // ones instead of each holding a slot forever. The neighbour is
-            // adjacent in key order, so the widened range swallows no other
-            // table; the node filter keeps the job pure-node.
+            // Consolidation: a small neighbour of the node just outside
+            // either edge of the run joins the job, so small tables merge
+            // into full ones instead of each holding a slot forever. The
+            // neighbour is the node's next table in key order, so the
+            // widened range swallows no other table of the node; other
+            // nodes' tables it spans stay put (ADR-0067), and the job stays
+            // pure-node.
             //
             // A neighbour below the run never joins a tight job. A tight
             // job can end after its first output: the next may find no
@@ -1144,16 +1173,23 @@ impl<
             // slot that is in fact full, its one index block having ended
             // it (issue #90, ADR-0052). One above the run comes after the
             // job's own keys.
-            let joins = |t: &TableRef<KEY_MAX>| {
-                t.node_id == node && self.is_small(t) && !self.is_busy(t, busy)
-            };
-            if a > 0 && !tight && joins(&tgt_tables[a - 1]) {
+            let joins = |t: &TableRef<KEY_MAX>| self.is_small(t) && !self.is_busy(t, busy);
+            if a > 0
+                && !tight
+                && Self::of_node(tgt_tables, node)
+                    .nth(a - 1)
+                    .is_some_and(joins)
+            {
                 a -= 1;
             }
-            if b < tgt_tables.len() && joins(&tgt_tables[b]) {
+            if Self::of_node(tgt_tables, node).nth(b).is_some_and(joins) {
                 b += 1;
             }
-            for (k, t) in tgt_tables[a..b].iter().enumerate() {
+            for (k, t) in Self::of_node(tgt_tables, node)
+                .skip(a)
+                .take(b - a)
+                .enumerate()
+            {
                 c.tgt[k] = t.id;
                 first = first.min(t.first_key);
                 last = last.max(t.last_key);
@@ -1241,28 +1277,33 @@ impl<
                 src_data = d;
             }
         } else if src == LEVELS - 1 {
-            let due = src_tables.iter().position(eligible)?;
-            let joins = |t: &TableRef<KEY_MAX>| t.node_id == node && self.is_small(t);
+            // Positions among the node's tables: its small neighbours in
+            // key order join, across other nodes' tables (ADR-0067).
+            let mine = Self::of_node(src_tables, node);
+            let due = mine.clone().position(eligible)?;
+            let n = mine.clone().count();
+            let joins = |i: usize| mine.clone().nth(i).is_some_and(|t| self.is_small(t));
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo + 1 < CURSORS && joins(&src_tables[lo - 1]) {
+            while lo > 0 && hi - lo + 1 < CURSORS && joins(lo - 1) {
                 lo -= 1;
             }
-            while hi < src_tables.len() && hi - lo + 1 < CURSORS && joins(&src_tables[hi]) {
+            while hi < n && hi - lo + 1 < CURSORS && joins(hi) {
                 hi += 1;
             }
-            for t in &src_tables[lo..hi] {
+            for t in mine.skip(lo).take(hi - lo) {
                 push(c, *t);
                 src_data += data(t);
             }
         } else {
             let tgt_tables = self.manifest.level(src + 1).unwrap_or(&[]);
-            let run =
-                |t: &TableRef<KEY_MAX>| Self::overlap_run(tgt_tables, t.first_key, t.last_key);
+            let run = |t: &TableRef<KEY_MAX>| {
+                Self::overlap_run(tgt_tables, node, t.first_key, t.last_key)
+            };
             // Beside another job: only a table that job does not hold,
             // whose targets it does not hold either.
             let free = |t: &&TableRef<KEY_MAX>| {
                 let (a, b) = run(t);
-                !self.is_busy(t, busy) && !tgt_tables[a..b].iter().any(|u| self.is_busy(u, busy))
+                !self.is_busy(t, busy) && !self.run_busy(tgt_tables, node, (a, b), busy)
             };
             let t = src_tables
                 .iter()
