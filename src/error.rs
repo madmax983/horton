@@ -124,16 +124,12 @@ pub enum Error<E> {
         /// Id of the table whose archival was refused.
         table: u32,
     },
-    /// An ingest was refused: a table with the same id is already
-    /// attached but its descriptor differs from the one being ingested.
-    IngestConflict {
-        /// The conflicting table id.
-        id: u32,
-    },
     /// A stamp was refused: the table is already stamped with a different
     /// origin. Table ids are never reused, so a conflicting re-stamp is a
     /// caller bug — the stamper disagrees with itself about when (or as
-    /// whom) the table sealed. Nothing was read or written.
+    /// whom) the table sealed. Also refused: claiming a legacy table
+    /// below level 0 that would overlap the claiming node's tables in its
+    /// level (ADR-0067). Nothing was read or written.
     StampConflict {
         /// The conflicting table id.
         id: u32,
@@ -196,7 +192,6 @@ impl Error<core::convert::Infallible> {
             Self::BatchFull => Error::BatchFull,
             Self::BatchTooLarge { bytes, max } => Error::BatchTooLarge { bytes, max },
             Self::WouldResurrect { table } => Error::WouldResurrect { table },
-            Self::IngestConflict { id } => Error::IngestConflict { id },
             Self::StampConflict { id } => Error::StampConflict { id },
             Self::BadConfig => Error::BadConfig,
             Self::Busy => Error::Busy,
@@ -242,9 +237,6 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
             }
             Self::WouldResurrect { table } => {
                 write!(f, "archiving table {table} would bring deleted data back")
-            }
-            Self::IngestConflict { id } => {
-                write!(f, "table {id} is attached with a different descriptor")
             }
             Self::StampConflict { id } => {
                 write!(f, "table {id} is stamped with a different origin")

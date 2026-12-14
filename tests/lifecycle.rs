@@ -390,7 +390,13 @@ impl Harness {
         }
         let sealed = plan.sealed();
         let r = block_on(self.db.ingest_table(&sealed, &remote, 0));
-        assert_eq!(r, Ok(true), "op {} ({}): re-ingest", self.op, self.name);
+        assert_eq!(
+            r.map(|i| i.attached),
+            Ok(true),
+            "op {} ({}): re-ingest",
+            self.op,
+            self.name
+        );
     }
 
     fn reopen(&mut self) {
