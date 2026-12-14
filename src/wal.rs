@@ -1054,17 +1054,9 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             if id >= self.wal_end {
                 break; // Region exhausted: nothing beyond wal_end was written.
             }
-            // A block that reads as torn is read again before the log
-            // ends there: a glitch on the bus fails one read, a tear every
-            // read (ADR-0061).
-            let mut seen = BlockScan::default();
-            for _ in 0..RECOVERY_READS {
-                self.read_stage(id).await?;
-                seen = scan_block(&self.stage, span.map(|s| s.last_seq), seq_floor);
-                if !seen.torn {
-                    break;
-                }
-            }
+            let seen = self
+                .read_scanned(id, span.map(|s| s.last_seq), seq_floor)
+                .await?;
             if span.is_some() && !seen.joined {
                 // The next block does not continue the open group: it
                 // never finished. Drop all of it. This block (never the
@@ -1159,6 +1151,39 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
         self.group_open = false;
         self.continues = false;
         Ok(state)
+    }
+
+    /// Reads block `id` into the stage and scans it, reading a block that
+    /// scans as torn again before the log ends there: a glitch on the bus
+    /// fails one read, a tear every read (ADR-0061).
+    ///
+    /// A really torn block reads torn every time, but a glitch can still
+    /// cut short the intact records before its tear on one of those reads.
+    /// A glitch only ever shortens what reads as intact, so the longest
+    /// prefix any read showed is the block's; the stage is left holding a
+    /// read that shows it (review finding).
+    async fn read_scanned(
+        &mut self,
+        id: u64,
+        continuing: Option<u64>,
+        seq_floor: u64,
+    ) -> Result<BlockScan, Error<D::Error>> {
+        let mut longest = 0;
+        let mut seen = BlockScan::default();
+        // Up to RECOVERY_READS reads to find a read that is not torn, and
+        // as many again to get back a torn read as long as the longest.
+        for attempt in 0..2 * RECOVERY_READS {
+            self.read_stage(id).await?;
+            seen = scan_block(&self.stage, continuing, seq_floor);
+            if !seen.torn {
+                break;
+            }
+            longest = longest.max(seen.valid);
+            if attempt + 1 >= RECOVERY_READS && seen.valid >= longest {
+                break;
+            }
+        }
+        Ok(seen)
     }
 
     /// Reads block `id` into the stage.
@@ -1276,6 +1301,9 @@ struct BlockScan {
     torn: bool,
     /// Some record is newer than the flush floor.
     live: bool,
+    /// End of the last intact record the scan took: how much of the block
+    /// reads as the log. A glitch can only shorten it (ADR-0061).
+    valid: usize,
     first_seq: Option<u64>,
     last_seq: Option<u64>,
 }
@@ -1357,6 +1385,7 @@ fn scan_block(block: &[u8], continuing: Option<u64>, seq_floor: u64) -> BlockSca
     if scan.opens_span.is_none() && scan.complete < off {
         scan.torn = true;
     }
+    scan.valid = off;
     scan
 }
 

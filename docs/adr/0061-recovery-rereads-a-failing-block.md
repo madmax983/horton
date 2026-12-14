@@ -57,6 +57,13 @@ flowchart LR
 | Manifest probe (`probe_copy`) | `Corrupt`, or `Foreign` | until neither |
 | Manifest body decode | a block fails `check_block` | until it passes |
 
+A really torn block reads torn every time, but a glitch can still cut
+short the intact records before its tear on one of those reads, and the
+scan would then end the log too early. So the WAL scan keeps the longest
+intact prefix any read showed (`BlockScan::valid`): when its last torn
+read is shorter, it reads on, up to `RECOVERY_READS` more times, until
+a read is as long (found in review).
+
 Taking the first read that passes is safe because a glitch can only
 make a block fail its check, never pass one it would fail: every record,
 manifest block and copy is CRC-protected. For the same reason the scrub
@@ -73,6 +80,9 @@ make one.
   `HORTON_DST_FLIP_AT_OPEN` is gone. 4,000 seeds of 1,500 ops with
   flips at open pass; the three seeds from #112 are regressions in
   `seeds_that_found_bugs`.
+- `a_torn_wal_block_still_ends_the_log` tears a block after an intact
+  record and flips every read of that open in turn, the torn block's
+  re-reads included: nothing changes.
 - **Cost.** Nothing on the write path, and nothing on an open that
   finds no failing block, which is the usual case: the log ends at a
   clean or stale block, which passes. A really torn block costs two

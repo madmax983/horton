@@ -185,8 +185,11 @@ fn one_flipped_read_during_open_never_loses_an_acked_write() {
     }
 }
 
-/// A WAL block that really is torn still ends the log: recovery reads it
-/// again, it fails again, and the writes before it survive.
+/// A WAL block that really is torn still ends the log, and a glitch on
+/// any read of it (or of anything else) changes nothing: recovery keeps
+/// the longest intact prefix any read of the torn block showed, so a
+/// glitch on its last read cannot drop the records before the tear
+/// (review finding on this PR).
 #[test]
 fn a_torn_wal_block_still_ends_the_log() {
     let (mut device, model) = build();
@@ -202,19 +205,25 @@ fn a_torn_wal_block_still_ends_the_log() {
                 .is_some_and(|d| d.iter().any(|&x| x != 0))
         })
         .expect("the WAL holds records");
-    // Tear it: its second half becomes garbage.
+    // Tear it: its second half becomes garbage, its records before that
+    // stay intact.
     let block = &mut device.blocks_mut()[usize::try_from(last).expect("small")];
+    assert!(
+        block[..BLOCK / 2].iter().any(|&x| x != 0),
+        "a record before the tear"
+    );
     for b in &mut block[BLOCK / 2..] {
         *b = 0xA5;
     }
-    let mut db = Box::new(SmallDb::new(Glitch::new(device, None), config()));
-    block_on(db.open()).expect("a torn tail is a crash boundary, not an error");
-    // The first key written to the WAL after the last flush is in an
-    // earlier block and survives.
-    let (k, v) = &model[0];
-    let mut buf = [0u8; 48];
-    let n = block_on(db.get(k, &mut buf))
-        .expect("get")
-        .expect("present");
-    assert_eq!(&buf[..n], v.as_slice());
+    // Clean: the torn tail is a crash boundary, and every acknowledged
+    // write survives (none was past the tear).
+    let (reads, max_seq) = open_and_check(&device, None, &model);
+    // One glitch on any read, the torn block's re-reads included, changes
+    // nothing.
+    for n in 0..reads + 2 {
+        for offset in [0, 3, 20, 70, BLOCK / 2, BLOCK - 1] {
+            let (_, seq) = open_and_check(&device, Some((n, offset)), &model);
+            assert_eq!(seq, max_seq, "flip at read {n}, byte {offset}");
+        }
+    }
 }
