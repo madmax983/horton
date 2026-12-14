@@ -13,6 +13,13 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A detached merge quantum on a stale scratch** (its `Db` reopened,
+  or another job committed into its slot, both outside the documented
+  contract) no longer writes over a live table. `merge_detached` checks
+  its job against the manifest it is given and, if an input is gone or
+  a live table holds a block of its output, writes nothing, returns
+  `NeedsDb` and gives the job up (issue #111, ADR-0060). Format
+  unchanged.
 - **A manifest commit that fails with a device error but lands** (a
   write that reports EIO after reaching the medium, a NOR program that
   fails after its last byte, a device flush that lands part of its

@@ -635,6 +635,16 @@ impl<
     /// and snapshots may all run meanwhile, as they may between two
     /// `compact_step`s.
     ///
+    /// **A broken contract is refused where `manifest` shows it.** If
+    /// `manifest` no longer holds one of the job's live input tables, or
+    /// names a live table on a block the quantum would write (a reopened
+    /// `Db` flushed into the slot, say), the quantum writes nothing and
+    /// returns [`Detached::NeedsDb`], and the job is given up as by
+    /// [`abandon`](Self::abandon). A slot another job reserved but has
+    /// not committed is not in the manifest, so the contract above still
+    /// stands; this check turns the common way of breaking it from lost
+    /// data into lost work (ADR-0060).
+    ///
     /// # Errors
     ///
     /// As a merge step of `compact_step`: [`Error::CorruptBlock`] on a
@@ -648,6 +658,14 @@ impl<
         manifest: &Manifest<LEVELS, TABLES, KEY_MAX>,
     ) -> Result<Detached, Error<D::Error>> {
         if self.state != State::Merging {
+            return Ok(Detached::NeedsDb);
+        }
+        if !self.job_stands_in(manifest) {
+            // The job is not the one this manifest's `Db` holds (it was
+            // reopened, or another scratch's job took the slot): the
+            // quantum would write over a live table. Give it up instead
+            // of touching the device (issue #111, ADR-0060).
+            self.state = State::Failed;
             return Ok(Detached::NeedsDb);
         }
         let tgt_level = manifest.level(self.target_level).unwrap_or(&[]);
@@ -666,6 +684,51 @@ impl<
                 Err(e)
             }
         }
+    }
+
+    /// Whether `manifest` still holds this scratch's job as the job left
+    /// it, so a merge quantum may write: every live input (a source or a
+    /// target not yet retired) is still in it, where the job read it,
+    /// and no live table holds a block of the current output's data
+    /// region, `[out_base, out_base + data_budget)`, which is all a
+    /// quantum writes.
+    ///
+    /// A `Db` that committed something this job did not (a table flushed
+    /// or compacted into the slot after a reopen, or after another
+    /// scratch's job reused it) shows here. A reservation another job
+    /// holds but has not committed does not: the manifest does not
+    /// record reservations. Table ids are never reused, so a reopened
+    /// `Db` cannot pass off a new table as one of the job's inputs.
+    fn job_stands_in<const LEVELS: usize, const TABLES: usize>(
+        &self,
+        manifest: &Manifest<LEVELS, TABLES, KEY_MAX>,
+    ) -> bool {
+        let same = |t: &TableRef<KEY_MAX>| {
+            manifest
+                .find_table(t.id)
+                .is_some_and(|m| m.first_block == t.first_block)
+        };
+        for (i, input) in self.inputs[..self.n_src].iter().enumerate() {
+            if self.src_retired & (1u8 << i) == 0 && !same(&input.tref) {
+                return false;
+            }
+        }
+        for &id in &self.tgt[self.tgt_retired.min(self.n_tgt)..self.n_tgt] {
+            if manifest.find_table(id).is_none() {
+                return false;
+            }
+        }
+        let lo = self.out_base;
+        let hi = self.out_base.saturating_add(self.data_budget);
+        for level in 0..LEVELS {
+            for t in manifest.level(level).unwrap_or(&[]) {
+                let end = t.first_block.saturating_add(u64::from(t.block_count));
+                if t.first_block < hi && lo < end {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Gives this scratch's job up, for a caller of
