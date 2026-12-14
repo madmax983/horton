@@ -151,7 +151,7 @@ commit clears the flag.
 - **Read glitches during `open`** (issue #112): recovery could not
   tell a bit flipped on the bus from a torn block and stopped the log
   there, silently losing acknowledged writes, so the harness first kept
-  read flips out of `open`. ADR-0060 fixed it (recovery reads a failing
+  read flips out of `open`. ADR-0061 fixed it (recovery reads a failing
   block again), and flips now strike during `open` too. Everywhere else
   they always surfaced as `Corrupt*` errors, never wrong bytes.
 - **Not covered yet:** scans, the second compaction lane

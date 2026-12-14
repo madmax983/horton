@@ -1,5 +1,5 @@
 //! One read that comes back wrong while `Db::open` recovers never loses an
-//! acknowledged write (issue #112, ADR-0060; found by `tests/dst.rs`).
+//! acknowledged write (issue #112, ADR-0061; found by `tests/dst.rs`).
 //!
 //! RED: recovery could not tell a block that read wrong once (a bit
 //! flipped on the bus) from a torn block. It took a WAL block that failed

@@ -428,7 +428,7 @@ impl<D: SimDevice + 'static> Sim<D> {
         let report = loop {
             let db = Box::new(SimDb::<D>::new(D::open(&self.world), config()));
             // Read flips strike during open too: recovery reads a block
-            // that fails its check again before it believes it (ADR-0060,
+            // that fails its check again before it believes it (ADR-0061,
             // issue #112).
             let (db, out) = Self::drive_alone(writer(db, Op::Open));
             if !self.powered() {

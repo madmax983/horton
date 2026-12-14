@@ -1095,7 +1095,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             // A copy that probes corrupt (or another version's) is probed
             // again before recovery falls back to an older one or rejects
             // the image: a glitch on the bus fails one read, a torn
-            // commit every read (ADR-0060).
+            // commit every read (ADR-0061).
             let mut probe = Probe::Corrupt;
             for _ in 0..RECOVERY_READS {
                 probe = Self::probe_copy(&*device, scratch, start, stride).await?;
@@ -1823,7 +1823,7 @@ impl<D: BlockDevice, const BLOCK: usize> BodySource<D::Error> for BlockSource<'_
                 }
                 let id = self.start + self.next as u64;
                 // Re-validated: the probe read these blocks, but a read
-                // is a read. One that fails is read again (ADR-0060).
+                // is a read. One that fails is read again (ADR-0061).
                 let mut head = None;
                 for _ in 0..RECOVERY_READS {
                     read_block(self.device, id, self.scratch).await?;

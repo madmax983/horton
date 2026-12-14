@@ -562,7 +562,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             // A glitch can only hide a record (its CRC fails), never make
             // one: while a block shows a record that fails its check, read
             // it again and take the newest record any read found
-            // (ADR-0060).
+            // (ADR-0061).
             for _ in 1..RECOVERY_READS {
                 if !broken {
                     break;
@@ -1056,7 +1056,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             }
             // A block that reads as torn is read again before the log
             // ends there: a glitch on the bus fails one read, a tear every
-            // read (ADR-0060).
+            // read (ADR-0061).
             let mut seen = BlockScan::default();
             for _ in 0..RECOVERY_READS {
                 self.read_stage(id).await?;
@@ -1223,7 +1223,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
         let mut from = open.start_off;
         loop {
             // The scan found this part of the group intact; a read that
-            // now fails is read again before recovery gives up (ADR-0060).
+            // now fails is read again before recovery gives up (ADR-0061).
             let mut to = None;
             for _ in 0..RECOVERY_READS {
                 self.read_stage(id).await?;

@@ -7,7 +7,7 @@
 use core::task::{Context, Poll};
 
 /// How many times recovery (`Db::open`) reads a block that fails its
-/// check before it believes the failure (ADR-0060, issue #112).
+/// check before it believes the failure (ADR-0061, issue #112).
 ///
 /// Recovery cannot tell a block that read wrong once (a bit flipped on the
 /// bus during a brown-out) from a block a power cut tore: both fail their

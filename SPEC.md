@@ -152,7 +152,7 @@ included. A record never spans blocks; a group may.
   error. Records at or below the manifest's `flushed_seq` are stale
   pre-wrap blocks and are skipped. A block that reads as torn is read
   again, up to `RECOVERY_READS` (3) reads, before the log ends there: a
-  bit flipped on the bus fails one read, a tear every read (ADR-0060).
+  bit flipped on the bus fails one read, a tear every read (ADR-0061).
   Replaying a group that spans blocks and the stranded-block scrub
   re-read a failing block the same way.
 - A group replays only when its closing record (the first without `MORE`)
@@ -349,7 +349,7 @@ and its table refs.
   one is a fresh device. A copy that probes corrupt (or as another
   version's), and a body block that fails its check while decoding, are
   read again up to `RECOVERY_READS` times first, so a read glitch never
-  passes for a torn commit (ADR-0060).
+  passes for a torn commit (ADR-0061).
 - **Staged edits:** a commit is described by a `ManifestEdit` (scalars,
   removals and narrowings as pool-position masks, at most one added ref).
   `commit_edit` encodes the manifest as the edit would leave it and

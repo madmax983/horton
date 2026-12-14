@@ -1,4 +1,4 @@
-# ADR-0060: Recovery reads a block that fails its check again before believing it
+# ADR-0061: Recovery reads a block that fails its check again before believing it
 
 Status: Accepted (2026-12-14)
 

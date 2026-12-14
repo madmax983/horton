@@ -20,7 +20,7 @@ misread (SPEC §4.5).
   returned `Ok` without the writes after it. Recovery now reads a block
   that fails its check again, up to `RECOVERY_READS` (3) reads, before
   it believes it; a torn block fails every read. No cost on the write
-  path or on an open after a clean shutdown (ADR-0060,
+  path or on an open after a clean shutdown (ADR-0061,
   `tests/read_glitch_at_open.rs`). Format unchanged.
 
 - **A manifest commit that fails with a device error but lands** (a

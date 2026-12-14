@@ -390,11 +390,11 @@ fn sweep_3() {
 /// while the next flush or compaction rewrote the slot that manifest
 /// named (ADR-0058, `tests/manifest_commit_error.rs`). Three flipped a
 /// bit in a read during `open`, which recovery took for a torn block
-/// (ADR-0060, `tests/read_glitch_at_open.rs`).
+/// (ADR-0061, `tests/read_glitch_at_open.rs`).
 #[test]
 fn seeds_that_found_bugs() {
     // The first four found the failed manifest commit that landed
-    // (ADR-0058); the last three, read flips during open (ADR-0060).
+    // (ADR-0058); the last three, read flips during open (ADR-0061).
     for seed in [
         0x100_0054, 0x100_0073, 0x100_0079, 0x100_00b6, 0x200_003c, 0x200_0005, 0x200_0043,
     ] {
