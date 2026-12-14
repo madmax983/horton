@@ -128,8 +128,8 @@ enum KeyState {
 /// [`COMPACTION_KMAX`] (the default), and more than the `Db`'s tables per
 /// level, since a level-0 job reads every level-0 table plus the level
 /// below. Fewer cursors cost less RAM; the only job they change is a
-/// bottom-level consolidation, which merges at most `CURSORS - 1` small
-/// tables at once (ADR-0055).
+/// bottom-level consolidation, which merges at most `CURSORS` small
+/// tables at once (ADR-0055, ADR-0062).
 pub struct Compaction<
     const BLOCK: usize,
     const KEY_MAX: usize,
@@ -583,7 +583,8 @@ impl<
     }
 
     /// Tables the current job reads as its sources (`0` when idle): at
-    /// most `CURSORS - 1`, since one cursor reads the level below.
+    /// most `CURSORS - 1` when one cursor reads the level below, and
+    /// `CURSORS` for a bottom rewrite, which has no level below.
     #[must_use]
     pub const fn sources(&self) -> usize {
         self.n_src
@@ -1022,7 +1023,12 @@ impl<
         let ci = self.n_src;
         loop {
             if self.tgt_open >= self.n_tgt {
-                self.cursors[ci].live = false;
+                // A job with no targets may use every cursor for its
+                // sources (a bottom rewrite): then there is no target
+                // cursor to park.
+                if let Some(c) = self.cursors.get_mut(ci) {
+                    c.live = false;
+                }
                 return Ok(());
             }
             let id = self.tgt[self.tgt_open];
@@ -1711,7 +1717,10 @@ impl<const KEY_MAX: usize, const HEADS: usize> RdelMerger<KEY_MAX, HEADS> {
         bottommost: bool,
         oldest_snapshot: u64,
     ) -> Self {
-        let n_src = sources.len().min(HEADS - 1);
+        // The concatenating head takes the last slot only when there
+        // are targets: a bottom rewrite has none, and every head reads a
+        // source (issue #108).
+        let n_src = sources.len().min(HEADS - usize::from(with_targets));
         let heads = core::array::from_fn(|i| {
             if i < n_src && retired & (1u8 << i) == 0 {
                 let t = &sources[i].tref;
@@ -2541,6 +2550,36 @@ mod tests {
                 (b"a".to_vec(), b"c".to_vec(), 9),
                 (b"b".to_vec(), b"d".to_vec(), 7),
                 (b"m".to_vec(), b"t".to_vec(), 5),
+            ]
+        );
+    }
+
+    /// Issue #108: without targets every head reads a source. A merger
+    /// as wide as its inputs (a bottom rewrite using all its cursors)
+    /// yields the last input's tombstones too.
+    #[test]
+    fn rdel_merge_without_targets_reads_a_source_with_every_head() {
+        let mut dev = TestDevice::<4096>::new();
+        let t0 = write_section(&mut dev, 10, &[(b"a", b"c", 9)]);
+        let t1 = write_section(&mut dev, 20, &[(b"m", b"s", 5)]);
+        let inputs = [input(&t0), input(&t1)];
+        let none = TargetView {
+            level: &[],
+            ids: &[],
+            retired: 0,
+        };
+        let mut raw = [0u8; 4096];
+        let mut merger = RdelMerger::<256, 2>::new(&inputs, 0, false, false, 0);
+        let mut got = Vec::new();
+        while block_on(merger.next_merged(&dev, &mut raw, &none)).unwrap() {
+            let e = merger.current_entry();
+            got.push((e.start.to_vec(), e.end.to_vec(), e.seq));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (b"a".to_vec(), b"c".to_vec(), 9),
+                (b"m".to_vec(), b"s".to_vec(), 5),
             ]
         );
     }
