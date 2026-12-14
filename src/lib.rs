@@ -88,8 +88,8 @@ pub use compact::{COMPACTION_KMAX, Compaction, Detached, Progress};
 pub use crc::crc32;
 pub use db::{
     ArchivePlan, COMPACTION_LANES, Config, DEFAULT_COMPRESSION_FROM_LEVEL, Db, GROUP_BLOCKS_MAX,
-    GroupCommit, GroupOp, Lane, MemProbe, OpenReport, ReadScratch, SealedTable, SlotStats,
-    TableView,
+    GroupCommit, GroupOp, Ingested, Lane, MemProbe, OpenReport, ReadScratch, SealedTable,
+    SlotStats, TableView,
 };
 pub use device::BlockDevice;
 pub use diff::{Delta, Diff, SortedEntries};
