@@ -28,7 +28,7 @@ misread (SPEC §4.5).
   name the device size past which a bigger region holds no more point
   data: a table's one index block bounds it whatever its slot. The
   `RegionFull` remedies in the README and SPEC now say where "a bigger
-  region" stops working (issue #109, ADR-0060,
+  region" stops working (issue #109, ADR-0064,
   `tests/region_ceiling.rs`). Format and layout unchanged.
 - **Deterministic simulation testing** (`tests/dst.rs`, ADR-0058): a
   seed fixes the store's shape, the medium (block device, volatile write

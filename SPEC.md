@@ -590,7 +590,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `TableFull`, `ArenaFull` | memtable full | `flush()`, retry |
 | `WalFull` | WAL region exhausted | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | L0 full, or no slot until tables merge | `compact_step` until `Done`, retry |
-| `RegionFull` | no slot, and compaction cannot free one | delete (or set `purge_before`), `request_compaction(0)` and compact; archive; or grow the region up to `Db::MAX_USEFUL_DEVICE_BLOCKS`, past which more tables or larger blocks (ADR-0060) |
+| `RegionFull` | no slot, and compaction cannot free one | delete (or set `purge_before`), `request_compaction(0)` and compact; archive; or grow the region up to `Db::MAX_USEFUL_DEVICE_BLOCKS`, past which more tables or larger blocks (ADR-0064) |
 | `SnapshotLimit` | 8 snapshots live | release one |
 | `TableTooLarge` | an entry, index, or rdel section does not fit | smaller entries, bigger blocks or slots |
 | `BatchTooLarge`, `BatchFull` | batch exceeds `GROUP_BLOCKS_MAX` WAL blocks or an empty memtable (or a record a block) / `OPS` | split it |

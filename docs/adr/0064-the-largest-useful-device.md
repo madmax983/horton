@@ -1,4 +1,4 @@
-# ADR-0060: The largest useful device has a name
+# ADR-0064: The largest useful device has a name
 
 Status: Accepted (2026-12-14)
 

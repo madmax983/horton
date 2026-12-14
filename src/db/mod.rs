@@ -660,7 +660,7 @@ impl<
     /// section and the WAL use the rest. A store that returns
     /// [`Error::RegionFull`] here needs fewer live keys (delete, expire,
     /// archive), more tables (`tables_per_level`, `levels`), or larger
-    /// blocks, not a bigger device (issue #109, ADR-0060).
+    /// blocks, not a bigger device (issue #109, ADR-0064).
     pub const MAX_USEFUL_DEVICE_BLOCKS: u64 = Self::useful_device_blocks(1);
 
     /// The largest device, in blocks, whose [`Config::whole_device`]

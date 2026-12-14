@@ -1,4 +1,4 @@
-//! Where a bigger device stops helping (issue #109, ADR-0060).
+//! Where a bigger device stops helping (issue #109, ADR-0064).
 //!
 //! A table has one index block, which names each data block by its first
 //! key, so the block size and the key length bound a table whatever its
