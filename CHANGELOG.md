@@ -22,6 +22,19 @@ misread (SPEC §4.5).
   `MIN_DEVICE_BLOCKS` rises for those shapes; a device below the new
   minimum gets `BadConfig` at `open()`, and layouts at or above it are
   unchanged (issue #107, ADR-0068).
+- **Two or more nodes' stamped tables no longer wedge a store**
+  (issue #102, Snag #103, ADR-0067). Compaction jobs are pure-node, and
+  a foreign table overlapping a job's range vetoed it; at the bottom
+  level the veto never cleared, so nodes writing interleaved keys left
+  one table per alternation and the store answered `RegionFull` for
+  good with 14 one-byte values in 16 slots (range tombstones' exclusive
+  ends did it for adjacent ranges too). Now only one node's tables must
+  be disjoint within a level: a job's targets are its own node's
+  tables, and other nodes' tables may overlap them. Reads already rank
+  every covering table by version. Format unchanged; a store with
+  overlapping nodes' tables reads the same in 0.22, whose compaction
+  vetoes those jobs as before.
+
 - **A manifest commit that fails with a device error but lands** (a
   write that reports EIO after reaching the medium, a NOR program that
   fails after its last byte, a device flush that lands part of its
@@ -30,6 +43,15 @@ misread (SPEC §4.5).
   `CorruptBlock` after the next power cut. The `Db` now commits the
   manifest in RAM over that copy before its next write of any kind
   (ADR-0058, `tests/manifest_commit_error.rs`). Format unchanged.
+
+### Changed
+
+- **`ingest_table` gives each table a fresh local id** and returns
+  `Ingested { id, attached }` instead of `bool` (Snag #103, ADR-0067).
+  Two primaries both number their first table 0, so a replica's second
+  ingest was refused with `IngestConflict { id: 0 }`. A retry is now
+  recognised by the descriptor's other fields and origin, not its id.
+  `Error::IngestConflict` is gone.
 
 ### Added
 

@@ -293,7 +293,11 @@ fn ingest_preserves_origin() {
 
     let mut dst = TestDb::new(MemDevice::<BLOCK>::new(), test_config());
     block_on(dst.open()).unwrap();
-    assert!(block_on(dst.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(dst.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     let t = dst.tables(0).unwrap().first().unwrap();
     assert_eq!((t.node_id, t.seal_wall), (7, 100));
     // The ingested value reads back under the version merge.

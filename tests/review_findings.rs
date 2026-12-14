@@ -209,7 +209,10 @@ fn f2_local_write_after_ingest_beats_the_ingested_version() {
     // A fresh database ingests it, then writes the same key locally.
     let mut db: TestDb<MemDevice<4096>> = TestDb::new(MemDevice::new(), test_config());
     block_on(db.open()).unwrap();
-    assert_eq!(block_on(db.ingest_table(&sealed, &remote, 0)), Ok(true));
+    assert_eq!(
+        block_on(db.ingest_table(&sealed, &remote, 0)).map(|i| i.attached),
+        Ok(true)
+    );
     let seq = block_on(db.put(b"k", b"local")).unwrap();
     assert!(
         seq > sealed.max_seq,
@@ -404,7 +407,10 @@ fn f12_seq0_entries_are_invisible_and_scans_terminate() {
     };
     let mut db: TestDb<MemDevice<4096>> = TestDb::new(MemDevice::new(), test_config());
     block_on(db.open()).unwrap();
-    assert_eq!(block_on(db.ingest_table(&sealed, &remote, 0)), Ok(true));
+    assert_eq!(
+        block_on(db.ingest_table(&sealed, &remote, 0)).map(|i| i.attached),
+        Ok(true)
+    );
 
     let mut val = [0u8; 8];
     assert_eq!(block_on(db.get(b"a", &mut val)), Ok(None));
@@ -745,7 +751,10 @@ fn f15_tombstone_drop_respects_older_ingested_tables() {
 
     // Re-attach T1 at L0 and release the snapshot. The next job rewrites
     // S alone into L2 — the bottom of b's range — without L0.
-    assert_eq!(block_on(db.ingest_table(&sealed, &remote, 0)), Ok(true));
+    assert_eq!(
+        block_on(db.ingest_table(&sealed, &remote, 0)).map(|i| i.attached),
+        Ok(true)
+    );
     db.release_snapshot(snap);
     let mut val = [0u8; 8];
     assert_eq!(block_on(db.get(b"b", &mut val)), Ok(None), "deleted before");
