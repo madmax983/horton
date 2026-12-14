@@ -3,7 +3,10 @@ name: dst
 # Deterministic simulation testing over fresh seeds (ADR-0058). The test
 # job of ci.yml already sweeps a fixed range of seeds on every push; this
 # soaks seeds nobody has run, every night and on demand. A failure prints
-# its seed and the one-line command that replays it.
+# its seed and the one-line command that replays it, and files a GitHub
+# issue (label `dst`) with the seed, the replay command and the trace, or
+# comments on the open issue that already has that seed or failure
+# (ADR-0059). The job still goes red.
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -15,9 +18,15 @@ on:
       from:
         description: First seed (decimal or 0x hex); empty draws one from the clock
         default: ""
+      file_issues:
+        description: File or update an issue per failing seed
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+  # To file an issue for a failing seed, and comment on an open one.
+  issues: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,4 +53,11 @@ jobs:
         env:
           SEEDS: ${{ inputs.seeds || '250' }}
           FROM: ${{ inputs.from }}
-        run: cargo xtask dst --seeds "$SEEDS" ${FROM:+--from "$FROM"}
+          # A manual run may opt out; the nightly run always files.
+          FILE_ISSUES: ${{ github.event_name == 'schedule' || inputs.file_issues }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(--seeds "$SEEDS")
+          if [ -n "$FROM" ]; then args+=(--from "$FROM"); fi
+          if [ "$FILE_ISSUES" = true ]; then args+=(--file-issues); fi
+          cargo xtask dst "${args[@]}"

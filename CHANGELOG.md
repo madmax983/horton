@@ -32,6 +32,13 @@ misread (SPEC §4.5).
   read and every reopen is checked against the model, and a failing seed
   replays from `HORTON_DST_SEED`. `cargo test` sweeps a fixed range;
   `cargo xtask dst` and the nightly `dst` workflow soak fresh seeds.
+- **Nightly simulation failures file issues** (ADR-0059): the nightly
+  `dst` workflow runs `cargo xtask dst --file-issues`, which runs every
+  seed past the first failure and turns each failing seed into a GitHub
+  issue labelled `dst` (seed, replay command, plan, failure, trace).
+  Seeds that fail the same way, numbers aside, share one issue, and an
+  open issue for the seed or the same failure gets a comment instead of
+  a new one. The run still goes red.
 
 - **A board smoke for a real ESP32-S3** (`xtensa-board/`, ADR-0056):
   the ESP32-S3 profile on 1 MiB of the chip's own SPI flash through

@@ -55,6 +55,10 @@ A failing `tests/dst.rs` seed prints its plan, its last events and a
 replay command (`HORTON_DST_SEED=… cargo test --test dst replay --
 --nocapture`). A bug a seed finds also gets a focused regression test:
 seeds are tied to the harness and change meaning when it changes.
+The nightly run (`cargo xtask dst --file-issues`, ADR-0059) files those
+failures as GitHub issues labelled `dst`, one per distinct failure.
+Close one only once a regression test pins the fix: an open issue
+absorbs later failures with the same signature.
 
 The kvstore (`examples/kvstore`) runs on Linux, macOS and Windows in CI.
 Its `FileDevice` has `cfg(unix)` and `cfg(windows)` halves; only one of

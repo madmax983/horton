@@ -656,7 +656,9 @@ the WAL region bounds the commits between flushes.
   detached merges; every read is checked against the model, and every
   reopen against it with the in-flight write landed whole or not at
   all. A failing seed replays with `HORTON_DST_SEED`; `cargo xtask dst`
-  soaks fresh seeds nightly.
+  soaks fresh seeds nightly, and a failing seed files a GitHub issue
+  labelled `dst`, or comments on the open one for the same failure
+  (ADR-0059).
 - Regression tests for every architecture-review finding
   (`tests/review_findings.rs`, never `#[ignore]`d).
 - `cargo miri` over a subset; the RAM gate (`tests/profile.rs`); benches
