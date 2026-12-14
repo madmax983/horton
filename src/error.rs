@@ -64,7 +64,8 @@ pub enum Error<E> {
     /// free one (`compact_step` reports this when a level wants a job but
     /// no job can free a slot, or a request has work but no slot is free).
     /// Nothing was written. **Remedy:** delete
-    /// data or set [`purge_before`](crate::Compaction::purge_before), then
+    /// data or set [`purge_before`](crate::Compaction::purge_before) (on
+    /// every lane's scratch, if you step two lanes), then
     /// call [`request_compaction`](crate::Db::request_compaction) and
     /// compact; archive tables; or configure a larger table region. Reads
     /// keep working.

@@ -15,7 +15,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{CrashDevice, MemDevice, TestDb, block_on, test_config, tight_config};
-use horton::{BlockDevice, Compaction, Error, Progress, WriteBatch};
+use horton::{BlockDevice, Compaction, Error, Lane, Progress, WriteBatch};
 
 // The kvstore shape from the issue: 16 KiB blocks, 4 levels of 7 tables
 // (28 slots). A small memtable keeps the slots small and the test fast.
@@ -222,6 +222,74 @@ fn ttl_wedge_recovers_after_the_clock_passes_every_ttl() {
     assert!(second * 10 >= first * 9, "first {first}, second {second}");
     assert_eq!(get(&db, &key(b't', 0), LATER), Some(val(0).to_vec()));
     assert_eq!(db.check_invariants(), Ok(()));
+}
+
+/// Runs both lanes, one step each in turn, until no job is pending.
+/// Every step must succeed.
+fn drain_lanes(db: &mut Db, first: &mut KvCompaction, second: &mut KvCompaction) {
+    for _ in 0..MAX_STEPS {
+        if !db.compaction_pending() {
+            return;
+        }
+        block_on(db.compact_step_in(Lane::First, first)).unwrap();
+        block_on(db.compact_step_in(Lane::Second, second)).unwrap();
+        assert_eq!(db.check_invariants(), Ok(()));
+    }
+    panic!("compaction never finished");
+}
+
+/// The README's remedy through two lanes (issue #114): fill to
+/// `RegionFull` with TTL data, move the clock past every TTL, set the
+/// cutoff, request a compaction and drive both lanes. Returns the
+/// region's free slots after, and checks that expired keys read as
+/// missing and writes resume.
+fn two_lane_remedy(cutoff_on_second: bool) -> u32 {
+    let mut db = new_db();
+    let mut first = KvCompaction::new();
+    let mut second = KvCompaction::new();
+    let (stored, err) = fill(&mut db, &mut first, b's', TTL, Stop::Full);
+    assert!(matches!(err, Some(Error::RegionFull)), "{err:?}");
+    assert!(db.slot_stats().free <= 2, "{:?}", db.slot_stats());
+
+    first.purge_before = LATER;
+    if cutoff_on_second {
+        second.purge_before = LATER;
+    }
+    db.request_compaction(0).unwrap();
+    drain_lanes(&mut db, &mut first, &mut second);
+    for i in [0, stored / 2, stored - 1] {
+        assert_eq!(get(&db, &key(b's', i), LATER), None);
+    }
+    let free = db.slot_stats().free;
+
+    write_all(&mut db, &mut first, (0..64).map(|i| (key(b't', i), i, 0)));
+    flush(&mut db, &mut first).unwrap();
+    assert_eq!(get(&db, &key(b't', 7), LATER), Some(val(7).to_vec()));
+    assert_eq!(db.check_invariants(), Ok(()));
+    free
+}
+
+/// Issue #114: with two lanes, each job applies its own scratch's
+/// `purge_before`, so the README's remedy needs the cutoff on every
+/// lane's scratch. Set on both, it gives the whole region back, as
+/// `compact_step` does in
+/// `ttl_wedge_recovers_after_the_clock_passes_every_ttl`. Set on one,
+/// the other lane's requested jobs move expired values down a level
+/// instead of dropping them, and the region stays mostly full: that is
+/// the behaviour the docs now warn about.
+#[test]
+fn the_remedy_needs_the_cutoff_on_every_lanes_scratch() {
+    let slots = u32::try_from(LEVELS * 7).unwrap();
+    let both = two_lane_remedy(true);
+    assert_eq!(
+        both, slots,
+        "cutoff on both scratches freed {both} of {slots}"
+    );
+    let one = two_lane_remedy(false);
+    assert!(
+        one < both,
+        "cutoff on one scratch freed {one}, on both {both}"
+    );
 }
 
 /// AC: at the compaction reserve, `compact_step` runs a job that shrinks

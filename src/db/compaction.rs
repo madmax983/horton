@@ -140,7 +140,10 @@ impl<
     /// [`compaction_pending`](Db::compaction_pending) is true until the
     /// request is done. Flush first to include the memtable, and set
     /// `purge_before` before the request: the request does not rewrite
-    /// the bottom tables its own jobs wrote.
+    /// the bottom tables its own jobs wrote. Each job applies the
+    /// scratch it runs in, so with two lanes
+    /// ([`compact_step_in`](Db::compact_step_in)) set it on every lane's
+    /// scratch.
     ///
     /// A level's tables are the ones it holds when the request reaches
     /// that level. When a table's job gives up, or a foreign table vetoes
@@ -374,6 +377,13 @@ impl<
     ///   each for one flush's data, so merging them frees the most slots
     ///   for the least rewriting, and it is the job that can go on
     ///   beside a long merge into the bottom level.
+    ///
+    /// Each job applies its own scratch's
+    /// [`purge_before`](Compaction::purge_before). To give expired space
+    /// back through two lanes, set the cutoff on every lane's scratch
+    /// before [`request_compaction`](Db::request_compaction): a lane
+    /// whose scratch keeps `purge_before = 0` moves expired values down a
+    /// level instead of dropping them.
     ///
     /// Use `compact_step` or this, not both: `compact_step` is for one
     /// job at a time, and when it selects a job it abandons whatever

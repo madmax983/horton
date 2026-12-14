@@ -224,9 +224,10 @@ pub struct Compaction<
     /// job; the caller promises every future read uses
     /// `now >= purge_before`, so the converted tombstone is
     /// observationally identical to the expired value for all of them.
-    /// Sticky across jobs until changed. Public so callers driving
-    /// `compact_step` directly (and tests) can set it; `Db` leaves it
-    /// `0` unless told otherwise.
+    /// Sticky across jobs until changed. It belongs to this scratch: with
+    /// two lanes, each lane's scratch needs its own cutoff. Public so
+    /// callers driving `compact_step` directly (and tests) can set it;
+    /// `Db` leaves it `0` unless told otherwise.
     pub purge_before: u64,
     /// Data blocks every output may use: its slot minus the rdel budget
     /// and the 3 framing blocks. The writer's block limit.
