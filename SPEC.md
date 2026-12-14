@@ -316,8 +316,10 @@ The manifest (`Manifest<LEVELS, TABLES, KEY_MAX>`) holds `wal_head`,
 `next_table_id`, `flushed_seq` (the WAL replay floor), `seq_high` (the
 sequence high-water mark), and a pool of `LEVELS × TABLES` table refs
 shared by the levels. L0 holds at most `TABLES` refs, oldest first;
-deeper levels hold disjoint runs sorted by first key, in any share of
-the pool.
+in a deeper level the tables of one origin node are disjoint and in key
+order, in any share of the pool. Tables of different nodes (replica
+merging, §4.9) may overlap there; reads rank every covering table by
+version, so placement never changes an answer (ADR-0065).
 
 Storage (format `hrtman11`, ADR-0011): two or more **copies**
 (`ManifestLayout::pair` or `ManifestLayout::ring`), each
@@ -392,7 +394,10 @@ an open request has work.
   key's run of versions under the live snapshots held back (ADR-0052).
   A non-small table that overlaps
   nothing below moves down with one manifest edit; small tables are
-  rewritten with their small neighbours.
+  rewritten with their small neighbours. Jobs are pure-node: a job's
+  sources, targets and neighbours share one origin node, and its
+  targets are that node's tables its range overlaps; other nodes'
+  tables there stay where they are (ADR-0065).
 - **The last free slot** (ADR-0052): no commit leaves the region without
   a free slot unless the job has not grown it. A regular job's commit
   that would is dropped and the job ends; what it committed stays.
@@ -411,7 +416,7 @@ an open request has work.
   bottom it is rewritten in place with its small neighbours, as a tight
   job. The bottom tables the request's own jobs wrote are not rewritten. A requested job runs after the jobs that fit for full levels and
   region pressure, and before their tight jobs. A table whose job gives
-  up, or that a foreign table vetoes, is skipped. When no slot is free,
+  up is skipped. When no slot is free,
   `compact_step` returns `RegionFull`. The request is in memory only.
 - **Merge:** k-way over at most 8 cursors (sources, plus one
   concatenating cursor over the target level's tables; a `Compaction`
@@ -530,8 +535,11 @@ an open request has work.
 `archive_plan` / `archive_commit` hand a sealed table to caller storage
 and forget it locally; `archive_commit` refuses (`WouldResurrect`) a
 table whose tombstones still hide a value anywhere. `ingest_table`
-copies a sealed table back in, verifies and relocates it, and grafts it
-at L0 (ADR-0005); the sequence counter resumes above it.
+copies a sealed table in, verifies and relocates it, and grafts it at
+L0 (ADR-0005) under a fresh id of the receiving database's own: tables
+from several primaries collide on their ids. A live table matching
+every descriptor field but the id is a retry, and nothing is attached
+(ADR-0065). The sequence counter resumes above the table.
 
 ## 5. Public API
 
@@ -570,7 +578,7 @@ impl Db<…> {
     pub const fn release_snapshot(&mut self, snap: u64);
     pub fn archive_plan(&self, level: usize, table_id: u32) -> Option<ArchivePlan<KEY_MAX>>;
     pub async fn archive_commit(&mut self, level: usize, table_id: u32) -> Result<bool, …>;
-    pub async fn ingest_table<R: BlockDevice>(&mut self, sealed: &SealedTable<KEY_MAX>, remote: &R, src_base: u64) -> Result<bool, …>;
+    pub async fn ingest_table<R: BlockDevice>(&mut self, sealed: &SealedTable<KEY_MAX>, remote: &R, src_base: u64) -> Result<Ingested, …>;
     pub const fn slot_stats(&self) -> SlotStats;
     pub fn check_invariants(&self) -> Result<(), &'static str>;
 }
@@ -597,7 +605,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `Busy` | another `get` holds the shared read buffers | finish it, retry |
 | `BadConfig` | regions overlap or are too small | fix the `Config` |
 | `NotOpen` | used before `open()` | call `open()` |
-| `WouldResurrect`, `IngestConflict` | archive / ingest refused | see the API docs |
+| `WouldResurrect` | archive refused | see the API docs |
 | `KeyTooLarge`, `ValueTooLarge`, `EmptyKey`, `BufferTooSmall`, `BadBufferLen`, `BadLevel` | caller input | fix the call |
 | `CorruptBlock`, `CorruptWal`, `CorruptManifest` | integrity failure | — |
 | `ManifestFull`, `CounterExhausted` | invariant / counter overflow | — |

@@ -632,8 +632,9 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     }
 
     /// Live table refs of level `idx`, or `None` when `idx` is out of
-    /// range. Level 0 holds overlapping flush output, oldest first; deeper
-    /// levels hold disjoint runs sorted by first key.
+    /// range. Level 0 holds overlapping flush output, oldest first; in a
+    /// deeper level the tables of one node are disjoint and in key order,
+    /// and tables of different nodes may overlap (ADR-0065).
     #[must_use]
     pub fn level(&self, idx: usize) -> Option<&[TableRef<KEY_MAX>]> {
         if idx >= LEVELS {
@@ -643,9 +644,12 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         Some(&self.flat()[s..s + self.counts[idx]])
     }
 
-    /// Adds a table ref to `level`: appended to level 0, inserted in
-    /// first-key order into deeper levels. The caller keeps deeper levels'
-    /// key ranges disjoint (compaction's job selection does).
+    /// Adds a table ref to `level`: appended to level 0, inserted into
+    /// a deeper level in first-key order, searched only between its own
+    /// node's neighbours (so always in key order among them). The caller keeps
+    /// the key ranges of one node's tables in a deeper level disjoint
+    /// (compaction's job selection does); other nodes' tables may
+    /// overlap them (ADR-0065).
     ///
     /// # Errors
     ///
@@ -663,8 +667,10 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             return self.add_l0_table(tref);
         }
         let s = self.start(level);
-        let within = self.flat()[s..s + self.counts[level]]
-            .partition_point(|t| t.first_key.as_slice() < tref.first_key.as_slice());
+        let within = insert_position(
+            self.flat()[s..s + self.counts[level]].iter().copied(),
+            &tref,
+        );
         self.insert_at(s + within, level, tref)
     }
 
@@ -803,45 +809,53 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     ) {
         let s = self.start(li);
         let mut pending = edit.added.filter(|(l, _)| *l == li).map(|(_, t)| t);
+        // Where the added ref goes among the refs the edit leaves: the
+        // rule `add_table_to_level` applies after the removals.
+        let at = match pending {
+            Some(a) if li > 0 => insert_position(
+                (s..s + self.counts[li])
+                    .filter(|&pos| !bit(edit.removed, pos))
+                    .map(|pos| self.view_ref(edit, pos)),
+                &a,
+            ),
+            _ => usize::MAX,
+        };
+        let mut kept = 0usize;
         for pos in s..s + self.counts[li] {
             if bit(edit.removed, pos) {
                 continue;
             }
-            let narrowed;
-            let t = if bit(edit.narrowed, pos) {
-                narrowed = TableRef {
-                    first_key: edit.narrow_to,
-                    ..self.flat()[pos]
-                };
-                &narrowed
-            } else {
-                &self.flat()[pos]
-            };
-            // A stamp rides along with whatever ref the position holds.
-            let stamped;
-            let t = match edit.stamped {
-                Some((id, node_id, seal_wall)) if t.id == id => {
-                    stamped = TableRef {
-                        node_id,
-                        seal_wall,
-                        ..*t
-                    };
-                    &stamped
-                }
-                _ => t,
-            };
+            let t = &self.view_ref(edit, pos);
             if li > 0
+                && kept == at
                 && let Some(a) = pending
-                && t.first_key.as_slice() >= a.first_key.as_slice()
             {
                 f(&a);
                 pending = None;
             }
+            kept += 1;
             f(t);
         }
         if let Some(a) = pending {
             f(&a);
         }
+    }
+
+    /// The ref at pool position `pos` as `edit` would leave it: narrowed
+    /// and stamped where the edit says so.
+    fn view_ref(&self, edit: &ManifestEdit<KEY_MAX>, pos: usize) -> TableRef<KEY_MAX> {
+        let mut t = self.flat()[pos];
+        if bit(edit.narrowed, pos) {
+            t.first_key = edit.narrow_to;
+        }
+        // A stamp rides along with whatever ref the position holds.
+        if let Some((id, node_id, seal_wall)) = edit.stamped
+            && t.id == id
+        {
+            t.node_id = node_id;
+            t.seal_wall = seal_wall;
+        }
+        t
     }
 
     /// Writes the body of the manifest as `edit` would leave it to `w`,
@@ -1478,6 +1492,45 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         }
         LEVELS - 1
     }
+}
+
+/// Where a table `new` goes among the tables of a deeper level, `level`
+/// in order: before the first table whose first key is at or above
+/// `new`'s, searched only between `new`'s neighbours of its own node —
+/// after the last of its node's tables that starts below it, and no
+/// later than the first that does not (ADR-0065).
+///
+/// A node's tables in a level are disjoint, so they stay in key order
+/// whatever the other nodes' tables do. Those may overlap them, and a
+/// narrowing (which raises a first key) can leave the level as a whole
+/// out of first-key order; this rule never needs it to be in order. In
+/// a level that is in first-key order (every single-node level is), it
+/// is the first-key position.
+pub(crate) fn insert_position<const KEY_MAX: usize>(
+    level: impl Iterator<Item = TableRef<KEY_MAX>> + Clone,
+    new: &TableRef<KEY_MAX>,
+) -> usize {
+    let below = |t: &TableRef<KEY_MAX>| t.first_key.as_slice() < new.first_key.as_slice();
+    let mut lo = 0;
+    let mut hi = None;
+    let mut len = 0;
+    for (i, t) in level.clone().enumerate() {
+        len = i + 1;
+        if hi.is_none() && t.node_id == new.node_id {
+            if below(&t) {
+                lo = i + 1;
+            } else {
+                hi = Some(i);
+            }
+        }
+    }
+    let hi = hi.unwrap_or(len);
+    level
+        .enumerate()
+        .take(hi)
+        .skip(lo)
+        .find(|(_, t)| !below(t))
+        .map_or(hi, |(i, _)| i)
 }
 
 /// True when bit `pos` of `mask` is set (`false` past bit 63).

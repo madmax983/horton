@@ -35,8 +35,11 @@ pub struct ArchivePlan<const KEY_MAX: usize> {
 /// to where the table's blocks lived on the source device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealedTable<const KEY_MAX: usize> {
-    /// The table's original id; ingest preserves it so the table is
-    /// idempotent across retries and database copies.
+    /// The table's id where it was sealed. Ingest records the copy under
+    /// an id of the receiving database's own (see [`Ingested::id`]): two
+    /// primaries number their tables independently, so their ids
+    /// collide (ADR-0065, Snag #103). Retries are recognised by the rest
+    /// of the descriptor.
     pub id: u32,
     /// Total blocks: data blocks + rdel blocks + bloom blocks + index +
     /// footer.
@@ -68,19 +71,52 @@ pub struct SealedTable<const KEY_MAX: usize> {
     pub seal_wall: u64,
 }
 
+/// What [`Db::ingest_table`] did with a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ingested {
+    /// The table's id in the receiving database: a fresh one when the
+    /// table was attached now, the attached copy's when it was already
+    /// there. Not the descriptor's [`SealedTable::id`].
+    pub id: u32,
+    /// `true` when the table was attached now, `false` when a table with
+    /// the same descriptor (every field but the id) is already attached
+    /// (an idempotent retry).
+    pub attached: bool,
+}
+
+impl<const KEY_MAX: usize> SealedTable<KEY_MAX> {
+    /// Whether `t` is an attached copy of this table: every descriptor
+    /// field but the id agrees. The origin is part of it, so tables of
+    /// two primaries never match one another; a shipper stamps a table
+    /// before it seals the descriptor (see [`Db::stamp_table`]), so a
+    /// retry ships the identical origin.
+    fn describes(&self, t: &TableRef<KEY_MAX>) -> bool {
+        t.block_count == self.block_count
+            && t.first_key == self.first_key
+            && t.last_key == self.last_key
+            && t.max_seq == self.max_seq
+            && t.min_seq == self.min_seq
+            && t.entry_count == self.entry_count
+            && t.rdel_blocks == self.rdel_blocks
+            && t.node_id == self.node_id
+            && t.seal_wall == self.seal_wall
+    }
+}
+
 impl<const KEY_MAX: usize> SealedTable<KEY_MAX> {
     /// The manifest record for a copy of this table at `first_block`.
     /// The descriptor does not describe the bloom filter; the copy's
     /// verified footer does, and the caller passes what it says.
     const fn placed_at(
         &self,
+        id: u32,
         first_block: u64,
         bloom_blocks: u16,
         bloom_k: u8,
         bloom_len: u32,
     ) -> TableRef<KEY_MAX> {
         TableRef {
-            id: self.id,
+            id,
             first_block,
             block_count: self.block_count,
             first_key: self.first_key,
@@ -147,11 +183,17 @@ impl<
     /// visibility point flush uses. Data/index/bloom block CRCs are
     /// re-verified on the read paths, exactly as for flushed tables.
     ///
-    /// Returns `Ok(true)` when the table was attached, `Ok(false)` when a
-    /// table with the same id and an identical descriptor is already
-    /// attached (idempotent retry). The re-attached table joins L0, not
-    /// its former level: L0 tolerates overlap and highest-sequence-wins
-    /// stays exact.
+    /// The copy gets a fresh id of this database's own, whatever
+    /// [`SealedTable::id`] says: tables shipped from several primaries
+    /// collide on their ids, and only the receiving database sees them
+    /// all (ADR-0065). Returns [`Ingested`] with that id and
+    /// `attached: true`, or, when a live table already matches every
+    /// descriptor field but the id (an idempotent retry), with its id and
+    /// `attached: false`. A retry after the attached copy was compacted
+    /// away attaches the table again; its versions are already present,
+    /// so reads do not change. The re-attached table joins L0, not its
+    /// former level: L0 tolerates overlap and highest-version-wins stays
+    /// exact.
     ///
     /// Crash safety: the slot is claimed only once the manifest commit
     /// lands, so a crash before the commit leaves only unreferenced blocks
@@ -162,8 +204,7 @@ impl<
     ///
     /// # Errors
     ///
-    /// [`Error::IngestConflict`] when the id is already attached with a
-    /// *different* descriptor, [`Error::NeedsCompaction`] when L0 is full
+    /// [`Error::NeedsCompaction`] when L0 is full
     /// (or no slot is free until compaction frees one),
     /// [`Error::RegionFull`] when no slot is free at all,
     /// [`Error::TableTooLarge`] when the table is larger than a slot,
@@ -175,7 +216,7 @@ impl<
         sealed: &SealedTable<KEY_MAX>,
         remote: &R,
         src_base: u64,
-    ) -> Result<bool, Error<D::Error>>
+    ) -> Result<Ingested, Error<D::Error>>
     where
         R: BlockDevice,
         R::Error: Into<D::Error>,
@@ -190,26 +231,13 @@ impl<
         if R::BLOCK != BLOCK {
             return Err(Error::BadBufferLen);
         }
-        // Idempotency: the same descriptor attaches exactly once; a
-        // conflicting descriptor under a live id is refused. The origin
-        // is part of the descriptor: a shipper stamps the source table
-        // (see Db::stamp_table) before sealing the descriptor, so retries
-        // ship the identical origin.
-        if let Some(existing) = self.manifest.find_table(sealed.id) {
-            let same = existing.block_count == sealed.block_count
-                && existing.first_key == sealed.first_key
-                && existing.last_key == sealed.last_key
-                && existing.max_seq == sealed.max_seq
-                && existing.min_seq == sealed.min_seq
-                && existing.entry_count == sealed.entry_count
-                && existing.rdel_blocks == sealed.rdel_blocks
-                && existing.node_id == sealed.node_id
-                && existing.seal_wall == sealed.seal_wall;
-            return if same {
-                Ok(false)
-            } else {
-                Err(Error::IngestConflict { id: sealed.id })
-            };
+        // Idempotency: a descriptor attaches once while its copy is
+        // live. The source id plays no part: ids are per database.
+        if let Some(existing) = self.manifest.tables().iter().find(|t| sealed.describes(t)) {
+            return Ok(Ingested {
+                id: existing.id,
+                attached: false,
+            });
         }
         // L0 must have room: like flush, a full L0 is the caller's signal
         // to compact first.
@@ -279,22 +307,25 @@ impl<
         // in-flight compaction job is about to drop (the job's drop floor
         // predates it), so the job restarts from scratch.
         self.abort_job();
-        // Graft into L0 through the atomic manifest commit. Future local
-        // tables must never collide with the ingested id, so the id floor
-        // advances past it (monotone; never lowers the counter).
+        // Graft into L0 through the atomic manifest commit, under the next
+        // local id (the flush rule: the commit advances the counter).
+        let id = self.manifest.next_table_id();
         let mut edit = ManifestEdit::new();
-        edit.advance_next_table_id(sealed.id.saturating_add(1));
+        edit.advance_next_table_id(id.checked_add(1).ok_or(Error::CounterExhausted)?);
         // The table may carry sequences from another history: the counter
         // must resume above them, or a later local write could lose to an
         // older ingested version under highest-sequence-wins.
         edit.raise_seq_high(self.next_seq.max(sealed.max_seq));
-        edit.add::<D::Error>(0, sealed.placed_at(base, bloom_blocks, bloom_k, bloom_len))?;
+        edit.add::<D::Error>(
+            0,
+            sealed.placed_at(id, base, bloom_blocks, bloom_k, bloom_len),
+        )?;
         self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied; claim the slot —
         // strictly after the visibility point.
         self.next_seq = self.next_seq.max(sealed.max_seq);
         self.slots.claim(slot);
-        Ok(true)
+        Ok(Ingested { id, attached: true })
     }
 
     /// Copies `count` blocks from `remote` at `src_base` to the local

@@ -39,9 +39,12 @@ to `horton-pg-sink`, not code inside horton. Rationale:
     data (so: prefer insert-only tables, or compact first).
   - `Db::ingest_table(&SealedTable, remote: &R, src_base)` → idempotent
     re-attach of a sealed table from *any* `BlockDevice` — including a
-    network-backed one. Same descriptor attaches exactly once; a
-    conflicting descriptor under a live id is refused
-    (`Error::IngestConflict`). Needs L0 room (`NeedsCompaction` when full).
+    network-backed one. The copy gets a fresh table id of the receiving
+    database's own (`Ingested::id`), so tables from several primaries,
+    which all number from 0, never collide (decided 2026-12-14, Mark;
+    ADR-0065). A descriptor matching a live table in every field but
+    the id is a retry and attaches nothing. Needs L0 room
+    (`NeedsCompaction` when full).
 - `horton-pg-sink` is the reference cold path to Postgres (watermarked
   drain); the sweeper reuses its upload-then-commit discipline.
 - **Sink contract (decided 2026-10-01, Mark): the cold target is
@@ -178,11 +181,16 @@ identically inside the read path.
   read-your-writes is exact. Zero behavior change when nothing is
   stamped: all `(0, 0)` → every comparison is same-node.
 - **Pure-node compaction jobs.** Job selection partitions inputs by exact
-  `node_id` (L0 tries node groups oldest-first); a foreign target table
-  overlapping the job's range vetoes the job (`Ok(None)` — the foreign
-  side drains down through its own selectable jobs, so the veto always
-  clears; under region pressure deeper levels always want jobs). Outputs
-  inherit `(job_node, max input/target seal_wall)` — grouping-independent.
+  `node_id` (L0 tries node groups oldest-first). Outputs inherit
+  `(job_node, max input/target seal_wall)` — grouping-independent.
+  ~~A foreign target table overlapping the job's range vetoes the job~~:
+  revised 2026-12-14 (ADR-0065, issue #102). The veto never cleared at
+  the bottom level, so two nodes writing interleaved keys (timestamps,
+  UUIDs: the conflict-free home turf) left one table per alternation
+  and wedged the store with `RegionFull` at 14 keys. Now a level keeps
+  only one node's tables disjoint; a job's targets are its node's
+  tables, and other nodes' tables may overlap them. Reads already rank
+  every covering table by version, not level.
 - **Version-aware tombstone-drop rule.** The legacy min_seq-only rule is
   unsound once winners are version-based (tombstone at seq 100 from node
   A sealed at wall 100 vs overlapping node-B table sealed at wall 50 with
@@ -204,7 +212,15 @@ identically inside the read path.
 - **Known limitation** (documented honestly): table-level origin is a
   proxy — two replicas with different compaction histories can transiently
   diverge on true key collisions (conflation gap); they converge once
-  both compact the colliding range. Rare × rare.
+  both compact the colliding range. Rare × rare. It shows within one
+  store too (Snag #103): a merge gives its output the job's greatest
+  wall, so a node's older version can come to outrank another node's
+  newer one with no write in between. Node 9 puts `k` at wall 1040,
+  node 3 range-deletes over `k` at wall 1014, and the put wins; once
+  node 3's tombstone merges with a node-3 table sealed at 1060, the
+  tombstone carries 1060 and `get(k)` reads `None`. Keys that no two
+  nodes write (the conflict-free path) are never affected. The exact
+  fix is a per-entry origin in the table format; not taken (ADR-0065).
 
 ## 8. Tiered reads
 

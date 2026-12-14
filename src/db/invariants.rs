@@ -27,7 +27,9 @@ impl<
     ///   job (the output it is writing). No table is the input of two
     ///   jobs, no two jobs write to one level, and a job that must run
     ///   alone (tight, or serving a request) does.
-    /// - Levels 1 and deeper hold pairwise disjoint key ranges.
+    /// - In levels 1 and deeper, the tables of one node hold pairwise
+    ///   disjoint key ranges, in key order. Tables of different nodes may
+    ///   overlap (ADR-0065).
     /// - Each table is well-formed (room for bloom, index, and footer after
     ///   its sections; no more bloom blocks than `BLOOM_BYTES` fills;
     ///   `min_seq <= max_seq`), and the sequence counter
@@ -71,9 +73,17 @@ impl<
                     return Err("a table holds a sequence above the counter");
                 }
                 if li >= 1 {
-                    for u in &tables[i + 1..] {
+                    // One node's tables: disjoint, and in key order (what
+                    // job selection and `insert_position` rely on). Other
+                    // nodes' tables may overlap them (ADR-0065).
+                    for u in tables[i + 1..].iter().filter(|u| u.node_id == t.node_id) {
                         if ranges_overlap(t.first_key, t.last_key, u.first_key, u.last_key) {
-                            return Err("two tables in a level >= 1 overlap in key range");
+                            return Err(
+                                "two tables of one node in a level >= 1 overlap in key range",
+                            );
+                        }
+                        if u.first_key.as_slice() < t.first_key.as_slice() {
+                            return Err("a level >= 1 holds one node's tables out of key order");
                         }
                     }
                 }

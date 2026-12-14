@@ -36,6 +36,12 @@
 //!    slot accounting it keeps: after each commit, the free slots are at
 //!    least their start value. As a result, the next output always has a
 //!    slot.
+//! 5. **One node's tables are disjoint within a level** (ADR-0065).
+//!    Below level 0, the tables of one origin node never overlap and sit
+//!    in key order; tables of different nodes may overlap.
+//!    [`model_level_ok`] is the invariant and [`model_insert_position`]
+//!    the placement rule that keeps a node's tables in order however the
+//!    other nodes' tables lie.
 
 /// One key-version in the model: a mutation's sequence number and whether
 /// it was a deletion.
@@ -419,9 +425,69 @@ pub fn model_tight_job(free: u32, retires: &[u32]) -> TightJob {
     }
 }
 
+/// One table of a level in the per-node model: its origin node and its
+/// inclusive key bounds `[first, last]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelTable<'a> {
+    /// Origin node.
+    pub node: u32,
+    /// Smallest key.
+    pub first: &'a [u8],
+    /// Largest key (inclusive).
+    pub last: &'a [u8],
+}
+
+/// The per-node level invariant (ADR-0065).
+///
+/// For every pair of tables of one node, in level order, the earlier
+/// ends below the later's start: disjoint and in key order at once.
+/// Tables of different nodes are unconstrained.
+#[must_use]
+pub fn model_level_ok(level: &[LevelTable<'_>]) -> bool {
+    level.iter().enumerate().all(|(i, t)| {
+        level[i + 1..]
+            .iter()
+            .filter(|u| u.node == t.node)
+            .all(|u| t.last < u.first)
+    })
+}
+
+/// The placement rule for a table `new` joining a deeper level.
+///
+/// The model of `manifest::insert_position`: before the first table
+/// that does not start below `new`, searched only after the last table
+/// of `new`'s node that starts below it and up to the first one that
+/// does not.
+///
+/// Property (see the tests): when `model_level_ok(level)` holds and
+/// `new` is disjoint from its node's tables there, the level with `new`
+/// at this position still satisfies [`model_level_ok`]; and in a level
+/// sorted by first key it is the first-key position.
+#[must_use]
+pub fn model_insert_position(level: &[LevelTable<'_>], new: LevelTable<'_>) -> usize {
+    let mut lo = 0;
+    let mut hi = level.len();
+    for (i, t) in level.iter().enumerate() {
+        if t.node == new.node {
+            if t.first < new.first {
+                lo = i + 1;
+            } else {
+                hi = i;
+                break;
+            }
+        }
+    }
+    (lo..hi)
+        .find(|&i| level[i].first >= new.first)
+        .unwrap_or(hi)
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn winner_is_highest_visible_seq() {
@@ -804,5 +870,143 @@ mod tests {
         // A tight job never grows the region, a slot free or not.
         assert!(!model_commit_ok(true, 2, 1, 5));
         assert!(model_commit_ok(true, 1, 1, 0));
+    }
+
+    /// A tiny LCG for the level properties (no dependencies, even here).
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    /// One random step on a level of one-byte-keyed tables: insert a
+    /// table of some node, disjoint from that node's tables, at
+    /// [`model_insert_position`]; narrow a table (raise its first key);
+    /// or remove one. Returns the level, as owned bounds.
+    fn random_level(seed: u64, steps: usize, nodes: u64) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
+        let mut st = seed;
+        let mut level: Vec<(u32, Vec<u8>, Vec<u8>)> = Vec::new();
+        for _ in 0..steps {
+            let view: Vec<LevelTable<'_>> = level
+                .iter()
+                .map(|(n, f, l)| LevelTable {
+                    node: *n,
+                    first: f,
+                    last: l,
+                })
+                .collect();
+            assert!(model_level_ok(&view), "{level:?}");
+            match lcg(&mut st) % 4 {
+                0 if !level.is_empty() => {
+                    let i = usize::try_from(lcg(&mut st)).unwrap() % level.len();
+                    let (_, f, l) = &mut level[i];
+                    if f[0] < l[0] {
+                        f[0] += 1;
+                    }
+                }
+                1 if !level.is_empty() => {
+                    let i = usize::try_from(lcg(&mut st)).unwrap() % level.len();
+                    level.remove(i);
+                }
+                _ => {
+                    let node = u32::try_from(lcg(&mut st) % nodes).unwrap();
+                    let a = u8::try_from(lcg(&mut st) % 200).unwrap();
+                    let b = a + u8::try_from(lcg(&mut st) % 20).unwrap();
+                    let clash = level
+                        .iter()
+                        .any(|(n, f, l)| *n == node && f[0] <= b && a <= l[0]);
+                    if clash {
+                        continue;
+                    }
+                    let new = LevelTable {
+                        node,
+                        first: &[a],
+                        last: &[b],
+                    };
+                    let at = model_insert_position(&view, new);
+                    // The implementation agrees with the model.
+                    let refs: Vec<crate::manifest::TableRef<1>> = level
+                        .iter()
+                        .map(|(n, f, l)| crate::manifest::TableRef {
+                            node_id: *n,
+                            first_key: crate::manifest::KeyBound::from_slice(f).unwrap(),
+                            last_key: crate::manifest::KeyBound::from_slice(l).unwrap(),
+                            ..crate::manifest::TableRef::EMPTY
+                        })
+                        .collect();
+                    let new_ref = crate::manifest::TableRef {
+                        node_id: node,
+                        first_key: crate::manifest::KeyBound::from_slice(&[a]).unwrap(),
+                        last_key: crate::manifest::KeyBound::from_slice(&[b]).unwrap(),
+                        ..crate::manifest::TableRef::EMPTY
+                    };
+                    assert_eq!(
+                        crate::manifest::insert_position(refs.iter().copied(), &new_ref),
+                        at,
+                        "{level:?} + {node} [{a}, {b}]"
+                    );
+                    // In a level sorted by first key, the rule is the
+                    // first-key position.
+                    if view.windows(2).all(|w| w[0].first <= w[1].first) {
+                        assert_eq!(at, view.partition_point(|t| t.first < new.first));
+                    }
+                    level.insert(at, (node, vec![a], vec![b]));
+                }
+            }
+        }
+        level
+    }
+
+    #[test]
+    fn per_node_levels_stay_ordered() {
+        for seed in 0..400u64 {
+            for nodes in [1u64, 2, 3, 5] {
+                let level = random_level(seed, 120, nodes);
+                let view: Vec<LevelTable<'_>> = level
+                    .iter()
+                    .map(|(n, f, l)| LevelTable {
+                        node: *n,
+                        first: f,
+                        last: l,
+                    })
+                    .collect();
+                assert!(model_level_ok(&view), "seed {seed} nodes {nodes}");
+            }
+        }
+    }
+
+    #[test]
+    fn level_ok_rejects_one_nodes_overlap_and_disorder() {
+        let t = |node, first: &'static [u8], last: &'static [u8]| LevelTable { node, first, last };
+        // Other nodes may overlap and interleave.
+        assert!(model_level_ok(&[
+            t(1, b"a", b"m"),
+            t(2, b"c", b"d"),
+            t(1, b"n", b"z")
+        ]));
+        // One node's tables may not overlap...
+        assert!(!model_level_ok(&[t(1, b"a", b"m"), t(1, b"m", b"z")]));
+        // ...nor sit out of key order.
+        assert!(!model_level_ok(&[
+            t(1, b"n", b"z"),
+            t(2, b"a", b"b"),
+            t(1, b"a", b"m")
+        ]));
+    }
+
+    /// The case that needs the per-node search: a narrowing left the
+    /// level out of first-key order, and a plain first-key search would
+    /// put the new table before an older one of its node.
+    #[test]
+    fn insert_position_survives_a_narrowed_level() {
+        let t = |node, first: &'static [u8], last: &'static [u8]| LevelTable { node, first, last };
+        let level = [t(2, b"e", b"f"), t(1, b"c", b"d")];
+        let new = t(1, b"x", b"y");
+        let at = model_insert_position(&level, new);
+        assert_eq!(at, 2);
+        let mut with = level.to_vec();
+        with.insert(at, new);
+        assert!(model_level_ok(&with));
     }
 }
