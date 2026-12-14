@@ -40,7 +40,7 @@
 /// | `tables_per_level` | Tables each level holds. | Below 8. `levels × tables_per_level` (at most 64) is how many tables exist; the table region is split into that many equal slots. More tables mean more data between compactions, more tables to check per read, and smaller slots. | 4 |
 /// | `bloom_bytes` | The most filter a table carries: what lets a read skip tables that cannot hold the key. | About 1.25 bytes per key in the largest table gives about 1% wasted reads. Up to `block - 4` it is one block per table. More than that spans blocks, each table storing what its entry count calls for: use a whole number of blocks, such as `16 * ((block - 4) / 64) * 64`. The table writer holds all of it in RAM during a flush or a compaction. | 256 |
 /// | `cache_blocks` | Recently read blocks kept in RAM, `block` bytes each. | 0 turns it off. A few blocks speed up repeated reads. | 0 |
-/// | `compaction_cursors` | Tables a [`Compaction`](crate::Compaction) reads at once, one `block`-sized buffer each. | Above `tables_per_level`, at most 8. Fewer save RAM; the only job they change merges several small tables of the bottom level, at most `compaction_cursors - 1` at once (ADR-0055). | 8 |
+/// | `compaction_cursors` | Tables a [`Compaction`](crate::Compaction) reads at once, one `block`-sized buffer each. | Above `tables_per_level`, at most 8. Fewer save RAM; the only job they change merges several small tables of the bottom level, at most `compaction_cursors` at once (ADR-0055, ADR-0062). | 8 |
 ///
 /// Where the data goes on the device is a separate choice:
 /// [`Config::whole_device`](crate::Config::whole_device) lays the regions
