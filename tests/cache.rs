@@ -563,7 +563,11 @@ fn reattach_serves_fresh_tables_through_the_cache() {
     assert!(block_on(db.archive_commit(0, 0)).unwrap());
     assert_eq!(get(&db, b"a0"), None);
 
-    assert!(block_on(db.ingest_table(&sealed, &remote, 0)).unwrap());
+    assert!(
+        block_on(db.ingest_table(&sealed, &remote, 0))
+            .unwrap()
+            .attached
+    );
     // First read populates the cache from the re-attached table; the
     // repeat is served from it. Both must agree.
     assert_eq!(get(&db, b"a0"), Some(b"v0".to_vec()));
