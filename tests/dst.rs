@@ -96,8 +96,6 @@ pub struct Plan {
     medium: Medium,
     faults: Faults,
     steps: u64,
-    /// Read flips strike during `open` too (`HORTON_DST_FLIP_AT_OPEN=1`).
-    flip_at_open: bool,
 }
 
 impl Plan {
@@ -139,7 +137,6 @@ impl Plan {
             medium,
             faults,
             steps,
-            flip_at_open: std::env::var_os("HORTON_DST_FLIP_AT_OPEN").is_some(),
         }
     }
 }
@@ -388,13 +385,19 @@ fn sweep_3() {
     sweep(3);
 }
 
-/// Seeds that found bugs, kept as regressions: each struck a manifest
-/// commit that failed with a device error but landed, then cut the
-/// power while the next flush or compaction rewrote the slot that
-/// manifest named (ADR-0058, `tests/manifest_commit_error.rs`).
+/// Seeds that found bugs, kept as regressions. Four struck a manifest
+/// commit that failed with a device error but landed, then cut the power
+/// while the next flush or compaction rewrote the slot that manifest
+/// named (ADR-0058, `tests/manifest_commit_error.rs`). Three flipped a
+/// bit in a read during `open`, which recovery took for a torn block
+/// (ADR-0060, `tests/read_glitch_at_open.rs`).
 #[test]
 fn seeds_that_found_bugs() {
-    for seed in [0x100_0054, 0x100_0073, 0x100_0079, 0x100_00b6] {
+    // The first four found the failed manifest commit that landed
+    // (ADR-0058); the last three, read flips during open (ADR-0060).
+    for seed in [
+        0x100_0054, 0x100_0073, 0x100_0079, 0x100_00b6, 0x200_003c, 0x200_0005, 0x200_0043,
+    ] {
         run_seed(seed, 1_500);
     }
 }

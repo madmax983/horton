@@ -13,6 +13,16 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A read glitch during `open` no longer loses acknowledged writes**
+  (issue #112). Recovery took a WAL block or manifest copy that failed
+  its CRC once (a bit flipped on the bus) for a torn write: it stopped
+  the log there, or fell back to the older manifest, and `open`
+  returned `Ok` without the writes after it. Recovery now reads a block
+  that fails its check again, up to `RECOVERY_READS` (3) reads, before
+  it believes it; a torn block fails every read. No cost on the write
+  path or on an open after a clean shutdown (ADR-0060,
+  `tests/read_glitch_at_open.rs`). Format unchanged.
+
 - **A manifest commit that fails with a device error but lands** (a
   write that reports EIO after reaching the medium, a NOR program that
   fails after its last byte, a device flush that lands part of its

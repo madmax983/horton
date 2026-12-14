@@ -148,12 +148,12 @@ commit clears the flag.
   new: the flag is a `bool`, and the check is a branch. After a failed
   manifest commit, the next write makes one extra manifest commit,
   which is one more erase on NOR. The on-disk format is unchanged.
-- **Read glitches during `open` are out of scope for now (issue #112).**
-  Recovery can't tell a bit flipped on the bus from a torn block and
-  stops the log there, silently losing acknowledged writes. The harness
-  keeps read flips out of `open` unless `HORTON_DST_FLIP_AT_OPEN` is
-  set. Everywhere else they always surface as `Corrupt*` errors, never
-  wrong bytes.
+- **Read glitches during `open`** (issue #112): recovery could not
+  tell a bit flipped on the bus from a torn block and stopped the log
+  there, silently losing acknowledged writes, so the harness first kept
+  read flips out of `open`. ADR-0060 fixed it (recovery reads a failing
+  block again), and flips now strike during `open` too. Everywhere else
+  they always surfaced as `Corrupt*` errors, never wrong bytes.
 - **Not covered yet:** scans, the second compaction lane
   (`compact_step_in`), archive and ingest, the `multiwriter` drainer,
   and bit rot at rest (a flip that stays on the medium, which no

@@ -150,7 +150,11 @@ included. A record never spans blocks; a group may.
 - Recovery replays `[wal_head, …)` in order and stops at the first
   corrupt or truncated record: the torn tail is the crash boundary, not an
   error. Records at or below the manifest's `flushed_seq` are stale
-  pre-wrap blocks and are skipped.
+  pre-wrap blocks and are skipped. A block that reads as torn is read
+  again, up to `RECOVERY_READS` (3) reads, before the log ends there: a
+  bit flipped on the bus fails one read, a tear every read (ADR-0060).
+  Replaying a group that spans blocks and the stranded-block scrub
+  re-read a failing block the same way.
 - A group replays only when its closing record (the first without `MORE`)
   is intact, so a torn block write never replays part of a batch, even
   when the tear lands on a record boundary and the rest reads as padding.
@@ -342,7 +346,10 @@ and its table refs.
 - **Recovery:** a copy is intact only when every block's CRC holds and all
   agree on `seq` and `count`; the newest intact copy wins. A commit torn
   anywhere falls back to the previous copy. No intact copy but a blank
-  one is a fresh device.
+  one is a fresh device. A copy that probes corrupt (or as another
+  version's), and a body block that fails its check while decoding, are
+  read again up to `RECOVERY_READS` times first, so a read glitch never
+  passes for a torn commit (ADR-0060).
 - **Staged edits:** a commit is described by a `ManifestEdit` (scalars,
   removals and narrowings as pool-position masks, at most one added ref).
   `commit_edit` encodes the manifest as the edit would leave it and
