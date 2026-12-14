@@ -1,4 +1,4 @@
-# ADR-0060: Every lane's scratch carries the purge cutoff
+# ADR-0065: Every lane's scratch carries the purge cutoff
 
 Status: Accepted (2026-12-14)
 
