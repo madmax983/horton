@@ -35,7 +35,7 @@ mod group;
 mod invariants;
 mod read;
 
-pub use archive::{ArchivePlan, SealedTable};
+pub use archive::{ArchivePlan, Ingested, SealedTable};
 pub use group::{GROUP_BLOCKS_MAX, GroupCommit, GroupOp};
 pub use read::{MemProbe, ReadScratch, TableView};
 
@@ -433,7 +433,7 @@ pub struct Db<
     /// done already.
     manual_start: u32,
     /// Slots of due tables that the request skips: their job gave up, or
-    /// a foreign table vetoed it. One bit per slot.
+    /// no job could take them with a slot free. One bit per slot.
     manual_skip: u64,
     cfg: Config,
     next_seq: u64,

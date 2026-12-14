@@ -426,7 +426,7 @@ real-time deadlines around a write that triggers a flush.
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail, no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
-| `WouldResurrect { table }`, `IngestConflict { id }`, `StampConflict { id }` | an archive, an ingest, or a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
+| `WouldResurrect { table }`, `StampConflict { id }` | an archive or a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
 | `Device(e)` | your `BlockDevice` failed | yours to handle; see below |
 
 A write that fails with `Device(e)` is not "not written": its outcome is
