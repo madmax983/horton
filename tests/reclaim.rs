@@ -444,10 +444,12 @@ fn read2(db: &TwoLevelDb, k: &[u8]) -> Option<Vec<u8>> {
         .map(|n| buf[..n].to_vec())
 }
 
-/// A foreign table below vetoes the job of a due table. The request skips
-/// that table, goes on, and ends.
+/// A foreign table below does not stop the job of a due table (it used
+/// to veto it; ADR-0067, issue #102): the request takes the level-0
+/// table down beside the foreign one, rewrites the bottom, and ends.
+/// Reads do not change: they rank the two nodes' tables by version.
 #[test]
-fn a_request_skips_a_table_that_a_foreign_table_vetoes() {
+fn a_foreign_table_below_does_not_stop_a_request() {
     let mut db = TwoLevelDb::new(MemDevice::<4096>::new(), test_config());
     block_on(db.open()).unwrap();
     let mut c = SmallComp::new();
@@ -463,6 +465,8 @@ fn a_request_skips_a_table_that_a_foreign_table_vetoes() {
     block_on(db.put(b"a", b"new")).unwrap();
     block_on(db.flush()).unwrap();
     let before = (read2(&db, b"a"), read2(&db, b"b"));
+    // Node 2's stamped table wins over the unstamped write.
+    assert_eq!(before, (Some(b"old".to_vec()), Some(b"old".to_vec())));
 
     db.request_compaction(0).unwrap();
     assert!(db.compaction_pending());
@@ -472,10 +476,13 @@ fn a_request_skips_a_table_that_a_foreign_table_vetoes() {
         steps += 1;
         assert!(steps < 10, "the request never ended");
     }
-    // The vetoed L0 table stays; the bottom table was rewritten.
-    assert_eq!(db.level_tables(0).unwrap().len(), 1);
-    assert_eq!(db.level_tables(1).unwrap().len(), 1);
-    assert_ne!(db.level_tables(1).unwrap()[0].id, bottom);
+    // Level 0 drained; the bottom holds both nodes' tables, overlapping.
+    assert!(db.level_tables(0).unwrap().is_empty());
+    let level1 = db.level_tables(1).unwrap();
+    assert_eq!(level1.len(), 2);
+    let mut nodes: Vec<u32> = level1.iter().map(|t| t.node_id).collect();
+    nodes.sort_unstable();
+    assert_eq!(nodes, [0, 2]);
     assert_eq!((read2(&db, b"a"), read2(&db, b"b")), before);
     assert_eq!(db.check_invariants(), Ok(()));
 }
