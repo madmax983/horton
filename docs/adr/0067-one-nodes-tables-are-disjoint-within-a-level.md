@@ -108,6 +108,12 @@ case.
   retry after the attached copy was compacted away attaches the table
   again, as it did before: its versions are already there, so reads do
   not change.
+- `stamp_table` claims a legacy `(0, 0)` table in place, so below
+  level 0 it now refuses (`StampConflict`) a claim that would make the
+  table overlap the claiming node's tables in its level, or sit out of
+  key order among them. Under global disjointness that could not
+  happen. Claims at level 0, where a sweeper stamps fresh flushes, are
+  unaffected.
 - No format change. A store with overlapping nodes' tables opens and
   reads the same in 0.22; 0.22's compaction vetoes those jobs as before.
 

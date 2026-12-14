@@ -408,7 +408,10 @@ impl<
     ///
     /// [`Error::StampConflict`] when the table is already stamped with a
     /// *different* origin — table ids are never reused, so this is a
-    /// caller bug. [`Error::Device`] on I/O failure.
+    /// caller bug — or when claiming a legacy table below level 0 would
+    /// make it overlap `node_id`'s tables in its level, or sit out of key
+    /// order among them (ADR-0067); stamp tables while they are at level
+    /// 0. [`Error::Device`] on I/O failure.
     pub async fn stamp_table(
         &mut self,
         table_id: u32,
@@ -429,6 +432,13 @@ impl<
         if !(wall_fill || legacy_claim) {
             return Err(Error::StampConflict { id: table_id });
         }
+        // A claim keeps the table where it is, so below level 0 it must
+        // not break the per-node rule there (ADR-0067): the claimed table
+        // would join `node_id`'s tables in its level, which must stay
+        // disjoint and in key order.
+        if legacy_claim && !self.claim_keeps_level_order(table_id, node_id) {
+            return Err(Error::StampConflict { id: table_id });
+        }
         let mut edit = ManifestEdit::new();
         if !self
             .manifest
@@ -438,6 +448,31 @@ impl<
         }
         self.commit_manifest(&edit).await?;
         Ok(true)
+    }
+
+    /// Whether table `id`, given to `node`, keeps `node`'s tables in its
+    /// level disjoint and in key order: always at level 0, which holds
+    /// overlapping tables; below it, `id` must end before each of
+    /// `node`'s tables after it in the level and start after each before
+    /// it (the per-node rule, ADR-0067).
+    fn claim_keeps_level_order(&self, id: u32, node: u32) -> bool {
+        for li in 1..LEVELS {
+            let tables = self.manifest.level(li).unwrap_or(&[]);
+            let Some(at) = tables.iter().position(|t| t.id == id) else {
+                continue;
+            };
+            let t = &tables[at];
+            let before = tables[..at]
+                .iter()
+                .filter(|u| u.node_id == node)
+                .all(|u| u.last_key.as_slice() < t.first_key.as_slice());
+            let after = tables[at + 1..]
+                .iter()
+                .filter(|u| u.node_id == node)
+                .all(|u| t.last_key.as_slice() < u.first_key.as_slice());
+            return before && after;
+        }
+        true
     }
 
     /// Plans the archival of one sealed table: returns its level and block

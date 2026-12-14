@@ -127,7 +127,9 @@ pub enum Error<E> {
     /// A stamp was refused: the table is already stamped with a different
     /// origin. Table ids are never reused, so a conflicting re-stamp is a
     /// caller bug — the stamper disagrees with itself about when (or as
-    /// whom) the table sealed. Nothing was read or written.
+    /// whom) the table sealed. Also refused: claiming a legacy table
+    /// below level 0 that would overlap the claiming node's tables in its
+    /// level (ADR-0067). Nothing was read or written.
     StampConflict {
         /// The conflicting table id.
         id: u32,

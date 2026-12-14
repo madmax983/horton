@@ -458,3 +458,51 @@ fn a_replica_takes_tables_from_two_primaries() {
     let n = block_on(replica.get(b"shared", &mut buf)).unwrap().unwrap();
     assert_eq!(&buf[..n], b"2");
 }
+
+/// Claiming a legacy `(0, 0)` table keeps it in place, so below level 0
+/// a claim that would overlap the claiming node's own tables there is
+/// refused (Codex review on PR 123): it would break the per-node rule
+/// that job selection relies on.
+#[test]
+fn a_claim_that_would_overlap_the_nodes_tables_is_refused() {
+    use s4096::*;
+    let mut db = open(min_blocks());
+    let mut c = Box::new(C::new());
+    // A legacy table over [a, m], down to the bottom.
+    block_on(db.put(b"a", b"0")).unwrap();
+    block_on(db.put(b"m", b"0")).unwrap();
+    block_on(db.flush()).unwrap();
+    db.request_compaction(0).unwrap();
+    settle!(db, c);
+    // Node 1's table over [c], down beside it.
+    block_on(db.put(b"c", b"1")).unwrap();
+    block_on(db.flush()).unwrap();
+    stamp_newest!(db, 1, 5);
+    db.request_compaction(0).unwrap();
+    settle!(db, c);
+    db.check_invariants().unwrap();
+    // Compaction rewrote the legacy table: find it below level 0.
+    let (level, legacy) = (1..8)
+        .find_map(|l| {
+            db.level_tables(l)?
+                .iter()
+                .find(|t| t.node_id == 0)
+                .map(|t| (l, t.id))
+        })
+        .expect("the legacy table sits below level 0");
+    assert!(
+        db.level_tables(level)
+            .unwrap()
+            .iter()
+            .any(|t| t.node_id == 1),
+        "node 1's table overlaps it at level {level}"
+    );
+    assert_eq!(
+        block_on(db.stamp_table(legacy, 1, 3)),
+        Err(Error::StampConflict { id: legacy })
+    );
+    db.check_invariants().unwrap();
+    // Another node may claim it: its tables there do not overlap it.
+    assert_eq!(block_on(db.stamp_table(legacy, 2, 3)), Ok(true));
+    db.check_invariants().unwrap();
+}
