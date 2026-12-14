@@ -1224,7 +1224,8 @@ impl<
     /// - L0: its oldest tables of the node, as many as `budget` free slots
     ///   allow and at most `limit`; only the oldest for a tight job.
     /// - The bottom level (a manual rewrite): the first due table in key
-    ///   order, plus the small same-node tables on both sides of it.
+    ///   order, plus the small same-node tables on both sides of it, up
+    ///   to `CURSORS` in all (a rewrite reads no target).
     /// - Another level: the one table whose range overlaps the fewest
     ///   target tables (ties to the lowest key), the cheapest to push
     ///   down.
@@ -1283,11 +1284,14 @@ impl<
             let due = mine.clone().position(eligible)?;
             let n = mine.clone().count();
             let joins = |i: usize| mine.clone().nth(i).is_some_and(|t| self.is_small(t));
+            // A rewrite has no level below: every cursor reads a source
+            // (issue #108; with two cursors, keeping one back for a
+            // target would rewrite each table alone and never merge two).
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo + 1 < CURSORS && joins(lo - 1) {
+            while lo > 0 && hi - lo < CURSORS && joins(lo - 1) {
                 lo -= 1;
             }
-            while hi < n && hi - lo + 1 < CURSORS && joins(hi) {
+            while hi < n && hi - lo < CURSORS && joins(hi) {
                 hi += 1;
             }
             for t in mine.skip(lo).take(hi - lo) {
