@@ -506,3 +506,76 @@ fn a_claim_that_would_overlap_the_nodes_tables_is_refused() {
     assert_eq!(block_on(db.stamp_table(legacy, 2, 3)), Ok(true));
     db.check_invariants().unwrap();
 }
+
+mod two_levels {
+    use super::*;
+
+    horton::db_types! {
+        block: 512, key_max: 24, val_max: 64, levels: 2;
+        pub type Db = S;
+        pub type Compaction = C;
+    }
+
+    pub type Store = Box<S<MemDevice<512>>>;
+
+    pub fn open() -> Store {
+        let blocks = S::<MemDevice<512>>::MIN_DEVICE_BLOCKS * 2;
+        let mut db = Box::new(S::new(
+            MemDevice::<512>::new(),
+            Config::whole_device(blocks),
+        ));
+        block_on(db.open()).expect("open");
+        db
+    }
+}
+
+/// Claiming a legacy table changes its node under any job in flight:
+/// a job that left it out as foreign would then commit an output of the
+/// claiming node over it (Codex review on PR 123). A claim aborts the
+/// jobs in flight, as an ingest does; what they committed stays.
+#[test]
+fn a_claim_aborts_the_jobs_in_flight() {
+    use two_levels::*;
+    let mut db = open();
+    let mut c = Box::new(C::new());
+    let key = |i: u32| format!("key{i:05}").into_bytes();
+    // A legacy table at the bottom over the even keys.
+    for i in (0..40).step_by(2) {
+        block_on(db.put(&key(i), &[b'0'; 64])).unwrap();
+    }
+    block_on(db.flush()).unwrap();
+    db.request_compaction(0).unwrap();
+    settle!(db, c);
+    let legacy = db.level_tables(1).unwrap()[0].id;
+    // Node 1's odd keys, merging down beside it.
+    for i in (1..40).step_by(2) {
+        block_on(db.put(&key(i), &[b'1'; 64])).unwrap();
+    }
+    block_on(db.flush()).unwrap();
+    stamp_newest!(db, 1, 5);
+    db.request_compaction(0).unwrap();
+    assert_eq!(
+        block_on(db.compact_step(&mut *c)),
+        Ok(horton::Progress::More),
+        "the job is still writing"
+    );
+    // The legacy table does not overlap node 1's committed tables yet.
+    assert_eq!(block_on(db.stamp_table(legacy, 1, 3)), Ok(true));
+    db.check_invariants().unwrap();
+    while db.compaction_pending() {
+        block_on(db.compact_step(&mut *c)).unwrap();
+        db.check_invariants().unwrap();
+    }
+    db.request_compaction(0).unwrap();
+    settle!(db, c);
+    db.check_invariants().unwrap();
+    let mut buf = [0u8; 64];
+    for i in 0..40 {
+        let n = block_on(db.get(&key(i), &mut buf)).unwrap().unwrap();
+        assert_eq!(
+            buf[..n],
+            [if i % 2 == 0 { b'0' } else { b'1' }; 64],
+            "key {i}"
+        );
+    }
+}

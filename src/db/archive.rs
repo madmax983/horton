@@ -398,7 +398,9 @@ impl<
     /// hands and a set wall never moves.
     ///
     /// The stamp is a position-preserving manifest edit (one atomic
-    /// manifest write): the table keeps its level and slot. Returns
+    /// manifest write): the table keeps its level and slot. A claim of a
+    /// legacy table aborts any compaction job in flight (what it
+    /// committed stays; the next step selects afresh). Returns
     /// `Ok(true)` when stamped, `Ok(false)` when the table id is not
     /// attached (already archived, compacted away, or never existed —
     /// idempotent, safe to retry), and `Ok(true)` without a write when
@@ -445,6 +447,14 @@ impl<
             .stage_stamp::<D::Error>(&mut edit, table_id, node_id, seal_wall)?
         {
             return Ok(false);
+        }
+        // A claim moves the table to another node under any job in
+        // flight: one that left it out as foreign would commit an output
+        // of that node over it, and one that took it in would stamp the
+        // claimed data with its old node. Those jobs restart from
+        // scratch, as after an ingest; what they committed stays.
+        if legacy_claim {
+            self.abort_job();
         }
         self.commit_manifest(&edit).await?;
         Ok(true)

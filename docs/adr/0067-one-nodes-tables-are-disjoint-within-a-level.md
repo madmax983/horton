@@ -113,7 +113,8 @@ case.
   table overlap the claiming node's tables in its level, or sit out of
   key order among them. Under global disjointness that could not
   happen. Claims at level 0, where a sweeper stamps fresh flushes, are
-  unaffected.
+  unaffected. A claim also aborts any compaction job in flight, as an
+  ingest does: the job chose its targets by the table's old node.
 - No format change. A store with overlapping nodes' tables opens and
   reads the same in 0.22; 0.22's compaction vetoes those jobs as before.
 
