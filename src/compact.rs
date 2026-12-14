@@ -643,7 +643,7 @@ impl<
     /// [`abandon`](Self::abandon). A slot another job reserved but has
     /// not committed is not in the manifest, so the contract above still
     /// stands; this check turns the common way of breaking it from lost
-    /// data into lost work (ADR-0060).
+    /// data into lost work (ADR-0066).
     ///
     /// # Errors
     ///
@@ -664,7 +664,7 @@ impl<
             // The job is not the one this manifest's `Db` holds (it was
             // reopened, or another scratch's job took the slot): the
             // quantum would write over a live table. Give it up instead
-            // of touching the device (issue #111, ADR-0060).
+            // of touching the device (issue #111, ADR-0066).
             self.state = State::Failed;
             return Ok(Detached::NeedsDb);
         }

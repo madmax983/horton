@@ -71,7 +71,7 @@ history keeps it); its §9 milestone log now lives in
 | [0057](0057-ci-jobs-in-xtask.md) | Every CI job is `cargo xtask <job>` (a separate `xtask/` workspace on smop); workflows only install toolchains and call it; `xtensa-check.sh` and the ground station's `build.sh` become `cargo xtask xtensa-check` / `wasm-build` |
 | [0058](0058-deterministic-simulation-testing.md) | Deterministic simulation testing (`tests/dst.rs`): a seed fixes shape, medium, faults, workload and the interleaving of writer ops, detached reads and merges, checked against the model; `cargo xtask dst` soaks fresh seeds nightly. It found that a manifest commit failing with a device error may land: the next write now commits the manifest in RAM over it first; format unchanged |
 | [0059](0059-nightly-dst-files-issues.md) | `cargo xtask dst --file-issues` (nightly): every seed runs, each failing seed's report becomes a GitHub issue (label `dst`) with seed, replay, plan, failure and trace; failures group by signature (first panic line, numbers as `#`), an open issue naming the seed or signature gets a comment instead; at most three new issues a run; the job stays red |
-| [0060](0060-detached-quanta-check-the-manifest.md) | A detached merge quantum checks its job against the manifest it is given: if a live input is gone or a live table holds a block of its output, it writes nothing, returns `NeedsDb` and gives the job up (a reopened `Db` costs work, not data) |
+| [0066](0066-detached-quanta-check-the-manifest.md) | A detached merge quantum checks its job against the manifest it is given: if a live input is gone or a live table holds a block of its output, it writes nothing, returns `NeedsDb` and gives the job up (a reopened `Db` costs work, not data) |
 
 ## Adding a record
 

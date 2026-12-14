@@ -1,4 +1,4 @@
-# ADR-0060: A detached merge quantum checks its job against the manifest
+# ADR-0066: A detached merge quantum checks its job against the manifest
 
 Status: Accepted (2026-12-14)
 
