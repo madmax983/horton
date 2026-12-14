@@ -1178,7 +1178,8 @@ impl<
     /// - L0: its oldest tables of the node, as many as `budget` free slots
     ///   allow and at most `limit`; only the oldest for a tight job.
     /// - The bottom level (a manual rewrite): the first due table in key
-    ///   order, plus the small same-node tables on both sides of it.
+    ///   order, plus the small same-node tables on both sides of it, up
+    ///   to `CURSORS` in all (a rewrite reads no target).
     /// - Another level: the one table whose range overlaps the fewest
     ///   target tables (ties to the lowest key), the cheapest to push
     ///   down.
@@ -1233,11 +1234,14 @@ impl<
         } else if src == LEVELS - 1 {
             let due = src_tables.iter().position(eligible)?;
             let joins = |t: &TableRef<KEY_MAX>| t.node_id == node && self.is_small(t);
+            // A rewrite has no level below: every cursor reads a source
+            // (issue #108; with two cursors, keeping one back for a
+            // target would rewrite each table alone and never merge two).
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo + 1 < CURSORS && joins(&src_tables[lo - 1]) {
+            while lo > 0 && hi - lo < CURSORS && joins(&src_tables[lo - 1]) {
                 lo -= 1;
             }
-            while hi < src_tables.len() && hi - lo + 1 < CURSORS && joins(&src_tables[hi]) {
+            while hi < src_tables.len() && hi - lo < CURSORS && joins(&src_tables[hi]) {
                 hi += 1;
             }
             for t in &src_tables[lo..hi] {
