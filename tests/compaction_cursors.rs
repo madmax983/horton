@@ -1,7 +1,7 @@
 //! ADR-0055: a `Compaction` holds `CURSORS` merge cursors (2 to
 //! `COMPACTION_KMAX`). Fewer cursors change only how many small
-//! bottom-level tables one consolidation job merges; every read answers
-//! the same.
+//! bottom-level tables one consolidation job merges (at most `CURSORS`,
+//! ADR-0062); every read answers the same.
 
 mod common;
 
@@ -121,8 +121,8 @@ fn run<const CURSORS: usize>() -> (usize, Vec<Option<Vec<u8>>>) {
     (most, got)
 }
 
-/// Four cursors cap a consolidation at three small tables, where eight
-/// let it take more; the store answers the same either way.
+/// Two cursors cap a consolidation at two small tables, where eight let
+/// it take more; the store answers the same either way.
 #[test]
 fn fewer_cursors_cap_consolidation_and_keep_every_answer() {
     let (most8, got8) = run::<COMPACTION_KMAX>();
@@ -136,7 +136,7 @@ fn fewer_cursors_cap_consolidation_and_keep_every_answer() {
         most8 > 1,
         "setup: 8 cursors merged at most {most8} tables at once"
     );
-    assert_eq!(most2, 1, "2 cursors: a job read {most2} tables");
+    assert_eq!(most2, 2, "2 cursors: a job read {most2} tables");
 }
 
 /// The alias `db_types!` builds names the cursor count, and fewer
@@ -152,5 +152,101 @@ fn compaction_cursors_sets_the_alias_and_its_size() {
     assert!(
         eight - three > 6 * 4096,
         "8 cursors {eight}, 2 cursors {three}"
+    );
+}
+
+/// Puts `id` with `ttl`, flushing on a full memtable. On `RegionFull` it
+/// runs the README's loop (`request_compaction(0)`, compact while
+/// pending) once, then gives up with `Err`.
+fn put_or_full<const CURSORS: usize>(
+    db: &mut SmallDb<MemDevice<4096>>,
+    c: &mut Compaction<4096, 16, 32, 32, CURSORS>,
+    id: u64,
+    ttl: u64,
+) -> Result<(), ()> {
+    while block_on(db.put_with_ttl(&key(id), b"value", ttl)).is_err() {
+        let mut asked = false;
+        loop {
+            match block_on(db.flush()) {
+                Ok(()) => break,
+                Err(Error::NeedsCompaction) => {}
+                Err(Error::RegionFull) if !asked => {
+                    db.request_compaction(0).unwrap();
+                    asked = true;
+                }
+                Err(_) => return Err(()),
+            }
+            while db.compaction_pending() {
+                let _ = block_on(db.compact_step(c));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Logs time-series keys of which nine in ten expire, purges them as the
+/// README shows, then appends new keys until `RegionFull`. Returns the
+/// bottom level's entries per table after the purge and the puts that
+/// fit afterwards.
+fn purge_then_fill<const CURSORS: usize>() -> (Vec<u32>, u64) {
+    let blocks = SmallDb::<MemDevice<4096>>::MIN_DEVICE_BLOCKS * 3;
+    let mut db = Box::new(SmallDb::new(
+        MemDevice::<4096>::new(),
+        Config::whole_device(blocks),
+    ));
+    block_on(db.open()).unwrap();
+    let mut c = Box::new(Compaction::<4096, 16, 32, 32, CURSORS>::new());
+    for id in 0..1_500 {
+        let ttl = if id % 10 == 0 { 0 } else { 10 };
+        put_or_full(&mut db, &mut c, id, ttl).unwrap();
+    }
+    while let Err(e) = block_on(db.flush()) {
+        assert_eq!(e, Error::NeedsCompaction);
+        while db.compaction_pending() {
+            block_on(db.compact_step(&mut *c)).unwrap();
+        }
+    }
+    c.purge_before = 100;
+    db.request_compaction(0).unwrap();
+    while db.compaction_pending() {
+        block_on(db.compact_step(&mut *c)).unwrap();
+    }
+    let bottom = db
+        .level_tables(BOTTOM)
+        .unwrap()
+        .iter()
+        .map(|t| t.entry_count)
+        .collect();
+    let mut more = 0;
+    while more < 100_000 && put_or_full(&mut db, &mut c, 1_000_000 + more, 0).is_ok() {
+        more += 1;
+    }
+    db.check_invariants().unwrap();
+    (bottom, more)
+}
+
+/// Issue #108: with two cursors a bottom rewrite has no level below to
+/// read, so it uses both for sources. The purged small bottom tables
+/// merge as they do with eight, and the store holds as much afterwards.
+#[test]
+fn two_cursors_consolidate_the_bottom_and_hold_as_much_as_eight() {
+    let (bottom8, more8) = purge_then_fill::<COMPACTION_KMAX>();
+    let (bottom2, more2) = purge_then_fill::<2>();
+    let (bottom3, more3) = purge_then_fill::<3>();
+    println!("8 cursors: bottom {bottom8:?}, then {more8} puts");
+    println!("3 cursors: bottom {bottom3:?}, then {more3} puts");
+    println!("2 cursors: bottom {bottom2:?}, then {more2} puts");
+    assert_eq!(
+        bottom2.len(),
+        bottom8.len(),
+        "2 cursors left {bottom2:?}, 8 left {bottom8:?}"
+    );
+    assert!(
+        more2 * 10 >= more8 * 9,
+        "2 cursors took {more2} puts, 8 took {more8}"
+    );
+    assert!(
+        more3 * 10 >= more8 * 9,
+        "3 cursors took {more3} puts, 8 took {more8}"
     );
 }

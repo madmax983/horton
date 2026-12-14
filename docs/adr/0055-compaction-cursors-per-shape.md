@@ -1,6 +1,6 @@
 # ADR-0055: A `Compaction` holds as many merge cursors as its shape needs
 
-Status: Accepted (2026-12-10)
+Status: Accepted (2026-12-10); the bottom-rewrite cap is amended by ADR-0062
 
 ## Context
 
