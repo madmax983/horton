@@ -1326,7 +1326,13 @@ fn f20_scans_cover_a_level_holding_more_than_tables_per_level() {
                 Ok(_) => break,
                 Err(Error::TableFull | Error::ArenaFull | Error::WalFull) => {
                     match block_on(db.flush()) {
-                        Ok(()) | Err(Error::NeedsCompaction) => {}
+                        Ok(()) => {}
+                        Err(Error::NeedsCompaction) => {
+                            assert!(db.compaction_pending(), "flush wedged at tick {ticks}");
+                            while db.compaction_pending() {
+                                block_on(db.compact_step(&mut c)).unwrap();
+                            }
+                        }
                         Err(e) => panic!("flush at tick {ticks}: {e:?}"),
                     }
                 }

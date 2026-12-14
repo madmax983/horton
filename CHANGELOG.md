@@ -13,6 +13,15 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A shape whose table slot held a flush but not a compaction output**
+  (the ESP32-S3 profile from its old minimum of 93 blocks up to 110, or
+  any 4 KiB shape with a small memtable) wedged on the first level-0
+  job that held a range tombstone: `compact_step` failed
+  `TableTooLarge` on every step and `flush` answered `NeedsCompaction`
+  forever. `MIN_SLOT_BLOCKS` now also covers compaction's floor, so
+  `MIN_DEVICE_BLOCKS` rises for those shapes; a device below the new
+  minimum gets `BadConfig` at `open()`, and layouts at or above it are
+  unchanged (issue #107, ADR-0060).
 - **A manifest commit that fails with a device error but lands** (a
   write that reports EIO after reaching the medium, a NOR program that
   fails after its last byte, a device flush that lands part of its

@@ -78,7 +78,11 @@ fn key(id: u64) -> Vec<u8> {
 /// store's answer for every key.
 fn run<const CURSORS: usize>() -> (usize, Vec<Option<Vec<u8>>>) {
     const KEYS: u64 = 1_500;
-    let blocks = SmallDb::<MemDevice<4096>>::MIN_DEVICE_BLOCKS * 3;
+    // 15-block slots: a full table fills about a third of one, so the
+    // purged bottom tables come out small and side by side. (Three times
+    // the minimum until ADR-0060 raised it for this shape.)
+    let blocks: u64 = 141;
+    assert!(blocks >= SmallDb::<MemDevice<4096>>::MIN_DEVICE_BLOCKS);
     let mut db = Box::new(SmallDb::new(
         MemDevice::<4096>::new(),
         Config::whole_device(blocks),
