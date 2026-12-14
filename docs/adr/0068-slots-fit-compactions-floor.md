@@ -1,4 +1,4 @@
-# ADR-0060: A slot holds compaction's floor, not only a flush
+# ADR-0068: A slot holds compaction's floor, not only a flush
 
 Status: Accepted (2026-12-14)
 

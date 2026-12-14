@@ -635,7 +635,7 @@ impl<
     /// write path could wedge on a flush that never fits; and so must
     /// compaction's floor ([`Self::COMPACT_FLOOR_BLOCKS`]), or the flush
     /// would fit and the job that `NeedsCompaction` asks for never could
-    /// (issue #107, ADR-0060).
+    /// (issue #107, ADR-0068).
     const MIN_SLOT_BLOCKS: u64 = {
         let flush = sstable::max_flush_blocks::<BLOCK>(CAP, ARENA, KEY_MAX, VAL_MAX, BLOOM_BYTES);
         if flush > Self::COMPACT_FLOOR_BLOCKS {
@@ -651,7 +651,7 @@ impl<
     /// (`key_run_blocks(0)`), and one block of range tombstones reaching
     /// into it. `compact_start` refuses a slot below this with
     /// `TableTooLarge`, so a smaller slot wedges the first job that holds a
-    /// range tombstone (ADR-0060).
+    /// range tombstone (ADR-0068).
     const COMPACT_FLOOR_BLOCKS: u64 = sstable::BloomShape::full(BLOOM_BYTES, BLOCK).blocks as u64
         + 2
         + crate::compact::Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(0)

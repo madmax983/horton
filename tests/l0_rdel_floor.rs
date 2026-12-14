@@ -1,4 +1,4 @@
-//! A slot too small for compaction's own floor (issue #107, ADR-0060).
+//! A slot too small for compaction's own floor (issue #107, ADR-0068).
 //!
 //! `MIN_SLOT_BLOCKS` sized a slot for one flush. A compaction output also
 //! needs its full-length bloom, index and footer, one key's worst case,

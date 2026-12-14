@@ -21,7 +21,7 @@ misread (SPEC §4.5).
   forever. `MIN_SLOT_BLOCKS` now also covers compaction's floor, so
   `MIN_DEVICE_BLOCKS` rises for those shapes; a device below the new
   minimum gets `BadConfig` at `open()`, and layouts at or above it are
-  unchanged (issue #107, ADR-0060).
+  unchanged (issue #107, ADR-0068).
 - **A manifest commit that fails with a device error but lands** (a
   write that reports EIO after reaching the medium, a NOR program that
   fails after its last byte, a device flush that lands part of its
