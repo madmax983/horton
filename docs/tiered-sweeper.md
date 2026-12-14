@@ -42,7 +42,7 @@ to `horton-pg-sink`, not code inside horton. Rationale:
     network-backed one. The copy gets a fresh table id of the receiving
     database's own (`Ingested::id`), so tables from several primaries,
     which all number from 0, never collide (decided 2026-12-14, Mark;
-    ADR-0065). A descriptor matching a live table in every field but
+    ADR-0067). A descriptor matching a live table in every field but
     the id is a retry and attaches nothing. Needs L0 room
     (`NeedsCompaction` when full).
 - `horton-pg-sink` is the reference cold path to Postgres (watermarked
@@ -184,7 +184,7 @@ identically inside the read path.
   `node_id` (L0 tries node groups oldest-first). Outputs inherit
   `(job_node, max input/target seal_wall)` — grouping-independent.
   ~~A foreign target table overlapping the job's range vetoes the job~~:
-  revised 2026-12-14 (ADR-0065, issue #102). The veto never cleared at
+  revised 2026-12-14 (ADR-0067, issue #102). The veto never cleared at
   the bottom level, so two nodes writing interleaved keys (timestamps,
   UUIDs: the conflict-free home turf) left one table per alternation
   and wedged the store with `RegionFull` at 14 keys. Now a level keeps
@@ -220,7 +220,7 @@ identically inside the read path.
   node 3's tombstone merges with a node-3 table sealed at 1060, the
   tombstone carries 1060 and `get(k)` reads `None`. Keys that no two
   nodes write (the conflict-free path) are never affected. The exact
-  fix is a per-entry origin in the table format; not taken (ADR-0065).
+  fix is a per-entry origin in the table format; not taken (ADR-0067).
 
 ## 8. Tiered reads
 

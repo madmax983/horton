@@ -14,7 +14,7 @@ misread (SPEC §4.5).
 ### Fixed
 
 - **Two or more nodes' stamped tables no longer wedge a store**
-  (issue #102, Snag #103, ADR-0065). Compaction jobs are pure-node, and
+  (issue #102, Snag #103, ADR-0067). Compaction jobs are pure-node, and
   a foreign table overlapping a job's range vetoed it; at the bottom
   level the veto never cleared, so nodes writing interleaved keys left
   one table per alternation and the store answered `RegionFull` for
@@ -38,7 +38,7 @@ misread (SPEC §4.5).
 ### Changed
 
 - **`ingest_table` gives each table a fresh local id** and returns
-  `Ingested { id, attached }` instead of `bool` (Snag #103, ADR-0065).
+  `Ingested { id, attached }` instead of `bool` (Snag #103, ADR-0067).
   Two primaries both number their first table 0, so a replica's second
   ingest was refused with `IngestConflict { id: 0 }`. A retry is now
   recognised by the descriptor's other fields and origin, not its id.

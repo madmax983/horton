@@ -29,7 +29,7 @@ impl<
     ///   alone (tight, or serving a request) does.
     /// - In levels 1 and deeper, the tables of one node hold pairwise
     ///   disjoint key ranges, in key order. Tables of different nodes may
-    ///   overlap (ADR-0065).
+    ///   overlap (ADR-0067).
     /// - Each table is well-formed (room for bloom, index, and footer after
     ///   its sections; no more bloom blocks than `BLOOM_BYTES` fills;
     ///   `min_seq <= max_seq`), and the sequence counter
@@ -75,7 +75,7 @@ impl<
                 if li >= 1 {
                     // One node's tables: disjoint, and in key order (what
                     // job selection and `insert_position` rely on). Other
-                    // nodes' tables may overlap them (ADR-0065).
+                    // nodes' tables may overlap them (ADR-0067).
                     for u in tables[i + 1..].iter().filter(|u| u.node_id == t.node_id) {
                         if ranges_overlap(t.first_key, t.last_key, u.first_key, u.last_key) {
                             return Err(

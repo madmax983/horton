@@ -1,4 +1,4 @@
-# ADR-0065: Only one node's tables are disjoint within a level; ingest gives tables local ids
+# ADR-0067: Only one node's tables are disjoint within a level; ingest gives tables local ids
 
 Status: Accepted (2026-12-14)
 

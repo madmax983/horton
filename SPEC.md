@@ -319,7 +319,7 @@ shared by the levels. L0 holds at most `TABLES` refs, oldest first;
 in a deeper level the tables of one origin node are disjoint and in key
 order, in any share of the pool. Tables of different nodes (replica
 merging, §4.9) may overlap there; reads rank every covering table by
-version, so placement never changes an answer (ADR-0065).
+version, so placement never changes an answer (ADR-0067).
 
 Storage (format `hrtman11`, ADR-0011): two or more **copies**
 (`ManifestLayout::pair` or `ManifestLayout::ring`), each
@@ -397,7 +397,7 @@ an open request has work.
   rewritten with their small neighbours. Jobs are pure-node: a job's
   sources, targets and neighbours share one origin node, and its
   targets are that node's tables its range overlaps; other nodes'
-  tables there stay where they are (ADR-0065).
+  tables there stay where they are (ADR-0067).
 - **The last free slot** (ADR-0052): no commit leaves the region without
   a free slot unless the job has not grown it. A regular job's commit
   that would is dropped and the job ends; what it committed stays.
@@ -539,7 +539,7 @@ copies a sealed table in, verifies and relocates it, and grafts it at
 L0 (ADR-0005) under a fresh id of the receiving database's own: tables
 from several primaries collide on their ids. A live table matching
 every descriptor field but the id is a retry, and nothing is attached
-(ADR-0065). The sequence counter resumes above the table.
+(ADR-0067). The sequence counter resumes above the table.
 
 ## 5. Public API
 

@@ -634,7 +634,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// Live table refs of level `idx`, or `None` when `idx` is out of
     /// range. Level 0 holds overlapping flush output, oldest first; in a
     /// deeper level the tables of one node are disjoint and in key order,
-    /// and tables of different nodes may overlap (ADR-0065).
+    /// and tables of different nodes may overlap (ADR-0067).
     #[must_use]
     pub fn level(&self, idx: usize) -> Option<&[TableRef<KEY_MAX>]> {
         if idx >= LEVELS {
@@ -649,7 +649,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// node's neighbours (so always in key order among them). The caller keeps
     /// the key ranges of one node's tables in a deeper level disjoint
     /// (compaction's job selection does); other nodes' tables may
-    /// overlap them (ADR-0065).
+    /// overlap them (ADR-0067).
     ///
     /// # Errors
     ///
@@ -1498,7 +1498,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
 /// in order: before the first table whose first key is at or above
 /// `new`'s, searched only between `new`'s neighbours of its own node —
 /// after the last of its node's tables that starts below it, and no
-/// later than the first that does not (ADR-0065).
+/// later than the first that does not (ADR-0067).
 ///
 /// A node's tables in a level are disjoint, so they stay in key order
 /// whatever the other nodes' tables do. Those may overlap them, and a

@@ -1,5 +1,5 @@
 //! Multi-node stores: a level may hold other nodes' tables that
-//! interleave with a node's own (ADR-0065, issue #102, Snag #103).
+//! interleave with a node's own (ADR-0067, issue #102, Snag #103).
 //!
 //! Compaction jobs stay pure-node, so a store holding tables stamped by
 //! several nodes used to need one slot per alternation of nodes across

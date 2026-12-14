@@ -785,7 +785,7 @@ impl<
 
     /// The tables of `node` in a level, in key order. Below level 0 they
     /// are disjoint; other nodes' tables may sit among and over them
-    /// (ADR-0065).
+    /// (ADR-0067).
     fn of_node(
         tables: &[TableRef<KEY_MAX>],
         node: u32,
@@ -1011,7 +1011,7 @@ impl<
     /// a deeper level tries its cheapest table's node. A job's targets
     /// are its node's tables that overlap its range; other nodes' tables
     /// there are left in place, over or under the job's outputs. Only one
-    /// node's tables must stay disjoint within a level (ADR-0065): reads
+    /// node's tables must stay disjoint within a level (ADR-0067): reads
     /// rank every covering table by version, so the overlap costs a read
     /// a table probe, and a node's tables keep merging however the nodes
     /// interleave (issue #102).
@@ -1111,7 +1111,7 @@ impl<
             }
             // The targets are the node's own tables the range overlaps.
             // Other nodes' tables there stay where they are: a level may
-            // hold them over the node's own (ADR-0065), and reads rank
+            // hold them over the node's own (ADR-0067), and reads rank
             // every covering table by version, not by level.
             let (mut a, mut b) = Self::overlap_run(tgt_tables, node, first, last);
             // A target another job holds: `pick_sources` chose sources whose
@@ -1150,7 +1150,7 @@ impl<
             // into full ones instead of each holding a slot forever. The
             // neighbour is the node's next table in key order, so the
             // widened range swallows no other table of the node; other
-            // nodes' tables it spans stay put (ADR-0065), and the job stays
+            // nodes' tables it spans stay put (ADR-0067), and the job stays
             // pure-node.
             //
             // A neighbour below the run never joins a tight job. A tight
@@ -1268,7 +1268,7 @@ impl<
             }
         } else if src == LEVELS - 1 {
             // Positions among the node's tables: its small neighbours in
-            // key order join, across other nodes' tables (ADR-0065).
+            // key order join, across other nodes' tables (ADR-0067).
             let mine = Self::of_node(src_tables, node);
             let due = mine.clone().position(eligible)?;
             let n = mine.clone().count();

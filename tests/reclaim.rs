@@ -445,7 +445,7 @@ fn read2(db: &TwoLevelDb, k: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A foreign table below does not stop the job of a due table (it used
-/// to veto it; ADR-0065, issue #102): the request takes the level-0
+/// to veto it; ADR-0067, issue #102): the request takes the level-0
 /// table down beside the foreign one, rewrites the bottom, and ends.
 /// Reads do not change: they rank the two nodes' tables by version.
 #[test]

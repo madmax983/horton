@@ -36,7 +36,7 @@
 //!    slot accounting it keeps: after each commit, the free slots are at
 //!    least their start value. As a result, the next output always has a
 //!    slot.
-//! 5. **One node's tables are disjoint within a level** (ADR-0065).
+//! 5. **One node's tables are disjoint within a level** (ADR-0067).
 //!    Below level 0, the tables of one origin node never overlap and sit
 //!    in key order; tables of different nodes may overlap.
 //!    [`model_level_ok`] is the invariant and [`model_insert_position`]
@@ -437,7 +437,7 @@ pub struct LevelTable<'a> {
     pub last: &'a [u8],
 }
 
-/// The per-node level invariant (ADR-0065).
+/// The per-node level invariant (ADR-0067).
 ///
 /// For every pair of tables of one node, in level order, the earlier
 /// ends below the later's start: disjoint and in key order at once.

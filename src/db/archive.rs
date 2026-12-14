@@ -38,7 +38,7 @@ pub struct SealedTable<const KEY_MAX: usize> {
     /// The table's id where it was sealed. Ingest records the copy under
     /// an id of the receiving database's own (see [`Ingested::id`]): two
     /// primaries number their tables independently, so their ids
-    /// collide (ADR-0065, Snag #103). Retries are recognised by the rest
+    /// collide (ADR-0067, Snag #103). Retries are recognised by the rest
     /// of the descriptor.
     pub id: u32,
     /// Total blocks: data blocks + rdel blocks + bloom blocks + index +
@@ -186,7 +186,7 @@ impl<
     /// The copy gets a fresh id of this database's own, whatever
     /// [`SealedTable::id`] says: tables shipped from several primaries
     /// collide on their ids, and only the receiving database sees them
-    /// all (ADR-0065). Returns [`Ingested`] with that id and
+    /// all (ADR-0067). Returns [`Ingested`] with that id and
     /// `attached: true`, or, when a live table already matches every
     /// descriptor field but the id (an idempotent retry), with its id and
     /// `attached: false`. A retry after the attached copy was compacted
