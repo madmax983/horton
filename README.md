@@ -118,8 +118,10 @@ What to design around:
   the [kvstore](#host-key-value-store) does, or uses the `multiwriter`
   feature.
 - **At most 64 tables** (`levels × tables_per_level`), and a table's
-  index is one block, so the block size bounds a table. A fuller store
-  gets `RegionFull`: delete, archive or grow the region.
+  index is one block, so the block size and the key length bound a
+  table. A fuller store gets `RegionFull`: delete, archive or grow the
+  region, up to `MAX_USEFUL_DEVICE_BLOCKS` (see [Flash](#flash)). Past
+  that, a bigger region holds no more.
 - **Keys and values have compile-time maximums.**
 - **At most eight live snapshots.**
 - **A batch, or one `write_group` call, is at most 16 WAL blocks**
@@ -329,6 +331,16 @@ depends only on `n`, `block`, `key_max`, `levels`, `tables_per_level`
 and the number of manifest copies, so a reopen with the same values finds
 the data where it left it. Changing the memtable sizes moves nothing.
 
+A bigger device stops helping at `MyDb::<D>::MAX_USEFUL_DEVICE_BLOCKS`.
+A table's one index block names each data block by its first key, so a
+table holds at most about `(block - 4) / (18 + key length)` data blocks
+however large its slot. Past that size the slots still grow, but only
+range tombstones and the WAL use the extra blocks. For the quick start
+that is 3988 blocks at one-byte keys; `MyDb::<D>::useful_device_blocks(k)`
+gives the ceiling when every key is at least `k` bytes long (989 blocks
+for 64-byte keys). A store that fills up past it needs fewer live keys,
+more tables (`tables_per_level`, `levels`) or larger blocks.
+
 To share the device with other data, `Config::new(wal_start, wal_end,
 tbl_start, tbl_end, manifest_a, manifest_b)` places each region by hand,
 with half-open ranges. See [`SPEC.md`](SPEC.md) §7.
@@ -401,7 +413,7 @@ real-time deadlines around a write that triggers a flush.
 | `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
-| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region. Reads keep working |
+| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
@@ -442,7 +454,9 @@ while db.compaction_pending() {
 ```
 
 `RegionFull` from this loop means the rest is live data: delete, archive,
-or give it a bigger region.
+or give it a bigger region. Once the device is at
+`MAX_USEFUL_DEVICE_BLOCKS` (or `useful_device_blocks` for your shortest
+key), a bigger region does not help: add tables or use larger blocks.
 
 ### Format changes
 
