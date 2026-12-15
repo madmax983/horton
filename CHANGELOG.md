@@ -23,6 +23,13 @@ misread (SPEC §4.5).
   path or on an open after a clean shutdown (ADR-0061,
   `tests/read_glitch_at_open.rs`). Format unchanged.
 
+- **A detached merge quantum on a stale scratch** (its `Db` reopened,
+  or another job committed into its slot, both outside the documented
+  contract) no longer writes over a live table. `merge_detached` checks
+  its job against the manifest it is given and, if an input is gone or
+  a live table holds a block of its output, writes nothing, returns
+  `NeedsDb` and gives the job up (issue #111, ADR-0066). Format
+  unchanged.
 - **Two or more nodes' stamped tables no longer wedge a store**
   (issue #102, Snag #103, ADR-0067). Compaction jobs are pure-node, and
   a foreign table overlapping a job's range vetoed it; at the bottom
