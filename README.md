@@ -453,6 +453,22 @@ while db.compaction_pending() {
 }
 ```
 
+If you step two lanes with `compact_step_in`, each job applies its own
+lane's scratch's `purge_before`, so set the cutoff on every lane's
+scratch before the request. A lane whose scratch has `purge_before = 0`
+moves expired values down a level instead of dropping them, and the
+loop gives back much less:
+
+```rust,ignore
+first.purge_before = now;
+second.purge_before = now;
+db.request_compaction(0)?;
+while db.compaction_pending() {
+    db.compact_step_in(Lane::First, &mut first).await?;
+    db.compact_step_in(Lane::Second, &mut second).await?;
+}
+```
+
 `RegionFull` from this loop means the rest is live data: delete, archive,
 or give it a bigger region. Once the device is at
 `MAX_USEFUL_DEVICE_BLOCKS` (or `useful_device_blocks` for your shortest

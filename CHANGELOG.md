@@ -61,6 +61,15 @@ misread (SPEC §4.5).
   recognised by the descriptor's other fields and origin, not its id.
   `Error::IngestConflict` is gone.
 
+- **The TTL purge remedy names every lane's scratch** (Snag #114,
+  ADR-0065). Each compaction job applies its own scratch's
+  `purge_before`, so a host stepping two lanes must set the cutoff on
+  both scratches; set on one, the other lane's jobs move expired values
+  down a level and the remedy frees much less. The README gains a
+  two-lane form of the remedy, and `compact_step_in`,
+  `request_compaction`, `Compaction::purge_before` and
+  `Error::RegionFull` say so. Docs and a test only.
+
 ### Added
 
 - **Crash tests over compressed blocks** (`tests/crash_compressed.rs`,
