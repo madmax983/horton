@@ -13,6 +13,16 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A read glitch during `open` no longer loses acknowledged writes**
+  (issue #112). Recovery took a WAL block or manifest copy that failed
+  its CRC once (a bit flipped on the bus) for a torn write: it stopped
+  the log there, or fell back to the older manifest, and `open`
+  returned `Ok` without the writes after it. Recovery now reads a block
+  that fails its check again, up to `RECOVERY_READS` (3) reads, before
+  it believes it; a torn block fails every read. No cost on the write
+  path or on an open after a clean shutdown (ADR-0061,
+  `tests/read_glitch_at_open.rs`). Format unchanged.
+
 - **Two or more nodes' stamped tables no longer wedge a store**
   (issue #102, Snag #103, ADR-0067). Compaction jobs are pure-node, and
   a foreign table overlapping a job's range vetoed it; at the bottom

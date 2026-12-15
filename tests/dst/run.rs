@@ -430,16 +430,10 @@ impl<D: SimDevice + 'static> Sim<D> {
                 D::open(&self.world),
                 config().with_compression_from_level(self.plan.compress_from),
             ));
-            // Recovery cannot tell a bit flipped on the bus from a torn
-            // block, and takes it for the end of the log (issue in
-            // ADR-0058): read flips strike after open, unless the plan
-            // asks for them there too.
-            let flips = self.world.borrow().faults.read_flip;
-            if !self.plan.flip_at_open {
-                self.world.borrow_mut().faults.read_flip = 0;
-            }
+            // Read flips strike during open too: recovery reads a block
+            // that fails its check again before it believes it (ADR-0061,
+            // issue #112).
             let (db, out) = Self::drive_alone(writer(db, Op::Open));
-            self.world.borrow_mut().faults.read_flip = flips;
             if !self.powered() {
                 trace::note("power died during open".into());
                 self.crash();

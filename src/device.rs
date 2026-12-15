@@ -6,6 +6,20 @@
 
 use core::task::{Context, Poll};
 
+/// How many times recovery (`Db::open`) reads a block that fails its
+/// check before it believes the failure (ADR-0061, issue #112).
+///
+/// Recovery cannot tell a block that read wrong once (a bit flipped on the
+/// bus during a brown-out) from a block a power cut tore: both fail their
+/// CRC. A torn block fails every read, a glitch almost never repeats. So a
+/// WAL block that reads as torn, a manifest copy that probes corrupt, and a
+/// block that fails while it is replayed or decoded are read again, and the
+/// first read that passes is taken. A read can only make a block fail its
+/// check, never pass one it would fail (the CRC), so taking a passing read
+/// is safe. A really torn block costs `RECOVERY_READS - 1` extra reads, and
+/// only at open; nothing changes on the write path.
+pub const RECOVERY_READS: usize = 3;
+
 /// A fixed-block storage device. All I/O is whole blocks.
 ///
 /// Implementors must guarantee that `buf.len() == Self::BLOCK` on every call
