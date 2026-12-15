@@ -653,7 +653,8 @@ the WAL region bounds the commits between flushes.
 - **Crash injectors:** every block write of flush, compaction
   (multi-output jobs included), archive, and ingest is a crash point, and
   torn manifest writes are injected; the recovered state is always one of
-  the committed states.
+  the committed states. `tests/crash_compressed.rs` drops and tears every
+  write of a script compressed from level 0 (ADR-0060).
 - **Space reclaim** (`tests/reclaim.rs`): fill to `RegionFull` with TTL
   data, move the clock past every TTL, and show that compaction frees the
   region; range

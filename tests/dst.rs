@@ -98,6 +98,10 @@ pub struct Plan {
     steps: u64,
     /// Read flips strike during `open` too (`HORTON_DST_FLIP_AT_OPEN=1`).
     flip_at_open: bool,
+    /// `Config::compression_from_level`: 0 (every flush and compaction
+    /// output compressed, issue #96) for a third of the seeds, else the
+    /// default.
+    compress_from: u8,
 }
 
 impl Plan {
@@ -133,6 +137,12 @@ impl Plan {
             read_flip: if flips { rate(10) } else { 0 },
             lie: None,
         };
+        // Drawn last, so the draws above keep their meaning for old seeds.
+        let compress_from = if r.below(3) == 0 {
+            0
+        } else {
+            horton::DEFAULT_COMPRESSION_FROM_LEVEL
+        };
         Self {
             seed,
             shape,
@@ -140,6 +150,7 @@ impl Plan {
             faults,
             steps,
             flip_at_open: std::env::var_os("HORTON_DST_FLIP_AT_OPEN").is_some(),
+            compress_from,
         }
     }
 }

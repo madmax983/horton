@@ -426,7 +426,10 @@ impl<D: SimDevice + 'static> Sim<D> {
     fn open(&mut self) -> bool {
         let mut transient = 0;
         let report = loop {
-            let db = Box::new(SimDb::<D>::new(D::open(&self.world), config()));
+            let db = Box::new(SimDb::<D>::new(
+                D::open(&self.world),
+                config().with_compression_from_level(self.plan.compress_from),
+            ));
             // Recovery cannot tell a bit flipped on the bus from a torn
             // block, and takes it for the end of the log (issue in
             // ADR-0058): read flips strike after open, unless the plan
