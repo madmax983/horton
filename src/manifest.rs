@@ -37,7 +37,7 @@
 use core::future::{Future, poll_fn};
 
 use crate::crc::crc32;
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, RECOVERY_READS};
 use crate::error::Error;
 
 /// Manifest block magic: ASCII "hrtman11".
@@ -1106,7 +1106,18 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         let mut blank = false;
         for k in 0..layout.copies() {
             let start = layout.copy_start(k, stride);
-            match Self::probe_copy(&*device, scratch, start, stride).await? {
+            // A copy that probes corrupt (or another version's) is probed
+            // again before recovery falls back to an older one or rejects
+            // the image: a glitch on the bus fails one read, a torn
+            // commit every read (ADR-0061).
+            let mut probe = Probe::Corrupt;
+            for _ in 0..RECOVERY_READS {
+                probe = Self::probe_copy(&*device, scratch, start, stride).await?;
+                if !matches!(probe, Probe::Corrupt | Probe::Foreign) {
+                    break;
+                }
+            }
+            match probe {
                 Probe::Intact { seq, count } => {
                     if best.is_none_or(|(s, _, _)| seq > s) {
                         best = Some((seq, start, count));
@@ -1864,10 +1875,17 @@ impl<D: BlockDevice, const BLOCK: usize> BodySource<D::Error> for BlockSource<'_
                     return Err(Error::CorruptManifest);
                 }
                 let id = self.start + self.next as u64;
-                read_block(self.device, id, self.scratch).await?;
                 // Re-validated: the probe read these blocks, but a read
-                // is a read.
-                let head = check_block::<BLOCK>(self.scratch).ok_or(Error::CorruptManifest)?;
+                // is a read. One that fails is read again (ADR-0061).
+                let mut head = None;
+                for _ in 0..RECOVERY_READS {
+                    read_block(self.device, id, self.scratch).await?;
+                    head = check_block::<BLOCK>(self.scratch);
+                    if head.is_some() {
+                        break;
+                    }
+                }
+                let head = head.ok_or(Error::CorruptManifest)?;
                 if head.index != self.next {
                     return Err(Error::CorruptManifest);
                 }

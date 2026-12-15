@@ -140,7 +140,10 @@ impl<
     /// [`compaction_pending`](Db::compaction_pending) is true until the
     /// request is done. Flush first to include the memtable, and set
     /// `purge_before` before the request: the request does not rewrite
-    /// the bottom tables its own jobs wrote.
+    /// the bottom tables its own jobs wrote. Each job applies the
+    /// scratch it runs in, so with two lanes
+    /// ([`compact_step_in`](Db::compact_step_in)) set it on every lane's
+    /// scratch.
     ///
     /// A level's tables are the ones it holds when the request reaches
     /// that level. When a table's job gives up, the request skips that
@@ -374,6 +377,13 @@ impl<
     ///   each for one flush's data, so merging them frees the most slots
     ///   for the least rewriting, and it is the job that can go on
     ///   beside a long merge into the bottom level.
+    ///
+    /// Each job applies its own scratch's
+    /// [`purge_before`](Compaction::purge_before). To give expired space
+    /// back through two lanes, set the cutoff on every lane's scratch
+    /// before [`request_compaction`](Db::request_compaction): a lane
+    /// whose scratch keeps `purge_before = 0` moves expired values down a
+    /// level instead of dropping them.
     ///
     /// Use `compact_step` or this, not both: `compact_step` is for one
     /// job at a time, and when it selects a job it abandons whatever
@@ -1214,7 +1224,8 @@ impl<
     /// - L0: its oldest tables of the node, as many as `budget` free slots
     ///   allow and at most `limit`; only the oldest for a tight job.
     /// - The bottom level (a manual rewrite): the first due table in key
-    ///   order, plus the small same-node tables on both sides of it.
+    ///   order, plus the small same-node tables on both sides of it, up
+    ///   to `CURSORS` in all (a rewrite reads no target).
     /// - Another level: the one table whose range overlaps the fewest
     ///   target tables (ties to the lowest key), the cheapest to push
     ///   down.
@@ -1273,11 +1284,14 @@ impl<
             let due = mine.clone().position(eligible)?;
             let n = mine.clone().count();
             let joins = |i: usize| mine.clone().nth(i).is_some_and(|t| self.is_small(t));
+            // A rewrite has no level below: every cursor reads a source
+            // (issue #108; with two cursors, keeping one back for a
+            // target would rewrite each table alone and never merge two).
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo + 1 < CURSORS && joins(lo - 1) {
+            while lo > 0 && hi - lo < CURSORS && joins(lo - 1) {
                 lo -= 1;
             }
-            while hi < n && hi - lo + 1 < CURSORS && joins(hi) {
+            while hi < n && hi - lo < CURSORS && joins(hi) {
                 hi += 1;
             }
             for t in mine.skip(lo).take(hi - lo) {

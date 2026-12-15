@@ -91,7 +91,7 @@ pub use db::{
     GroupCommit, GroupOp, Ingested, Lane, MemProbe, OpenReport, ReadScratch, SealedTable,
     SlotStats, TableView,
 };
-pub use device::BlockDevice;
+pub use device::{BlockDevice, RECOVERY_READS};
 pub use diff::{Delta, Diff, SortedEntries};
 pub use error::Error;
 pub use fingerprint::Fingerprint;

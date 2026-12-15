@@ -13,6 +13,23 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A read glitch during `open` no longer loses acknowledged writes**
+  (issue #112). Recovery took a WAL block or manifest copy that failed
+  its CRC once (a bit flipped on the bus) for a torn write: it stopped
+  the log there, or fell back to the older manifest, and `open`
+  returned `Ok` without the writes after it. Recovery now reads a block
+  that fails its check again, up to `RECOVERY_READS` (3) reads, before
+  it believes it; a torn block fails every read. No cost on the write
+  path or on an open after a clean shutdown (ADR-0061,
+  `tests/read_glitch_at_open.rs`). Format unchanged.
+
+- **A detached merge quantum on a stale scratch** (its `Db` reopened,
+  or another job committed into its slot, both outside the documented
+  contract) no longer writes over a live table. `merge_detached` checks
+  its job against the manifest it is given and, if an input is gone or
+  a live table holds a block of its output, writes nothing, returns
+  `NeedsDb` and gives the job up (issue #111, ADR-0066). Format
+  unchanged.
 - **A shape whose table slot held a flush but not a compaction output**
   (the ESP32-S3 profile from its old minimum of 93 blocks up to 110, or
   any 4 KiB shape with a small memtable) wedged on the first level-0
@@ -53,8 +70,30 @@ misread (SPEC §4.5).
   recognised by the descriptor's other fields and origin, not its id.
   `Error::IngestConflict` is gone.
 
+- **The TTL purge remedy names every lane's scratch** (Snag #114,
+  ADR-0065). Each compaction job applies its own scratch's
+  `purge_before`, so a host stepping two lanes must set the cutoff on
+  both scratches; set on one, the other lane's jobs move expired values
+  down a level and the remedy frees much less. The README gains a
+  two-lane form of the remedy, and `compact_step_in`,
+  `request_compaction`, `Compaction::purge_before` and
+  `Error::RegionFull` say so. Docs and a test only.
+
 ### Added
 
+- **Crash tests over compressed blocks** (`tests/crash_compressed.rs`,
+  ADR-0060): every block write of a script that compresses every flush
+  and compaction output is dropped or torn in turn (onto erased blocks
+  and in place), and the reopened store must hold every landed write and
+  nothing started after the fault, then keep working. The deterministic
+  simulator now runs a third of its seeds with
+  `compression_from_level(0)` (issue #96).
+- **`Db::MAX_USEFUL_DEVICE_BLOCKS` and `Db::useful_device_blocks(k)`**
+  name the device size past which a bigger region holds no more point
+  data: a table's one index block bounds it whatever its slot. The
+  `RegionFull` remedies in the README and SPEC now say where "a bigger
+  region" stops working (issue #109, ADR-0064,
+  `tests/region_ceiling.rs`). Format and layout unchanged.
 - **Deterministic simulation testing** (`tests/dst.rs`, ADR-0058): a
   seed fixes the store's shape, the medium (block device, volatile write
   cache, or NOR flash through `FlashBlockDevice`), transient errors,
