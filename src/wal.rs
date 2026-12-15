@@ -30,7 +30,7 @@ use core::future::poll_fn;
 
 use crate::GROUP_BLOCKS_MAX;
 use crate::crc::crc32;
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, RECOVERY_READS};
 use crate::error::Error;
 use crate::memtable::MemTable;
 
@@ -190,18 +190,21 @@ fn scan_record(buf: &[u8]) -> Scan<'_> {
 
 /// The highest sequence number of any intact record in `block`, at any
 /// offset: a record left behind a torn write need not start where a scan
-/// from the block's start would look. `None` when there is none.
-fn highest_seq_anywhere(block: &[u8]) -> Option<u64> {
+/// from the block's start would look. `None` when there is none. Also
+/// whether some record's magic starts a record that fails its check.
+fn highest_seq_anywhere(block: &[u8]) -> (Option<u64>, bool) {
     let magic = WAL_MAGIC.to_le_bytes();
     let mut highest = None;
+    let mut broken = false;
     for off in 0..block.len().saturating_sub(WAL_HEADER_LEN) {
-        if block[off..off + 2] == magic
-            && let Some(rec) = decode_record(&block[off..])
-        {
-            highest = Some(highest.map_or(rec.seq, |h: u64| h.max(rec.seq)));
+        if block[off..off + 2] == magic {
+            match decode_record(&block[off..]) {
+                Some(rec) => highest = Some(highest.map_or(rec.seq, |h: u64| h.max(rec.seq))),
+                None => broken = true,
+            }
         }
     }
-    highest
+    (highest, broken)
 }
 
 /// `true` if every byte in `bytes` is zero.
@@ -554,12 +557,21 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
         let mut scrubbed = 0;
         let mut highest = 0u64;
         for id in first..end {
-            let device = &mut self.device;
-            let block = &mut self.stage;
-            poll_fn(|cx| device.poll_read_block(cx, id, block))
-                .await
-                .map_err(Error::Device)?;
-            let seen = highest_seq_anywhere(&self.stage);
+            self.read_stage(id).await?;
+            let (mut seen, mut broken) = highest_seq_anywhere(&self.stage);
+            // A glitch can only hide a record (its CRC fails), never make
+            // one: while a block shows a record that fails its check, read
+            // it again and take the newest record any read found
+            // (ADR-0061).
+            for _ in 1..RECOVERY_READS {
+                if !broken {
+                    break;
+                }
+                self.read_stage(id).await?;
+                let (again, still) = highest_seq_anywhere(&self.stage);
+                seen = seen.max(again);
+                broken = still;
+            }
             highest = highest.max(seen.unwrap_or(0));
             if id >= zero_from && seen.is_some_and(|seq| seq > newer_than) {
                 self.stage.fill(0);
@@ -1042,12 +1054,9 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             if id >= self.wal_end {
                 break; // Region exhausted: nothing beyond wal_end was written.
             }
-            let device = &mut self.device;
-            let block = &mut self.stage;
-            poll_fn(|cx| device.poll_read_block(cx, id, block))
-                .await
-                .map_err(Error::Device)?;
-            let seen = scan_block(&self.stage, span.map(|s| s.last_seq), seq_floor);
+            let seen = self
+                .read_scanned(id, span.map(|s| s.last_seq), seq_floor)
+                .await?;
             if span.is_some() && !seen.joined {
                 // The next block does not continue the open group: it
                 // never finished. Drop all of it. This block (never the
@@ -1144,6 +1153,48 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
         Ok(state)
     }
 
+    /// Reads block `id` into the stage and scans it, reading a block that
+    /// scans as torn again before the log ends there: a glitch on the bus
+    /// fails one read, a tear every read (ADR-0061).
+    ///
+    /// A really torn block reads torn every time, but a glitch can still
+    /// cut short the intact records before its tear on one of those reads.
+    /// A glitch only ever shortens what reads as intact, so the longest
+    /// prefix any read showed is the block's; the stage is left holding a
+    /// read that shows it (review finding).
+    async fn read_scanned(
+        &mut self,
+        id: u64,
+        continuing: Option<u64>,
+        seq_floor: u64,
+    ) -> Result<BlockScan, Error<D::Error>> {
+        let mut longest = 0;
+        let mut seen = BlockScan::default();
+        // Up to RECOVERY_READS reads to find a read that is not torn, and
+        // as many again to get back a torn read as long as the longest.
+        for attempt in 0..2 * RECOVERY_READS {
+            self.read_stage(id).await?;
+            seen = scan_block(&self.stage, continuing, seq_floor);
+            if !seen.torn {
+                break;
+            }
+            longest = longest.max(seen.valid);
+            if attempt + 1 >= RECOVERY_READS && seen.valid >= longest {
+                break;
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Reads block `id` into the stage.
+    async fn read_stage(&mut self, id: u64) -> Result<(), Error<D::Error>> {
+        let device = &mut self.device;
+        let block = &mut self.stage;
+        poll_fn(|cx| device.poll_read_block(cx, id, block))
+            .await
+            .map_err(Error::Device)
+    }
+
     /// Replays the records of the block in the stage (block `id`) from
     /// offset `from` up to `to`: complete groups, as [`scan_block`] found
     /// them. Records at or below `seq_floor` are stale and skipped.
@@ -1196,17 +1247,22 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
         let mut id = open.start_block;
         let mut from = open.start_off;
         loop {
-            let device = &mut self.device;
-            let block = &mut self.stage;
-            poll_fn(|cx| device.poll_read_block(cx, id, block))
-                .await
-                .map_err(Error::Device)?;
-            let to = if id == close {
-                end
-            } else {
-                // Up to and including the block's `SPAN` record.
-                span_end(&self.stage, from).ok_or(Error::CorruptWal { offset: id })?
-            };
+            // The scan found this part of the group intact; a read that
+            // now fails is read again before recovery gives up (ADR-0061).
+            let mut to = None;
+            for _ in 0..RECOVERY_READS {
+                self.read_stage(id).await?;
+                to = if id == close {
+                    records_intact(&self.stage, from, end).then_some(end)
+                } else {
+                    // Up to and including the block's `SPAN` record.
+                    span_end(&self.stage, from)
+                };
+                if to.is_some() {
+                    break;
+                }
+            }
+            let to = to.ok_or(Error::CorruptWal { offset: id })?;
             self.replay_range(table, id, from, to, seq_floor, state)?;
             if id == close {
                 return Ok(());
@@ -1245,6 +1301,9 @@ struct BlockScan {
     torn: bool,
     /// Some record is newer than the flush floor.
     live: bool,
+    /// End of the last intact record the scan took: how much of the block
+    /// reads as the log. A glitch can only shorten it (ADR-0061).
+    valid: usize,
     first_seq: Option<u64>,
     last_seq: Option<u64>,
 }
@@ -1326,7 +1385,20 @@ fn scan_block(block: &[u8], continuing: Option<u64>, seq_floor: u64) -> BlockSca
     if scan.opens_span.is_none() && scan.complete < off {
         scan.torn = true;
     }
+    scan.valid = off;
     scan
+}
+
+/// Whether `block[from..to]` is a run of intact records that ends at `to`.
+fn records_intact(block: &[u8], from: usize, to: usize) -> bool {
+    let mut at = from;
+    while at < to {
+        let Scan::Record(rec) = scan_record(&block[at..]) else {
+            return false;
+        };
+        at += rec.total_len;
+    }
+    at == to
 }
 
 /// The end of the [`SPAN`] record that ends a group's part of `block`,

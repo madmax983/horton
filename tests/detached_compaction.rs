@@ -34,6 +34,8 @@ struct Handle {
     writes: u64,
     /// Writes this handle still performs before it fails every one.
     writes_left: Option<u64>,
+    /// The block ids this handle wrote, in order.
+    written: Vec<u64>,
 }
 
 impl Handle {
@@ -48,6 +50,7 @@ impl Handle {
             reads: Cell::new(0),
             writes: 0,
             writes_left: None,
+            written: Vec::new(),
         }
     }
 
@@ -86,6 +89,7 @@ impl BlockDevice for Handle {
             *left -= 1;
         }
         self.writes += 1;
+        self.written.push(id);
         self.storage
             .borrow_mut()
             .poll_write_block(cx, id, buf)
@@ -563,6 +567,110 @@ fn an_abandoned_job_is_ended_by_the_next_compact_step() {
         block_on(store.db.compact_step(&mut idle)),
         Ok(Progress::Done)
     );
+    s.drain();
+    s.check();
+}
+
+/// Issue #111: a scratch whose `Db` was reopened under it is stale, and
+/// a detached quantum on it must not write over a table the new `Db`
+/// put into the slot the old job had reserved. The quantum sees from
+/// the manifest it is given that the slot is a live table's and returns
+/// `NeedsDb` without touching the device; `compact_step` then resets
+/// the scratch.
+///
+/// RED: the quantum wrote its next output block into the new table,
+/// and the store lost that table's data.
+#[test]
+fn a_detached_quantum_on_a_reopened_db_writes_no_live_table() {
+    let mut s = mid_job();
+    // One quantum, to learn a block of the job's output slot.
+    let manifest: TestManifest = *s.db.manifest();
+    s.merge.written.clear();
+    assert_eq!(
+        block_on(s.scratch.merge_detached(&mut s.merge, &manifest)),
+        Ok(Detached::More)
+    );
+    let slot_block = s.merge.written[0];
+    // Forbidden by the contract, and done anyway: the store is opened
+    // afresh on the same storage while the old scratch is mid-merge,
+    // and the new `Db` writes, flushes and compacts with a scratch of
+    // its own until a live table holds that block.
+    *s.db = Db::new(Handle::to(&s.storage), config());
+    block_on(s.db.open()).unwrap();
+    assert!(s.scratch.wants_merge());
+    let mut own = Box::new(Scratch::new());
+    let covers = |m: &TestManifest| {
+        (0..7).any(|l| {
+            m.level(l).unwrap().iter().any(|t| {
+                slot_block >= t.first_block && slot_block < t.first_block + u64::from(t.block_count)
+            })
+        })
+    };
+    let mut round = 0;
+    while !covers(s.db.manifest()) {
+        round += 1;
+        assert!(round < 50_000, "no table ever took the old slot");
+        if s.db.compaction_pending() {
+            block_on(s.db.compact_step(&mut own)).unwrap();
+            continue;
+        }
+        let k = key((round * 13) % KEYS);
+        let v = vec![b'n'; 200 + round % 200];
+        match block_on(s.db.put(&k, &v)) {
+            Ok(_) => drop(s.model.insert(k, v)),
+            Err(Error::TableFull | Error::ArenaFull | Error::WalFull) => {
+                match block_on(s.db.flush()) {
+                    Ok(()) | Err(Error::NeedsCompaction) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    s.check();
+    // The stale quantum sees the slot is taken, and touches nothing.
+    let manifest: TestManifest = *s.db.manifest();
+    let io = s.merge.io();
+    for _ in 0..3 {
+        assert_eq!(
+            block_on(s.scratch.merge_detached(&mut s.merge, &manifest)),
+            Ok(Detached::NeedsDb)
+        );
+    }
+    assert_eq!(s.merge.io(), io, "a stale quantum read or wrote");
+    assert!(!s.scratch.wants_merge());
+    s.check();
+    // The new `Db` resets the stale scratch in its next step with it.
+    block_on(s.db.compact_step(&mut s.scratch)).unwrap();
+    s.db.check_invariants().unwrap();
+    s.flush();
+    s.drain();
+    s.check();
+}
+
+/// The other half of the check in #111: a manifest that no longer holds
+/// the job's inputs refuses the quantum before it reads or writes, and
+/// the job is given up. The `Db` (whose job it still is) ends it on the
+/// next step, as it ends an abandoned one.
+#[test]
+fn a_detached_quantum_without_its_inputs_is_refused() {
+    let mut s = mid_job();
+    let empty: TestManifest = Manifest::new();
+    let io = s.merge.io();
+    assert_eq!(
+        block_on(s.scratch.merge_detached(&mut s.merge, &empty)),
+        Ok(Detached::NeedsDb)
+    );
+    assert_eq!(s.merge.io(), io, "a refused quantum read or wrote");
+    assert!(!s.scratch.wants_merge());
+    let seq = s.db.manifest().seq();
+    assert_eq!(
+        block_on(s.db.compact_step(&mut s.scratch)),
+        Ok(Progress::Done)
+    );
+    assert_eq!(s.db.manifest().seq(), seq, "a refused job committed");
+    assert_eq!(s.db.slot_stats().reserved, 0);
+    s.check();
     s.drain();
     s.check();
 }

@@ -644,14 +644,92 @@ impl<
     /// Most of it is table space: `levels × tables_per_level` slots, each
     /// large enough for a full memtable's table. A smaller memtable
     /// (`memtable_arena`), larger blocks or fewer tables lower it.
-    pub const MIN_DEVICE_BLOCKS: u64 = {
-        let need = Self::SLOTS as u64 * Self::MIN_SLOT_BLOCKS;
-        let mut space = need;
-        while space.saturating_sub(Self::wal_share(space)) < need {
-            space += 1;
+    pub const MIN_DEVICE_BLOCKS: u64 = Self::device_blocks_for_slot(Self::MIN_SLOT_BLOCKS);
+
+    /// The largest device, in blocks, whose [`Config::whole_device`]
+    /// layout still gives a table of point data more room, for any key:
+    /// [`useful_device_blocks`](Db::useful_device_blocks) at one-byte
+    /// keys. With the default manifest pair; a ring of `n` copies adds
+    /// `n - 2` [`Manifest::max_blocks`](crate::Manifest::max_blocks)
+    /// blocks.
+    ///
+    /// A table has one index block, which names each data block by its
+    /// first key, so the block size and the key length bound a table
+    /// whatever its slot. Past this size the slots grow, but no table of
+    /// puts and deletes fills more of one; only a table's range-tombstone
+    /// section and the WAL use the rest. A store that returns
+    /// [`Error::RegionFull`] here needs fewer live keys (delete, expire,
+    /// archive), more tables (`tables_per_level`, `levels`), or larger
+    /// blocks, not a bigger device (issue #109, ADR-0064).
+    pub const MAX_USEFUL_DEVICE_BLOCKS: u64 = Self::useful_device_blocks(1);
+
+    /// The largest device, in blocks, whose [`Config::whole_device`]
+    /// layout still gives a table of point data more room when every key
+    /// is at least `min_key_len` bytes long. Past it, a bigger device
+    /// does not delay [`Error::RegionFull`] for such keys; see
+    /// [`MAX_USEFUL_DEVICE_BLOCKS`](Db::MAX_USEFUL_DEVICE_BLOCKS).
+    ///
+    /// Never below [`MIN_DEVICE_BLOCKS`](Db::MIN_DEVICE_BLOCKS): when a
+    /// full memtable's table already needs a larger slot than the index
+    /// can fill, the two are equal. Longer keys give a smaller ceiling,
+    /// because each index entry is `18 + key` bytes.
+    #[must_use]
+    pub const fn useful_device_blocks(min_key_len: usize) -> u64 {
+        Self::device_blocks_for_slot(Self::useful_slot_blocks(min_key_len))
+    }
+
+    /// The slot past which no table of point data with keys of at least
+    /// `min_key_len` bytes grows: its index's most data blocks, the
+    /// split margin a compaction output keeps beside them, a full bloom
+    /// filter, the index and the footer (what `compact_begin` budgets);
+    /// at least a full memtable's flush.
+    const fn useful_slot_blocks(min_key_len: usize) -> u64 {
+        let key = if min_key_len == 0 {
+            1
+        } else if min_key_len > KEY_MAX {
+            KEY_MAX
+        } else {
+            min_key_len
+        };
+        // A compaction output ends before its index outgrows the room
+        // (`Compaction::should_split`), and a flush is admitted only while
+        // its blocks fit one index (ADR-0047): with no margin reserved,
+        // this is the most data blocks any table names.
+        let data = sstable::index_output_floor::<BLOCK>(key, KEY_MAX, 0);
+        let margin =
+            crate::compact::Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(
+                MAX_SNAPSHOTS,
+            );
+        let bloom = sstable::BloomShape::full(BLOOM_BYTES, BLOCK).blocks as u64;
+        let slot = data
+            .saturating_add(margin)
+            .saturating_add(bloom)
+            .saturating_add(2);
+        if slot > Self::MIN_SLOT_BLOCKS {
+            slot
+        } else {
+            Self::MIN_SLOT_BLOCKS
         }
-        2 * Manifest::<LEVELS, TABLES, KEY_MAX>::max_blocks::<BLOCK>() + space
-    };
+    }
+
+    /// The smallest device whose [`Config::whole_device`] layout, with
+    /// the default manifest pair, gives every table slot `slot` blocks.
+    const fn device_blocks_for_slot(slot: u64) -> u64 {
+        let need = (Self::SLOTS as u64).saturating_mul(slot);
+        // `space - wal_share(space)` never decreases as `space` grows, and
+        // reaches `need` by `2 * need + 2`: the least such `space`, by
+        // bisection.
+        let (mut lo, mut hi) = (need, need.saturating_mul(2).saturating_add(2));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid.saturating_sub(Self::wal_share(mid)) < need {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (2 * Manifest::<LEVELS, TABLES, KEY_MAX>::max_blocks::<BLOCK>()).saturating_add(lo)
+    }
 
     /// WAL blocks a [`Config::whole_device`] layout sets aside out of the
     /// `space` left after the manifest: an eighth, and at least two.
