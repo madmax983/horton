@@ -426,7 +426,10 @@ impl<D: SimDevice + 'static> Sim<D> {
     fn open(&mut self) -> bool {
         let mut transient = 0;
         let report = loop {
-            let db = Box::new(SimDb::<D>::new(D::open(&self.world), config()));
+            let db = Box::new(SimDb::<D>::new(
+                D::open(&self.world),
+                config().with_compression_from_level(self.plan.compress_from),
+            ));
             // Read flips strike during open too: recovery reads a block
             // that fails its check again before it believes it (ADR-0061,
             // issue #112).
