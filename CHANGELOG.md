@@ -52,6 +52,13 @@ misread (SPEC §4.5).
   `RegionFull` remedies in the README and SPEC now say where "a bigger
   region" stops working (issue #109, ADR-0064,
   `tests/region_ceiling.rs`). Format and layout unchanged.
+- **Crash tests over compressed blocks** (`tests/crash_compressed.rs`,
+  ADR-0060): every block write of a script that compresses every flush
+  and compaction output is dropped or torn in turn (onto erased blocks
+  and in place), and the reopened store must hold every landed write and
+  nothing started after the fault, then keep working. The deterministic
+  simulator now runs a third of its seeds with
+  `compression_from_level(0)` (issue #96).
 - **Deterministic simulation testing** (`tests/dst.rs`, ADR-0058): a
   seed fixes the store's shape, the medium (block device, volatile write
   cache, or NOR flash through `FlashBlockDevice`), transient errors,
