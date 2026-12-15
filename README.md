@@ -667,7 +667,8 @@ What the tests check:
 - **Crash injection.** Every block write of a flush, compaction, TTL
   purge, batch, archive and ingest is a crash point, and the recovered
   state must be a committed one. Torn-write models cover partly written
-  blocks and manifest copies, and `tests/group_commit_crash.rs` models a
+  blocks and manifest copies, `tests/crash_compressed.rs` puts every
+  crash point inside compressed tables (ADR-0060), and `tests/group_commit_crash.rs` models a
   volatile write cache in which each pending write lands, is lost or
   tears.
 - **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
