@@ -631,10 +631,31 @@ impl<
     /// Table slots: one per manifest table ref.
     const SLOTS: usize = LEVELS * TABLES;
 
-    /// Smallest usable slot: a full memtable's table must fit one, or the
-    /// write path could wedge on a flush that never fits.
-    const MIN_SLOT_BLOCKS: u64 =
-        sstable::max_flush_blocks::<BLOCK>(CAP, ARENA, KEY_MAX, VAL_MAX, BLOOM_BYTES);
+    /// Smallest usable slot. A full memtable's table must fit one, or the
+    /// write path could wedge on a flush that never fits; and so must
+    /// compaction's floor ([`Self::COMPACT_FLOOR_BLOCKS`]), or the flush
+    /// would fit and the job that `NeedsCompaction` asks for never could
+    /// (issue #107, ADR-0068).
+    const MIN_SLOT_BLOCKS: u64 = {
+        let flush = sstable::max_flush_blocks::<BLOCK>(CAP, ARENA, KEY_MAX, VAL_MAX, BLOOM_BYTES);
+        if flush > Self::COMPACT_FLOOR_BLOCKS {
+            flush
+        } else {
+            Self::COMPACT_FLOOR_BLOCKS
+        }
+    };
+
+    /// The fewest blocks a compaction output can be planned in: its bloom
+    /// at full length (an output's entry count is not known until it
+    /// ends), index and footer, one key's worst case with no snapshot held
+    /// (`key_run_blocks(0)`), and one block of range tombstones reaching
+    /// into it. `compact_start` refuses a slot below this with
+    /// `TableTooLarge`, so a smaller slot wedges the first job that holds a
+    /// range tombstone (ADR-0068).
+    const COMPACT_FLOOR_BLOCKS: u64 = sstable::BloomShape::full(BLOOM_BYTES, BLOCK).blocks as u64
+        + 2
+        + crate::compact::Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(0)
+        + 1;
 
     /// The smallest device, in blocks, that [`Config::whole_device`]
     /// accepts for this shape with the default manifest pair. A manifest
@@ -642,7 +663,8 @@ impl<
     /// [`Manifest::max_blocks`](crate::Manifest::max_blocks) blocks.
     ///
     /// Most of it is table space: `levels × tables_per_level` slots, each
-    /// large enough for a full memtable's table. A smaller memtable
+    /// large enough for a full memtable's table and for one compaction
+    /// output holding a range tombstone. A smaller memtable
     /// (`memtable_arena`), larger blocks or fewer tables lower it.
     pub const MIN_DEVICE_BLOCKS: u64 = Self::device_blocks_for_slot(Self::MIN_SLOT_BLOCKS);
 

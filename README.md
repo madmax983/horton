@@ -317,7 +317,7 @@ regions that do not overlap:
 |---|---|---|
 | Manifest | Which tables exist, in two copies (or a ring) so a crash mid-update leaves one whole | `Manifest::max_blocks` blocks a copy (one for small shapes) |
 | WAL | Every write until the next flush | A block per commit, more for a batch larger than a block. When it runs out, writes return `WalFull` |
-| Tables | Flushed and compacted tables | `levels × tables_per_level` equal slots, each large enough for a full memtable's table |
+| Tables | Flushed and compacted tables | `levels × tables_per_level` equal slots, each large enough for a full memtable's table and for one compaction output |
 
 `Config::whole_device(n)` gives horton blocks `0..n` and places the
 regions: manifest copies first, then the WAL (about an eighth of the

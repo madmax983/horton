@@ -631,7 +631,9 @@ then the table region from `n - SLOTS × slot` to `n`, where the WAL takes
 and `slot = (n - m - w) / SLOTS` (the rounding remainder joins the WAL).
 The layout depends only on `n`, the manifest's size (including its copy
 count) and `SLOTS`, never on the memtable. `Db::MIN_DEVICE_BLOCKS` is the smallest `n` whose slots hold
-a full memtable's table; below it `open()` returns `BadConfig`.
+a full memtable's table and compaction's floor: one output's full-length
+bloom, index and footer, one key's worst case with no snapshot held, and
+one range-tombstone block (ADR-0068); below it `open()` returns `BadConfig`.
 
 `Config::new(wal_start, wal_end, tbl_start, tbl_end, manifest_a,
 manifest_b)` places three disjoint regions in block ids by hand;

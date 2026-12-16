@@ -30,6 +30,15 @@ misread (SPEC §4.5).
   a live table holds a block of its output, writes nothing, returns
   `NeedsDb` and gives the job up (issue #111, ADR-0066). Format
   unchanged.
+- **A shape whose table slot held a flush but not a compaction output**
+  (the ESP32-S3 profile from its old minimum of 93 blocks up to 110, or
+  any 4 KiB shape with a small memtable) wedged on the first level-0
+  job that held a range tombstone: `compact_step` failed
+  `TableTooLarge` on every step and `flush` answered `NeedsCompaction`
+  forever. `MIN_SLOT_BLOCKS` now also covers compaction's floor, so
+  `MIN_DEVICE_BLOCKS` rises for those shapes; a device below the new
+  minimum gets `BadConfig` at `open()`, and layouts at or above it are
+  unchanged (issue #107, ADR-0068).
 - **Two or more nodes' stamped tables no longer wedge a store**
   (issue #102, Snag #103, ADR-0067). Compaction jobs are pure-node, and
   a foreign table overlapping a job's range vetoed it; at the bottom
