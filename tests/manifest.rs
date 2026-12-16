@@ -757,3 +757,99 @@ fn unfit_edits_fail_before_any_io() {
     );
     assert_eq!(dev.writes, 0, "every refusal came before I/O");
 }
+
+/// A device that flips one bit in the `flip_read`-th read (counted from
+/// 0) of block `block`; the medium never changes.
+struct GlitchOn<'a> {
+    inner: &'a mut MemDevice<BLOCK>,
+    block: u64,
+    flip_read: usize,
+    reads: core::cell::Cell<usize>,
+}
+
+impl BlockDevice for GlitchOn<'_> {
+    type Error = DevError;
+    const BLOCK: usize = BLOCK;
+
+    fn poll_read_block(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        let out = self.inner.poll_read_block(cx, id, buf);
+        if id == self.block {
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            if n == self.flip_read {
+                buf[100] ^= 0x10;
+            }
+        }
+        out
+    }
+
+    fn poll_write_block(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+        id: u64,
+        buf: &[u8],
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_write_block(cx, id, buf)
+    }
+
+    fn poll_flush(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_flush(cx)
+    }
+}
+
+/// An older image with one intact copy beside a blank one is rejected even
+/// when one read of that copy glitches. RED: recovery re-read a copy that
+/// probed foreign (ADR-0061), and a glitch on the last re-read turned it
+/// into a corrupt copy beside a blank one: a fresh device, whose WAL
+/// replays over tables this version never sees (review finding on PR
+/// 118). GREEN: a foreign copy carries a valid CRC over its own magic, so
+/// a glitch cannot make one: it rejects the image on the first read.
+#[test]
+fn a_glitch_never_turns_an_older_image_into_a_fresh_one() {
+    for old in [b"hrtman06", b"hrtman09"] {
+        let mut dev = MemDevice::<BLOCK>::new();
+        let mut m = TestManifest::new();
+        m.set_wal_head(8);
+        m.add_l0_table::<DevError>(tref(0, 136)).unwrap();
+        let mut scratch = [0u8; BLOCK];
+        block_on(m.commit(&mut dev, &mut scratch, SLOT_A, SLOT_B)).unwrap();
+        let slot = [SLOT_A, SLOT_B]
+            .into_iter()
+            .find(|&s| slot_seq(&dev, s).is_some())
+            .expect("one copy written");
+        let mut block = read_block(&dev, slot);
+        block[0..8].copy_from_slice(old);
+        let len = u32::from_le_bytes(block[20..24].try_into().unwrap()) as usize;
+        let crc = horton::crc32(&block[..24 + len]);
+        block[24 + len..28 + len].copy_from_slice(&crc.to_le_bytes());
+        write_block(&mut dev, slot, &block);
+        for flip_read in 0..4 {
+            let mut glitchy = GlitchOn {
+                inner: &mut dev,
+                block: slot,
+                flip_read,
+                reads: core::cell::Cell::new(0),
+            };
+            let res = block_on(TestManifest::recover(
+                &mut glitchy,
+                &mut scratch,
+                SLOT_A,
+                SLOT_B,
+            ));
+            assert!(
+                matches!(res, Err(Error::CorruptManifest)),
+                "{old:?}, glitch on read {flip_read}: an older image must be \
+                 rejected, got {:?}",
+                res.map(|(_, fresh)| fresh)
+            );
+        }
+    }
+}

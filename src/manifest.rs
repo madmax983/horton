@@ -1106,14 +1106,16 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         let mut blank = false;
         for k in 0..layout.copies() {
             let start = layout.copy_start(k, stride);
-            // A copy that probes corrupt (or another version's) is probed
-            // again before recovery falls back to an older one or rejects
-            // the image: a glitch on the bus fails one read, a torn
-            // commit every read (ADR-0061).
+            // A copy that probes corrupt is probed again before recovery
+            // falls back to an older one: a glitch on the bus fails one
+            // read, a torn commit every read (ADR-0061). A foreign copy
+            // is final at once: it carries a valid CRC over its own
+            // magic, which a glitch cannot forge, and a later glitched
+            // read must not demote it to corrupt beside a blank copy.
             let mut probe = Probe::Corrupt;
             for _ in 0..RECOVERY_READS {
                 probe = Self::probe_copy(&*device, scratch, start, stride).await?;
-                if !matches!(probe, Probe::Corrupt | Probe::Foreign) {
+                if !matches!(probe, Probe::Corrupt) {
                     break;
                 }
             }
