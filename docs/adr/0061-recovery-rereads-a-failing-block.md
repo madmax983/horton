@@ -54,7 +54,7 @@ flowchart LR
 | WAL scan (`recover_from`) | `scan_block` reports torn | until not torn |
 | Group replay (`replay_span`) | its records no longer parse | until they do |
 | Stranded-block scrub | a record's magic starts a record that fails its CRC | take the newest record any read found |
-| Manifest probe (`probe_copy`) | `Corrupt`, or `Foreign` | until neither |
+| Manifest probe (`probe_copy`) | `Corrupt` | until not `Corrupt`; `Foreign` is final at once |
 | Manifest body decode | a block fails `check_block` | until it passes |
 
 A really torn block reads torn every time, but a glitch can still cut
@@ -69,6 +69,14 @@ make a block fail its check, never pass one it would fail: every record,
 manifest block and copy is CRC-protected. For the same reason the scrub
 takes the newest record of any read: a glitch can hide a record, never
 make one.
+
+A copy of another format version (`Foreign`) is never re-read: it
+carries a valid CRC over its own magic, so a glitch cannot make one, and
+re-reading it let a glitch on the last read demote it to `Corrupt`. Beside
+a blank copy that made an older image a fresh device, its WAL replayed
+over tables this version never sees (found in review after merge;
+`tests/manifest.rs`,
+`a_glitch_never_turns_an_older_image_into_a_fresh_one`).
 
 `RECOVERY_READS` is public, in `device.rs`, beside `BlockDevice`.
 
