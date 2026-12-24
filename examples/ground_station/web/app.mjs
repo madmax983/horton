@@ -23,17 +23,19 @@ async function openBytes(bytes, name) {
     summary = gs.summary();
     summary.recovered = recovered;
     summary.name = name;
+    // Inside the try: these read the whole flash, so a damaged block that
+    // open() did not touch fails here, and must not leave the last dump's
+    // report on the page.
+    renderTiles();
+    renderIntegrity();
+    renderLayout();
+    $('report').hidden = false; // the charts measure their container
+    setupWindow();
   } catch (e) {
     summary = null;
     $('report').hidden = true;
     $('error').textContent = `${name}: ${e.message}`;
-    return;
   }
-  $('report').hidden = false;
-  renderTiles();
-  renderIntegrity();
-  renderLayout();
-  setupWindow();
 }
 
 $('pick').addEventListener('click', () => $('file').click());

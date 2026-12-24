@@ -178,7 +178,8 @@ fn record(args: &Args) -> Result<(), String> {
     let opened = block_on(db.open()).map_err(|e| format!("open: {e:?}"))?;
     assert!(db.is_open(), "open() succeeded, so the handle is usable");
     let resume = latest_tick(&db).map_err(|s| s.0)?.map_or(0, |t| t + 1);
-    let boots = boot(&mut db)?;
+    let mut rec = Recorder::new(&mut *store).map_err(|s| s.0)?;
+    let boots = boot(&mut db, &mut rec, resume)?;
     layout_report(&db);
     if reboot {
         println!(
@@ -186,7 +187,7 @@ fn record(args: &Args) -> Result<(), String> {
             opened.recovered_records, opened.l0_tables
         );
         let mut index = ArchiveIndex::default();
-        verify_report(&db, &*store, &mut index, None)?;
+        verify_report(&db, rec.store(), &mut index, None)?;
     } else {
         println!("\nboot #{boots}: a fresh chip");
     }
@@ -202,7 +203,6 @@ fn record(args: &Args) -> Result<(), String> {
         resume + ticks,
         rate.map_or(String::new(), |r| format!(" at {r} ticks/s"))
     );
-    let mut rec = Recorder::new(&mut *store).map_err(|s| s.0)?;
     let start = Instant::now();
     let mut last_line = Instant::now();
     rec.run(&mut db, resume, resume + ticks, &mut |t, rec, db| {
@@ -232,8 +232,14 @@ fn record(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Bumps the boot counter: a plain `get` and `put` of a metadata key.
-fn boot<D: BlockDevice>(db: &mut RecorderDb<D>) -> Result<u64, String>
+/// Bumps the boot counter: a plain `get` and `put` of a metadata key. The
+/// last run may have left the memtable or the WAL full, so the put makes
+/// room like any other write.
+fn boot<D: BlockDevice>(
+    db: &mut RecorderDb<D>,
+    rec: &mut Recorder<'_>,
+    t: u64,
+) -> Result<u64, String>
 where
     D::Error: core::fmt::Debug,
 {
@@ -242,7 +248,8 @@ where
         .map_err(|e| format!("get: {e:?}"))?
         .map_or(0, |_| u64::from_le_bytes(buf))
         + 1;
-    block_on(db.put(BOOT_KEY, &n.to_le_bytes())).map_err(|e| format!("put: {e:?}"))?;
+    rec.retry(db, t, |db| block_on(db.put(BOOT_KEY, &n.to_le_bytes())))
+        .map_err(|s| s.0)?;
     Ok(n)
 }
 
@@ -830,6 +837,28 @@ fn diagnose(db: &RecorderDb<Chip>, problems: &[String]) {
                 tb.entry_count,
                 tb.rdel_blocks
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The recorder can be stopped after any tick and started again, also
+    /// when that tick left the memtable or the WAL full.
+    #[test]
+    fn boots_after_a_stop_at_any_tick() {
+        let mut bucket = MemBucket::default();
+        let mut rec = Recorder::new(&mut bucket).expect("empty bucket");
+        let mut chip = SimFlash::ram(SECTORS);
+        for t in 0..400 {
+            let mut db = Box::new(RecorderDb::new(Chip::new(chip, 0), config()));
+            rec.rebooted();
+            block_on(db.open()).expect("open");
+            assert_eq!(boot(&mut db, &mut rec, t), Ok(t + 1), "boot at tick {t}");
+            rec.tick(&mut db, t).expect("tick");
+            chip = db.into_device().into_flash();
         }
     }
 }
