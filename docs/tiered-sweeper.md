@@ -191,6 +191,16 @@ identically inside the read path.
   only one node's tables disjoint; a job's targets are its node's
   tables, and other nodes' tables may overlap them. Reads already rank
   every covering table by version, not level.
+- **Node ceiling** (2026-12-28, ADR-0069, issue #127). Because jobs are
+  pure-node, each node keeps at least one table slot for good, and a
+  store takes writes only while it holds at most `Db::MAX_NODES` nodes:
+  `levels × tables_per_level − 3`, 13 at the default shape and 1 on four
+  slots. Node 0 counts when any table is unstamped, and so does the
+  replica's own node once it flushes local writes. `ingest_table`
+  refuses the node past the ceiling with `Error::TooManyNodes`, and the
+  replica keeps serving the nodes it has. A gateway that aggregates a
+  fleet picks `levels` and `tables_per_level` for its fleet, with slots
+  to spare for data; 64 slots hold 61 nodes. Region size plays no part.
 - **Version-aware tombstone-drop rule.** The legacy min_seq-only rule is
   unsound once winners are version-based (tombstone at seq 100 from node
   A sealed at wall 100 vs overlapping node-B table sealed at wall 50 with

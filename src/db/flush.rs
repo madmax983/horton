@@ -178,7 +178,9 @@ impl<
     /// run [`compact_step`](Db::compact_step) until
     /// [`Progress::Done`](crate::Progress::Done), then retry.
     /// [`Error::RegionFull`] when no slot is free and compaction has
-    /// nothing to do. [`Error::TableTooLarge`] when the table's index or
+    /// nothing to do, or [`Error::TooManyNodes`] when that is because the
+    /// store holds tables of more than [`MAX_NODES`](Db::MAX_NODES) nodes.
+    /// [`Error::TableTooLarge`] when the table's index or
     /// range-tombstone section would overflow its budget.
     /// [`Error::Device`] on I/O failure.
     pub async fn flush(&mut self) -> Result<(), Error<D::Error>> {

@@ -122,6 +122,13 @@ What to design around:
   table. A fuller store gets `RegionFull`: delete, archive or grow the
   region, up to `MAX_USEFUL_DEVICE_BLOCKS` (see [Flash](#flash)). Past
   that, a bigger region holds no more.
+- **At most `MAX_NODES` nodes in one store** (`levels ×
+  tables_per_level − 3`: 13 at the defaults, 1 on a 4-slot shape). This
+  concerns replicas (`ingest_table`) and hosts that `stamp_table`:
+  compaction never merges two nodes' tables, so each node keeps a table
+  slot for good. `ingest_table` refuses one more with `TooManyNodes`. A
+  bigger region does not raise it; more `levels` or `tables_per_level`
+  do.
 - **Keys and values have compile-time maximums.**
 - **At most eight live snapshots.**
 - **A batch, or one `write_group` call, is at most 16 WAL blocks**
@@ -414,6 +421,7 @@ real-time deadlines around a write that triggers a flush.
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
+| `TooManyNodes { nodes, max }` | tables of more nodes than the shape holds (`MAX_NODES`) | archive every table of a node, or build with more `levels` or `tables_per_level`. Deleting, or a bigger region, does not help. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |

@@ -26,7 +26,7 @@ fn display_names_the_reason_and_the_remedy() {
 
 #[test]
 fn every_variant_has_a_message() {
-    let all: [Error<Dev>; 29] = [
+    let all: [Error<Dev>; 30] = [
         Error::KeyTooLarge { len: 1, max: 0 },
         Error::ValueTooLarge { len: 1, max: 0 },
         Error::EmptyKey,
@@ -40,6 +40,7 @@ fn every_variant_has_a_message() {
         Error::WalFull,
         Error::NeedsCompaction,
         Error::RegionFull,
+        Error::TooManyNodes { nodes: 2, max: 1 },
         Error::SnapshotLimit,
         Error::ManifestFull,
         Error::TableTooLarge,
