@@ -67,12 +67,15 @@ impl<D: BlockDevice, const BLOCK: usize> BlockDevice for FlushCount<D, BLOCK> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TestError;
 
-/// Device wrapper whose flush always fails.
-struct FailFlush<const BLOCK: usize>;
+/// Device wrapper whose flush always fails, after the one the first
+/// `open()` makes for its manifest (ADR-0086).
+struct FailFlush<const BLOCK: usize> {
+    opened: bool,
+}
 
 impl<const BLOCK: usize> FailFlush<BLOCK> {
     const fn new() -> Self {
-        Self
+        Self { opened: false }
     }
 }
 
@@ -102,12 +105,17 @@ impl<const BLOCK: usize> BlockDevice for FailFlush<BLOCK> {
     }
 
     fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if !self.opened {
+            self.opened = true;
+            return Poll::Ready(Ok(()));
+        }
         Poll::Ready(Err(TestError))
     }
 }
 
 /// Device wrapper whose flush fails `failures` times with [`TestError`]
-/// after the first `skip` flushes pass through, then passes through to the
+/// after the first `skip` flushes (the first `open()` makes one,
+/// ADR-0086) pass through, then passes through to the
 /// inner device. Lets a test fail one host-initiated `Drainer::flush`
 /// (which issues several device flushes) while earlier sweep WAL flushes
 /// succeed, then succeed on retry.
@@ -178,15 +186,20 @@ impl<D: BlockDevice<Error = core::convert::Infallible>> BlockDevice for FailFlus
 }
 
 /// Device wrapper whose flush returns `Pending` a set number of times
-/// before completing. Lets a test observe the drainer mid-flush.
+/// before completing, after the one the first `open()` makes (ADR-0086). Lets a test observe the drainer mid-flush.
 struct PendingFlush<D, const BLOCK: usize> {
     inner: D,
     pending: usize,
+    opened: bool,
 }
 
 impl<D, const BLOCK: usize> PendingFlush<D, BLOCK> {
     const fn new(inner: D, pending: usize) -> Self {
-        Self { inner, pending }
+        Self {
+            inner,
+            pending,
+            opened: false,
+        }
     }
 }
 
@@ -213,7 +226,10 @@ impl<D: BlockDevice, const BLOCK: usize> BlockDevice for PendingFlush<D, BLOCK> 
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.pending > 0 {
+        if !self.opened {
+            self.opened = true;
+            self.inner.poll_flush(cx)
+        } else if self.pending > 0 {
             self.pending -= 1;
             Poll::Pending
         } else {
@@ -305,7 +321,8 @@ fn sweep_drains_batch_with_one_flush() {
 
     // One flush for the whole sweep (SPEC §11).
     let db = drainer.into_db();
-    assert_eq!(db.device().flushes(), 1, "one flush per sweep");
+    // The first is the first `open()`'s manifest (ADR-0086).
+    assert_eq!(db.device().flushes(), 1 + 1, "one flush per sweep");
 
     // The data is in the Db (memtable), visible via get.
     let mut buf = [0u8; 32];
@@ -355,7 +372,8 @@ fn sweep_applies_ttl_and_range_delete() {
 
     // One flush for the whole mixed sweep (SPEC §11).
     let db = drainer.into_db();
-    assert_eq!(db.device().flushes(), 1, "one flush per sweep");
+    // The first is the first `open()`'s manifest (ADR-0086).
+    assert_eq!(db.device().flushes(), 1 + 1, "one flush per sweep");
 
     let mut buf = [0u8; 32];
     let len = block_on(db.get(b"a", &mut buf))
@@ -979,7 +997,7 @@ fn stalled_flush_failure_acks_nothing() {
     // The two drain sweeps each issue one WAL flush first (probed). Fail
     // the next device flush — the first one inside `Db::flush`, which
     // aborts the whole host flush at once — then let the retry succeed.
-    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 2, 1);
+    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 1 + 2, 1);
     let mut db = horton::Db::<_, 512, 32, 32, 16, 1024, 2, 4, 64, 0>::new(device, test_config());
     block_on(db.open()).expect("db open must succeed");
     let mut drainer =
@@ -1088,8 +1106,8 @@ fn ordered_prefix_durable_only_after_flush() {
     let ring = Ring::<8>::new();
     let durable = AtomicU32::new(0);
 
-    // Flush pends once: Db::open does not flush, so the first flush poll
-    // is the sweep's Db::write.
+    // Flush pends once: the device lets open's flush through, so the next flush
+    // poll is the sweep's Db::write.
     let device = PendingFlush::<_, 512>::new(MemDevice::<512>::new(), 1);
     let mut db = horton::Db::<_, 512, 32, 32, 16, 1024, 2, 4, 64, 0>::new(device, test_config());
     block_on(db.open()).expect("db open must succeed");
@@ -2048,7 +2066,7 @@ fn resume_retries_the_batch_after_a_device_error() {
     // calls `resume`. The next sweep writes the same batch. `durable`
     // moves on, and no ticket is lost.
     let (ring, durable) = setup::<8>();
-    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 0, 1);
+    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 1, 1);
     let mut db = horton::Db::<_, 512, 32, 32, 16, 1024, 2, 4, 64, 0>::new(device, test_config());
     block_on(db.open()).expect("db open must succeed");
     let mut drainer =
@@ -2576,7 +2594,7 @@ fn device_error_in_a_split_write_keeps_every_ticket() {
     // `resume` then writes all eight tickets in order.
     let ring = Ring::<16>::new();
     let durable = AtomicU32::new(0);
-    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 0, 1);
+    let device = FailFlushNTimes::new(MemDevice::<512>::new(), 1, 1);
     let mut db = horton::Db::<_, 512, 32, 32, 4, 1024, 2, 4, 64, 0>::new(device, test_config());
     block_on(db.open()).expect("db open must succeed");
     let mut drainer =
