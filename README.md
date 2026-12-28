@@ -553,7 +553,9 @@ and a table of erases per sector, by region, follows.
 `--s3 s3://bucket/prefix` archives to S3 or a compatible store, signed by
 `curl --aws-sigv4`, so the example needs no crates;
 [`cloud.rs`](examples/flight_recorder/cloud.rs) lists the variables it
-reads. The recorder's shape, layout, key schema and archive object are
+reads. A blank flash (a new chip, or `--fresh`) starts a new recording
+with its own id in its objects' names, so recordings can share a prefix,
+and `restore` rebuilds each one (ADR-0069). The recorder's shape, layout, key schema and archive object are
 defined once, in [`format.rs`](examples/flight_recorder/format.rs), which
 both browser modules compile too.
 

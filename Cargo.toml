@@ -55,6 +55,11 @@ multiwriter = []
 name = "kvstore"
 test = true
 
+# The flight recorder tests its restarts.
+[[example]]
+name = "flight_recorder"
+test = true
+
 [[bench]]
 name = "write_path"
 harness = false
