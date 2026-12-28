@@ -512,7 +512,10 @@ an open request has work.
   false claim answers from the tables alone.
 - **Scans** (`Scan`, `RevScan`): a merge over the memtable and one
   cursor per table in caller-owned state, same winner rule, skipping
-  hidden keys; `BufferTooSmall` never consumes an entry. A scan holds
+  hidden keys; `BufferTooSmall` never consumes an entry. A call that
+  failed on a device read, or whose future was dropped, can be made
+  again: the scan finishes moving off the last key at the start of a
+  call, before it looks at any other (ADR-0082). A scan holds
   one decoded block of its own; `use_block_pool` lends it more, so a
   table's block stays decoded while the merge is at another table. A
   forward seek reads the tables whose range holds `start`; a table that
