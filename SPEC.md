@@ -353,7 +353,9 @@ without a `Db`) holds the level count there and is read as well.
   one is a fresh device. A copy that probes corrupt (or as another
   version's), and a body block that fails its check while decoding, are
   read again up to `RECOVERY_READS` times first, so a read glitch never
-  passes for a torn commit (ADR-0061). An intact first block with another
+  passes for a torn commit (ADR-0061). The next commit's `seq` skips whole
+  rounds of the copies past any a torn commit left in the copy it
+  overwrites, so two torn commits never pass as one copy (ADR-0086). An intact first block with another
   `layout` rejects the image (`LayoutChanged`). When no copy is intact, the
   copies and the WAL region are searched for such a block first. A fresh device gets its first commit, to copy 0, before
   `open()` returns (ADR-0086).

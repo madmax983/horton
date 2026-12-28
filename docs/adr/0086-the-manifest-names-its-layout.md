@@ -48,6 +48,18 @@ README is to erase the store. The data was intact.
   `ValueTooLarge { len, max }`, as it already failed compaction, instead
   of `BufferTooSmall`, which no buffer satisfied (digest 1).
 
+### Torn commits on both sides of a reopen
+
+A deterministic-simulation seed that this change shifted (`0xd57011c`)
+found an older bug. A power cut tore a manifest commit, and after the
+reopen the next commit took the same number, on the same copy. When the
+power failed there too, one block of each commit passed as one intact
+copy: a manifest that was never committed, and acknowledged writes behind
+its `wal_head` were gone. ADR-0058 had fixed this for a commit that fails
+without a reopen. Recovery now reads the copy the next commit will
+overwrite and numbers that commit above every block it finds there, by
+skipping whole rounds of the copies.
+
 ### Alternatives
 
 - *Store the fields, not a digest.* The error could name the setting.
@@ -62,7 +74,7 @@ README is to erase the store. The data was intact.
 - The first `open()` of a blank device reads its manifest and WAL regions
   (about an eighth of a whole-device layout), writes one block and
   flushes the device. An `open()` of a store that holds a manifest writes no more
-  than before. A device that refuses writes can no longer be opened
+  than before, and reads one manifest copy more. A device that refuses writes can no longer be opened
   blank.
 - An older build refuses an image (`CorruptManifest`) once this version
   has committed to it, so a firmware downgrade needs the data read out
@@ -86,6 +98,7 @@ README is to erase the store. The data was intact.
 
 ## References
 
-- Issue #148 (Snag report, digests 1 and 2); `tests/changed_layout.rs`.
+- Issue #148 (Snag report, digests 1 and 2); `tests/changed_layout.rs`,
+  `tests/manifest_commit_error.rs`.
 - SPEC §4.5 (manifest), §6 (errors), §7 (region layout).
-- ADR-0011 (multi-block manifest), ADR-0061 (recovery rereads).
+- ADR-0011 (multi-block manifest), ADR-0058 (failed commits), ADR-0061 (recovery rereads).

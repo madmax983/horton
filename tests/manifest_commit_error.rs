@@ -335,3 +335,119 @@ fn a_same_sequence_rewrite_is_never_mixed_with_the_failed_commit() {
     }
     assert!(mixed, "a same-number retry torn part way should mix");
 }
+
+/// A 512-byte device with a cache: a power cut keeps any subset of the
+/// writes since the last sync, here those `lands` names by number.
+struct Reorder {
+    inner: MemDevice<512>,
+    lands: u32,
+    writes: u32,
+}
+
+impl BlockDevice for Reorder {
+    type Error = Fault;
+    const BLOCK: usize = 512;
+
+    fn poll_read_block(
+        &self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Poll<Result<(), Fault>> {
+        let _ = self.inner.poll_read_block(cx, id, buf);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write_block(
+        &mut self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &[u8],
+    ) -> Poll<Result<(), Fault>> {
+        if self.lands & (1 << self.writes) != 0 {
+            let _ = self.inner.poll_write_block(cx, id, buf);
+        }
+        self.writes += 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Fault>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Two power cuts in a row, each inside a manifest commit, with a reopen
+/// between them. RED: the second commit took the number of the first (the
+/// newest whole copy's plus one) and went to the same copy, so a block
+/// each of the two landed passed as one copy, a manifest never committed:
+/// acknowledged writes behind its `wal_head` were gone (DST seed
+/// 0xd57011c). GREEN: recovery numbers past every block a torn commit left
+/// in the copy the next one overwrites.
+#[test]
+fn commits_torn_on_both_sides_of_a_reopen_are_never_mixed() {
+    let stride = BigManifest::max_blocks::<512>();
+    for layout in [
+        horton::ManifestLayout::pair(0, stride),
+        horton::ManifestLayout::ring(0, 3),
+    ] {
+        let mut scratch = [0u8; 512];
+        let mut whole = Reorder {
+            inner: MemDevice::new(),
+            lands: u32::MAX,
+            writes: 0,
+        };
+        let mut m = BigManifest::new();
+        for id in 0..8 {
+            whole.writes = 0;
+            let mut e = horton::ManifestEdit::new();
+            e.add::<Fault>(1, big_ref(id)).unwrap();
+            block_on(m.commit_edit(&e, &mut whole, &mut scratch, layout)).unwrap();
+        }
+        let base = whole.inner;
+        // Reopens `inner`, then commits one more table, of which only the
+        // blocks in `lands` reach the medium.
+        let mut commit = |inner: &MemDevice<512>, id: u32, lands: u32| {
+            let mut dev = Reorder {
+                inner: inner.clone(),
+                lands,
+                writes: 0,
+            };
+            let (mut m, _) =
+                block_on(BigManifest::recover_from(&mut dev, &mut scratch, layout)).unwrap();
+            let mut e = horton::ManifestEdit::new();
+            e.add::<Fault>(1, big_ref(id)).unwrap();
+            block_on(m.commit_edit(&e, &mut dev, &mut scratch, layout)).unwrap();
+            (dev.inner, dev.writes)
+        };
+        let blocks = commit(&base, 8, 0).1;
+        assert!((2..5).contains(&blocks), "a copy spans {blocks} blocks");
+        let all = (1 << blocks) - 1;
+        let old: Vec<u32> = (0..8).collect();
+        for first in 0..all {
+            let (torn, _) = commit(&base, 8, first);
+            for second in 0..=all {
+                let (dev, _) = commit(&torn, 9, second);
+                // And once more, over what two torn commits left.
+                for third in 0..=all {
+                    let (dev, _) = commit(&dev, 10, third);
+                    let ids = ids_of(dev, layout);
+                    let ok = ids.starts_with(&old)
+                        && [&[][..], &[9], &[10], &[9, 10]].contains(&&ids[8..]);
+                    assert!(ok, "landed {first:b}, {second:b}, {third:b}: {ids:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The tables of the manifest recovery finds on `dev`.
+fn ids_of(dev: MemDevice<512>, layout: horton::ManifestLayout) -> Vec<u32> {
+    let mut dev = Reorder {
+        inner: dev,
+        lands: 0,
+        writes: 0,
+    };
+    let mut scratch = [0u8; 512];
+    let (m, _) = block_on(BigManifest::recover_from(&mut dev, &mut scratch, layout)).unwrap();
+    m.level(1).unwrap().iter().map(|t| t.id).collect()
+}

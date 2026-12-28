@@ -1325,7 +1325,9 @@ impl<
         if fresh {
             // Nothing was ever committed: the whole WAL region is live.
             self.manifest.set_wal_head(self.cfg.wal_start);
-            self.manifest.begin_at_copy_0(layout);
+            self.manifest
+                .begin_at_copy_0(self.wal.device(), self.get_scratch.get_mut(), layout)
+                .await?;
         }
         let recovered_seq = self.manifest.seq();
         // Rebuild the used set: every live table must sit wholly inside its

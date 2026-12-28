@@ -540,7 +540,9 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         Ok(())
     }
 
-    /// Manifest sequence number (bumped per commit).
+    /// Manifest sequence number: the next commit takes the one after it.
+    /// Bumped per commit, and by whole rounds of the copies when recovery
+    /// finds that a torn commit used the next one.
     #[must_use]
     pub const fn seq(&self) -> u64 {
         self.seq
@@ -1206,7 +1208,50 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             return Err(Error::CorruptManifest);
         }
         out.seq = seq;
+        out.number_past_torn(&*device, scratch, layout).await?;
         Ok((out, false))
+    }
+
+    /// Makes the next commit's number higher than every number left in the
+    /// copy it overwrites, by skipping whole rounds of the copies.
+    ///
+    /// A power cut inside a commit can leave any of its blocks there under
+    /// the number after this manifest's. Reused, that number would let a
+    /// second torn commit's blocks pass with them as one copy, as after a
+    /// failed commit ([`recommit_after_failure`](Self::recommit_after_failure)).
+    /// Costs a read of one copy.
+    async fn number_past_torn<D: BlockDevice, const BLOCK: usize>(
+        &mut self,
+        device: &D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+    ) -> Result<(), Error<D::Error>> {
+        let copies = u64::from(layout.copies());
+        let stride = Self::max_blocks::<BLOCK>();
+        let next = self.seq.saturating_add(1);
+        // `next % copies < copies <= u32::MAX`: the narrowing is exact.
+        #[allow(clippy::cast_possible_truncation)]
+        let start = layout.copy_start((next % copies) as u32, stride);
+        for id in start..start.saturating_add(stride) {
+            // A glitch must not hide a number (ADR-0061).
+            for _ in 0..RECOVERY_READS {
+                read_block(device, id, scratch).await?;
+                if let Some(head) = check_block(scratch) {
+                    if head.seq > self.seq {
+                        let rounds = (head.seq - self.seq).div_ceil(copies);
+                        self.seq = rounds
+                            .checked_mul(copies)
+                            .and_then(|skip| self.seq.checked_add(skip))
+                            .ok_or(Error::CounterExhausted)?;
+                    }
+                    break;
+                }
+                if is_blank(scratch) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks one copy: blank, intact (with its `seq` and block count), or
@@ -1297,10 +1342,17 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     }
 
     /// Makes the first commit of a device that holds no manifest go to copy
-    /// 0, which is where every layout looks first for a digest.
-    pub(crate) fn begin_at_copy_0(&mut self, layout: ManifestLayout) {
+    /// 0, which is where every layout looks first for a digest, under a
+    /// number no torn first commit left there.
+    pub(crate) async fn begin_at_copy_0<D: BlockDevice, const BLOCK: usize>(
+        &mut self,
+        device: &D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+    ) -> Result<(), Error<D::Error>> {
         // The next sequence number, `copies`, is copy 0's.
         self.seq = u64::from(layout.copies()) - 1;
+        self.number_past_torn(device, scratch, layout).await
     }
 
     /// Commits to the two-copy manifest at blocks `a` and `b`: shorthand

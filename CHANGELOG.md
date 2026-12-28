@@ -32,6 +32,12 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **Two power cuts in a row, each inside a manifest commit, no longer
+  lose acknowledged writes.** After the reopen between them, the second
+  commit reused the number of the torn first one, and blocks of both could
+  pass as one manifest. Only shapes whose manifest spans several blocks
+  were affected. Recovery now numbers past what a torn commit left
+  (ADR-0086, `tests/manifest_commit_error.rs`).
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed
   its CRC once (a bit flipped on the bus) for a torn write: it stopped
