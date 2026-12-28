@@ -555,7 +555,7 @@ and a table of erases per sector, by region, follows.
 [`cloud.rs`](examples/flight_recorder/cloud.rs) lists the variables it
 reads. A blank flash (a new chip, or `--fresh`) starts a new recording
 with its own id in its objects' names, so recordings can share a prefix,
-and `restore` rebuilds each one (ADR-0069). The recorder's shape, layout, key schema and archive object are
+and `restore` rebuilds each one (ADR-0091). The recorder's shape, layout, key schema and archive object are
 defined once, in [`format.rs`](examples/flight_recorder/format.rs), which
 both browser modules compile too.
 
