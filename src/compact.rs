@@ -2442,8 +2442,9 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
         init_cursor(self.device, raw, tref, &mut self.cur).await
     }
 
-    /// The parked entry's key, sequence, and tombstone flag, or `None`
-    /// when the table is exhausted.
+    /// The parked entry's key, its sequence, and whether it can make the
+    /// key read as missing (a tombstone, or a value with an expiry), or
+    /// `None` when the table is exhausted.
     #[must_use]
     pub(crate) fn head(&self) -> Option<(&[u8], u64, bool)> {
         if !self.cur.live {
@@ -2452,7 +2453,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
         Some((
             &self.cur.key[..self.cur.key_len],
             self.cur.seq,
-            self.cur.tombstone,
+            self.cur.tombstone || self.cur.expire_at != 0,
         ))
     }
 

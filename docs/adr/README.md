@@ -79,6 +79,7 @@ history keeps it); its §9 milestone log now lives in
 | [0066](0066-detached-quanta-check-the-manifest.md) | A detached merge quantum checks its job against the manifest it is given: if a live input is gone or a live table holds a block of its output, it writes nothing, returns `NeedsDb` and gives the job up (a reopened `Db` costs work, not data) |
 | [0067](0067-one-nodes-tables-are-disjoint-within-a-level.md) | Below level 0 only one node's tables must be disjoint (in key order); other nodes' tables may overlap, and a job's targets and neighbours are its own node's tables, so interleaved nodes no longer wedge the store (#102). `ingest_table` gives each copy a fresh local id and returns `Ingested { id, attached }`; `IngestConflict` is gone. The in-store conflation gap is documented; format unchanged |
 | [0068](0068-slots-fit-compactions-floor.md) | `MIN_SLOT_BLOCKS` is the larger of the flush bound and compaction's floor (full bloom + index + footer + `key_run_blocks(0)` + one range-tombstone block); the ESP32-S3 profile's minimum rises from 93 blocks, layouts above it are unchanged, smaller devices get `BadConfig` (issue #107) |
+| [0079](0079-archives-review-expiring-values.md) | `archive_commit` refuses (`WouldResurrect`) exactly the tables whose removal could turn a missing key into an older value at some `now`: a value with an expiry over an older one that outlives it counts, like a tombstone (#139). A plain overwrite still archives and is documented; signature and format unchanged |
 
 ## Adding a record
 

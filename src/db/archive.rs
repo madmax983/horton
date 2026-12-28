@@ -8,6 +8,7 @@ use crate::compact::{EntryStream, ranges_overlap};
 use crate::device::BlockDevice;
 use crate::error::Error;
 use crate::manifest::{KeyBound, ManifestEdit, TableRef};
+use crate::model::model_archive_reveals;
 use crate::sstable;
 /// A plan to archive (upload, then forget) one sealed `SSTable`.
 ///
@@ -507,12 +508,15 @@ impl<
     /// already remote). The commit never runs before the upload is
     /// confirmed, so no crash can lose acknowledged data.
     ///
-    /// Tombstone rule: the commit drops the table's tombstones from local
-    /// view, so [`archive_commit`](Db::archive_commit) refuses
+    /// Resurrection rule: the commit drops the table's tombstones and
+    /// expiring values from local view, so
+    /// [`archive_commit`](Db::archive_commit) refuses
     /// ([`Error::WouldResurrect`]) a table whose point or range tombstones
     /// still hide a value in any other table, the memtable, or any live
-    /// snapshot. Insert-only workloads — sensor logs with timestamp keys —
-    /// never trip it; with deletes, compact the table down first.
+    /// snapshot, and one that holds a value with an expiry over an older
+    /// value that outlives it (ADR-0079). Workloads that write each key
+    /// once — sensor logs with timestamp keys — never trip it; with
+    /// deletes, or TTLs on rewritten keys, compact the table down first.
     #[must_use]
     pub fn archive_plan(&self, level: usize, table_id: u32) -> Option<ArchivePlan<KEY_MAX>> {
         let tables = self.manifest.level(level)?;
@@ -533,12 +537,27 @@ impl<
     /// committed, or when a concurrent compaction already merged it away —
     /// the uploaded bytes are still a valid copy of that data).
     ///
+    /// A missing key stays missing: a table that hides an older value
+    /// behind a tombstone or an expiry is refused. A key that still
+    /// *has* a value can go back to an older one: when this table's
+    /// version overwrote a version another table holds, reads return that
+    /// older version once this one is archived. To avoid it, compact the
+    /// versions together first, or archive the deepest level first and,
+    /// within a level, the lowest [`max_seq`](TableRef::max_seq) first.
+    /// `max_seq` alone is not enough across levels, and no order covers
+    /// tables that came in through [`ingest_table`](Db::ingest_table),
+    /// which join level 0 whatever their age (ADR-0079).
+    ///
     /// Archiving an input of the in-flight compaction job aborts the job
     /// (its merge still reads the table); a later `compact_step` selects
     /// afresh.
     ///
     /// # Errors
     ///
+    /// [`Error::WouldResurrect`] when removing the table could make a
+    /// missing key read as an older value, now or once a value in the
+    /// table expires; nothing changed. Compact first
+    /// ([`request_compaction`](Db::request_compaction)), then archive.
     /// [`Error::Device`] on I/O failure. The manifest write is atomic:
     /// either the table is gone (all of it) or it is still fully present.
     pub async fn archive_commit(
@@ -550,7 +569,7 @@ impl<
         let Some(plan) = self.archive_plan(level, table_id) else {
             return Ok(false);
         };
-        // Tombstone-rule enforcement (v0.12): refuse to remove a table
+        // Resurrection-rule enforcement (v0.12): refuse to remove a table
         // whose deletion would resurrect a shadowed value in any live
         // view. v0.10's "only deeper tables are hazardous" prose was
         // incomplete — a same-level, shallower, or re-ingested older copy
@@ -583,15 +602,14 @@ impl<
         Ok(true)
     }
 
-    /// Tombstone-rule enforcement for [`Db::archive_commit`].
+    /// Resurrection-rule enforcement for [`Db::archive_commit`].
     ///
-    /// Streams every tombstone in `candidate` and, for the live view and
-    /// every registered snapshot watermark, compares the current read
-    /// against a read excluding the candidate table. If the current view
-    /// is deleted but the exclusion reveals a value, removing the
-    /// candidate would resurrect that value and the archival is refused
-    /// with [`Error::WouldResurrect`]. Pure reads; the database is
-    /// untouched.
+    /// Streams every tombstone and expiring value in `candidate` and, for
+    /// the live view and every registered snapshot watermark, compares the
+    /// current read against a read excluding the candidate table. If the
+    /// key reads as missing, now or once its value expires, and the
+    /// exclusion reveals a value then, the archival is refused with
+    /// [`Error::WouldResurrect`]. Pure reads; the database is untouched.
     async fn check_no_resurrection(
         &self,
         candidate: &TableRef<KEY_MAX>,
@@ -604,7 +622,33 @@ impl<
             .await
     }
 
-    /// The point-tombstone half of [`check_no_resurrection`]: its own
+    /// Whether `key`, read at `view`, could go from missing to a value
+    /// when `candidate` is removed, at any `now`
+    /// ([`model_archive_reveals`]). The read without the candidate comes
+    /// first: it finds nothing for a key written once, the common case,
+    /// and settles the answer alone.
+    async fn removal_reveals(
+        &self,
+        candidate: &TableRef<KEY_MAX>,
+        key: &[u8],
+        val: &mut [u8; VAL_MAX],
+        view: u64,
+    ) -> Result<bool, Error<D::Error>> {
+        // `now = 0` suppresses nothing: the rule compares the expiries.
+        let after = self
+            .read_point(key, val, view, 0, Some(candidate.id))
+            .await?;
+        if after.is_none() {
+            return Ok(false);
+        }
+        let before = self.read_point(key, val, view, 0, None).await?;
+        Ok(model_archive_reveals(
+            before.map(|h| h.expire_at),
+            after.map(|h| h.expire_at),
+        ))
+    }
+
+    /// The point-entry half of [`check_no_resurrection`]: its own
     /// future, so the entry stream's block buffers and the rdel half's
     /// block buffer never coexist in the caller's future.
     ///
@@ -632,13 +676,13 @@ impl<
             .await?;
         // Copy the head key out so the stream borrow ends before the
         // read probes below.
-        while let Some((k, seq, tombstone)) = stream.head() {
+        while let Some((k, seq, can_hide)) = stream.head() {
             let klen = k.len();
             key[..klen].copy_from_slice(k);
-            if tombstone {
+            if can_hide {
                 // The live view plus every registered snapshot watermark.
                 // Both probes use the same view watermark: a view whose
-                // watermark predates the tombstone cannot see it and is
+                // watermark predates the entry cannot see it and is
                 // skipped, and for every other view the two reads differ
                 // only by the candidate. (Reading the alternate at
                 // `view.min(seq)` would hide later protective tombstones
@@ -649,16 +693,13 @@ impl<
                     if seq > view {
                         continue;
                     }
-                    let cur_hit = self.read_point(&key[..klen], val, view, 0, None).await?;
-                    if cur_hit.is_none() {
-                        let alt_hit = self
-                            .read_point(&key[..klen], val, view, 0, Some(candidate.id))
-                            .await?;
-                        if alt_hit.is_some() {
-                            return Err(Error::WouldResurrect {
-                                table: candidate.id,
-                            });
-                        }
+                    if self
+                        .removal_reveals(candidate, &key[..klen], val, view)
+                        .await?
+                    {
+                        return Err(Error::WouldResurrect {
+                            table: candidate.id,
+                        });
                     }
                 }
             }
@@ -789,14 +830,11 @@ impl<
                 }
                 let klen = k.len();
                 key[..klen].copy_from_slice(k);
-                let cur_hit = self.read_point(&key[..klen], val, view, 0, None).await?;
-                if cur_hit.is_none() {
-                    let alt_hit = self
-                        .read_point(&key[..klen], val, view, 0, Some(candidate.id))
-                        .await?;
-                    if alt_hit.is_some() {
-                        return Err(refuse());
-                    }
+                if self
+                    .removal_reveals(candidate, &key[..klen], val, view)
+                    .await?
+                {
+                    return Err(refuse());
                 }
             }
         }
