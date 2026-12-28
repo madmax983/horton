@@ -395,10 +395,17 @@ impl<
     /// know at write time. A stamp may fill in a missing piece once — the
     /// wall on an own-node `(node, 0)` flush output, or the whole origin
     /// on a legacy `(0, 0)` table — but a set `node_id` never changes
-    /// hands and a set wall never moves.
+    /// hands and a stamp never replaces a set wall.
     ///
     /// The stamp is a position-preserving manifest edit (one atomic
-    /// manifest write): the table keeps its level and slot. A claim of a
+    /// manifest write): the table keeps its level and slot. Filling in a
+    /// wall is safe while a compaction job reads the table, detached or
+    /// not: the job goes on, and its outputs take the wall. Versions the
+    /// job has already moved into a committed output are covered too: the
+    /// same write raises the wall of every table of the node whose
+    /// sequence range meets this table's (ADR-0076). Once compaction has
+    /// taken the whole table, the wall comes too late: the call returns
+    /// `Ok(false)` and changes nothing. A claim of a
     /// legacy table aborts any compaction job in flight (what it
     /// committed stays; the next step selects afresh). Returns
     /// `Ok(true)` when stamped, `Ok(false)` when the table id is not

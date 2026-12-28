@@ -13,6 +13,18 @@ misread (SPEC §4.5).
 
 ### Fixed
 
+- **A wall stamped while compaction reads the table is no longer lost**
+  (issue #135). A job took its outputs' `seal_wall` from its inputs once,
+  at the start. A `stamp_table` that landed later returned `Ok(true)` and
+  reads reflected it, but the job's outputs kept the old wall, so an
+  older value from another node won the read afterwards. A job now reads
+  the walls again before each commit, the stamp also raises the wall of
+  outputs that already hold some of the table's versions, and a
+  tombstone whose wall may still rise is kept rather than dropped.
+  Multi-node stores that never stamp their own flushes keep tombstones
+  that overlap another node's tables. Single-node stores are unaffected
+  (ADR-0076, `tests/stamp_mid_compaction.rs`). Format unchanged.
+
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed
   its CRC once (a bit flipped on the bus) for a torn write: it stopped

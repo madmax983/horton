@@ -1361,7 +1361,7 @@ impl<
         c.out_lo = first;
         c.bottommost = self.is_bottommost_output(tgt, first, last);
         // Jobs are pure-node (see `try_select`): every input shares one
-        // node, and the output inherits it. `job_max_wall` is the
+        // node, and the output inherits it. `job_drop_wall` is the
         // conservative wall for dropped pieces (see `RdelDrop`). The
         // drop gates come after: they are relative to the job's node.
         c.job_node = if c.n_src > 0 {
@@ -1369,16 +1369,12 @@ impl<
         } else {
             0
         };
-        let mut max_wall = 0u64;
-        for i in 0..c.n_src {
-            max_wall = max_wall.max(c.inputs[i].tref.seal_wall);
-        }
-        for j in 0..c.n_tgt {
-            if let Some(t) = self.manifest.find_table(c.tgt[j]) {
-                max_wall = max_wall.max(t.seal_wall);
-            }
-        }
-        c.job_max_wall = max_wall;
+        c.job_max_wall = self.live_inputs_wall(c);
+        c.job_drop_wall = if self.wall_may_rise(c) {
+            u64::MAX
+        } else {
+            c.job_max_wall
+        };
         self.outside_set(c, first, last);
         // The version-retention set: snapshots live at select time pin this
         // job's keep-set. Watermarks are stored descending so the merge
@@ -1674,13 +1670,66 @@ impl<
             bloom_blocks: u16::try_from(done.bloom_blocks).map_err(|_| Error::TableTooLarge)?,
             bloom_k: done.bloom_k,
             bloom_len: done.bloom_len,
-            // The job is pure-node and `job_max_wall` is the maximum
-            // `seal_wall` over every table whose versions reach this
-            // output (inputs and overlapping targets): grouping-
-            // independent, and never below a contained version's wall.
             node_id: c.job_node,
-            seal_wall: c.job_max_wall,
+            seal_wall: self.output_wall(c),
         }))
+    }
+
+    /// The job's live input tables as the manifest holds them now.
+    fn live_inputs<'a, const CURSORS: usize>(
+        &'a self,
+        c: &'a Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> impl Iterator<Item = &'a TableRef<KEY_MAX>> {
+        let sources = c.inputs[..c.n_src]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| c.src_retired & (1u8 << i) == 0)
+            .map(|(_, input)| input.tref.id);
+        let targets = c.tgt[c.tgt_retired..c.n_tgt].iter().copied();
+        sources
+            .chain(targets)
+            .filter_map(|id| self.manifest.find_table(id))
+    }
+
+    /// The largest `seal_wall` over the job's live inputs.
+    fn live_inputs_wall<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> u64 {
+        self.live_inputs(c).map(|t| t.seal_wall).max().unwrap_or(0)
+    }
+
+    /// The wall of the job's next output: the maximum `seal_wall` over
+    /// every table whose versions reach it (inputs and overlapping
+    /// targets), so it is grouping-independent and never below a
+    /// contained version's wall. A stamp may have filled in an input's
+    /// wall since the job last read it, so the live ones are read again.
+    /// `job_max_wall` keeps those of the retired inputs: this ran before
+    /// the commit that retired them.
+    fn output_wall<const CURSORS: usize>(
+        &self,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> u64 {
+        c.job_max_wall = c.job_max_wall.max(self.live_inputs_wall(c));
+        c.job_max_wall
+    }
+
+    /// Whether a `stamp_table` still to come could raise the wall of one
+    /// of the job's inputs: the input itself has no wall yet, or a table
+    /// of its node that has none may share versions with it (see
+    /// [`Manifest::stage_stamp`]). A table flushed after this shares
+    /// none: its sequences are all newer.
+    fn wall_may_rise<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> bool {
+        self.live_inputs(c).any(|input| {
+            self.manifest.tables().iter().any(|t| {
+                t.seal_wall == 0
+                    && t.node_id == input.node_id
+                    && t.may_share_versions((input.min_seq, input.max_seq))
+            })
+        })
     }
 
     /// The largest last key of the job's live inputs: no key the job

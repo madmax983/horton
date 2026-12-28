@@ -79,6 +79,7 @@ history keeps it); its §9 milestone log now lives in
 | [0066](0066-detached-quanta-check-the-manifest.md) | A detached merge quantum checks its job against the manifest it is given: if a live input is gone or a live table holds a block of its output, it writes nothing, returns `NeedsDb` and gives the job up (a reopened `Db` costs work, not data) |
 | [0067](0067-one-nodes-tables-are-disjoint-within-a-level.md) | Below level 0 only one node's tables must be disjoint (in key order); other nodes' tables may overlap, and a job's targets and neighbours are its own node's tables, so interleaved nodes no longer wedge the store (#102). `ingest_table` gives each copy a fresh local id and returns `Ingested { id, attached }`; `IngestConflict` is gone. The in-store conflation gap is documented; format unchanged |
 | [0068](0068-slots-fit-compactions-floor.md) | `MIN_SLOT_BLOCKS` is the larger of the flush bound and compaction's floor (full bloom + index + footer + `key_run_blocks(0)` + one range-tombstone block); the ESP32-S3 profile's minimum rises from 93 blocks, layouts above it are unchanged, smaller devices get `BadConfig` (issue #107) |
+| [0076](0076-a-stamp-reaches-every-copy.md) | A wall filled in mid-compaction covers every copy of the table's versions: jobs re-read walls at each commit, the stamp raises same-node tables whose sequences meet the table's, and tombstones whose wall may still rise are kept (issue #135) |
 
 ## Adding a record
 
