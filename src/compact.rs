@@ -338,7 +338,8 @@ pub struct Compaction<
     pub(crate) meta_blocks: u64,
 }
 
-/// Where a scratch's job stands. `Split`, `Exhausted` and `Failed` are
+/// Where a scratch's job stands. `InStep` is left by a step whose future
+/// was dropped. `Split`, `Exhausted` and `Failed` are
 /// left by a detached merge quantum
 /// ([`Compaction::merge_detached`]) for the next
 /// [`Db::compact_step`](crate::db::Db::compact_step) to act on: the `Db`
@@ -350,6 +351,12 @@ pub(crate) enum State {
     Idle,
     /// A job is set up and its next step is a merge quantum.
     Merging,
+    /// A step or a detached quantum of the job is running. Between calls it
+    /// means that one's future was dropped at a device wait, with the
+    /// merge part way through a change to its cursors, its writer or its
+    /// output: the job cannot go on, and the next step abandons it
+    /// (ADR-0088).
+    InStep,
     /// A detached quantum found the output full at a key boundary.
     Split,
     /// A detached quantum exhausted every input.
@@ -647,6 +654,11 @@ impl<
     /// stands; this check turns the common way of breaking it from lost
     /// data into lost work (ADR-0066).
     ///
+    /// The future may be dropped at a device wait (ADR-0088). The job's
+    /// uncommitted output is then given up: [`wants_merge`](Self::wants_merge)
+    /// is false, and the next `compact_step` with this scratch selects
+    /// afresh.
+    ///
     /// # Errors
     ///
     /// As a merge step of `compact_step`: [`Error::CorruptBlock`] on a
@@ -671,8 +683,13 @@ impl<
             return Ok(Detached::NeedsDb);
         }
         let tgt_level = manifest.level(self.target_level).unwrap_or(&[]);
+        // Until the quantum returns: see `State::InStep`.
+        self.state = State::InStep;
         match self.merge_step(device, tgt_level).await {
-            Ok(MergeOutcome::More) => Ok(Detached::More),
+            Ok(MergeOutcome::More) => {
+                self.state = State::Merging;
+                Ok(Detached::More)
+            }
             Ok(MergeOutcome::Split) => {
                 self.state = State::Split;
                 Ok(Detached::NeedsDb)

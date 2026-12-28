@@ -239,6 +239,16 @@ flash use, pick 64 KiB or less.
 drain it before returning `Ready(Ok(()))`; one that returns early loses
 the "durable when the call returns" guarantee without any error.
 
+You may put a timeout around any `Db` call, or race it in a `select`. A
+call dropped at a device wait leaves what a call that failed with
+`Error::Device` leaves: a dropped write is not visible, and until the next
+successful `flush` it may come back at a reopen, whole or not at all.
+Carry on with the same `Db` (ADR-0088). Your device owes one thing in
+return: an operation whose caller stopped polling may still take effect,
+but never after a later operation has started. A DMA driver finishes or
+aborts the old transfer first. A dropped `compact_step` loses the merge
+work since its last committed output, so give it time for a step.
+
 For NOR flash, implement the smaller [`horton::flash::Flash`](src/flash.rs)
 trait (`SECTOR`, `read`, `erase_sector`, `program`) and wrap it in
 `FlashBlockDevice<F, BLOCK, N>`, which erases each sector before it
@@ -703,7 +713,8 @@ What the tests check:
   tears.
 - **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
   fixes a whole run of random writes, reads, flushes, compactions,
-  detached reads and detached merges, interleaved by a seeded scheduler
+  detached reads and detached merges, some of them dropped half way,
+  interleaved by a seeded scheduler
   over a block device, a volatile write cache or NOR flash that returns
   `Pending`, fails transiently and loses power at any write. Every read
   is checked against the model, and every reopen too. A failure prints

@@ -456,6 +456,9 @@ impl<
         if legacy_claim {
             self.abort_job();
         }
+        // After a failed or dropped commit, this one needs a number that
+        // commit did not use (ADR-0058).
+        self.settle_manifest().await?;
         self.commit_manifest(&edit).await?;
         Ok(true)
     }
@@ -570,6 +573,9 @@ impl<
             return Ok(false);
         }
         edit.raise_seq_high(self.next_seq);
+        // After a failed or dropped commit, this one needs a number that
+        // commit did not use (ADR-0058).
+        self.settle_manifest().await?;
         self.commit_manifest(&edit).await?;
         // Commit point passed: the edit is applied; free the table's slot
         // strictly after the visibility point.
