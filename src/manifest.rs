@@ -1279,15 +1279,13 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         for k in 0..layout.copies() {
             let start = layout.copy_start(k, stride);
             for id in start..start.saturating_add(stride) {
-                read_block(device, id, scratch).await?;
-                if starts_other_layout::<BLOCK>(scratch, digest) {
+                if holds_other_layout(device, id, scratch, digest).await? {
                     return Ok(true);
                 }
             }
         }
         for id in wal {
-            read_block(device, id, scratch).await?;
-            if starts_other_layout::<BLOCK>(scratch, digest) {
+            if holds_other_layout(device, id, scratch, digest).await? {
                 return Ok(true);
             }
         }
@@ -1896,6 +1894,27 @@ fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<B
         len,
         has_digest: magic == MANIFEST_MAGIC,
     })
+}
+
+/// Whether block `id` [`starts_other_layout`]. A block that is neither
+/// blank nor intact is read again first: a glitch on the bus must not hide
+/// the only copy left (ADR-0061).
+async fn holds_other_layout<D: BlockDevice, const BLOCK: usize>(
+    device: &D,
+    id: u64,
+    scratch: &mut [u8; BLOCK],
+    digest: u32,
+) -> Result<bool, Error<D::Error>> {
+    for _ in 0..RECOVERY_READS {
+        read_block(device, id, scratch).await?;
+        if starts_other_layout::<BLOCK>(scratch, digest) {
+            return Ok(true);
+        }
+        if is_blank(scratch) || check_block::<BLOCK>(scratch).is_some() {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 /// Reads one block.

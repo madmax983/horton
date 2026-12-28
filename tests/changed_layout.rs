@@ -263,6 +263,70 @@ fn a_lost_first_copy(erased: bool) {
     assert!(torn > 1, "copy 0 was never the older one");
 }
 
+/// A device whose read number `flip` of block `block` comes back with one
+/// bit wrong.
+struct Glitch {
+    inner: MemDevice<512>,
+    block: u64,
+    flip: usize,
+    reads: core::cell::Cell<usize>,
+}
+
+impl BlockDevice for Glitch {
+    type Error = core::convert::Infallible;
+    const BLOCK: usize = 512;
+
+    fn poll_read_block(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        let r = self.inner.poll_read_block(cx, id, buf);
+        if id == self.block {
+            if self.reads.get() == self.flip {
+                buf[24] ^= 1;
+            }
+            self.reads.set(self.reads.get() + 1);
+        }
+        r
+    }
+
+    fn poll_write_block(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+        id: u64,
+        buf: &[u8],
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_write_block(cx, id, buf)
+    }
+
+    fn poll_flush(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_flush(cx)
+    }
+}
+
+/// With the first copy erased, one bad read of the surviving copy does not
+/// make the store an empty one (ADR-0061).
+#[test]
+fn a_read_glitch_does_not_hide_the_old_layout() {
+    let mut inner = store(cfg(), 8, false);
+    inner.blocks_mut()[0].fill(0xFF);
+    for flip in 0..3 {
+        let dev = Glitch {
+            inner: inner.clone(),
+            block: manifest_blocks() as u64 / 2,
+            flip,
+            reads: core::cell::Cell::new(0),
+        };
+        let mut db = Box::new(six_by_six::Db::new(dev, cfg()));
+        assert_eq!(block_on(db.open()).err(), Some(Error::LayoutChanged));
+    }
+}
+
 /// The first `open()` torn at its only manifest block leaves a device that
 /// opens again, empty.
 #[test]
