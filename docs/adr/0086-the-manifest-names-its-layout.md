@@ -34,11 +34,11 @@ README is to erase the store. The data was intact.
 - **A mismatch is `Error::LayoutChanged`**, a new variant whose remedy is
   the old settings. One intact first block of a copy is enough proof. The
   refused open writes nothing.
-- **No manifest is not yet an empty store.** When no copy is intact and
-  copy 0 is not blank, `open()` reads its manifest copies and its WAL
+- **No manifest is not yet an empty store.** When no copy is intact,
+  `open()` reads its manifest copies and its WAL
   region for a first block with another digest, or one too long for this
-  block size. That covers a power cut that tore copy 0 just before the
-  update, and a store written in larger blocks.
+  block size. That covers a power cut that tore copy 0, or came between
+  its erase and its rewrite, just before the update, and a store written in larger blocks.
 - **v0.20 to v0.22 images still open.** `hrtman11` differs only in that
   one field, so it is read, without a comparison. The next commits
   replace its copies. A manifest committed without a `Db`
@@ -59,8 +59,9 @@ README is to erase the store. The data was intact.
 
 ## Consequences
 
-- The first `open()` of a blank device writes one block and flushes the
-  device. An `open()` of a store that holds a manifest writes no more
+- The first `open()` of a blank device reads its manifest and WAL regions
+  (about an eighth of a whole-device layout), writes one block and
+  flushes the device. An `open()` of a store that holds a manifest writes no more
   than before. A device that refuses writes can no longer be opened
   blank.
 - An older build refuses an image (`CorruptManifest`) once this version
@@ -73,8 +74,12 @@ README is to erase the store. The data was intact.
   copy to blocks outside the store's old manifest and WAL regions (there
   is nothing to find where it looks); a v0.20 to v0.22 image until its
   copies have been rewritten, two commits for the default pair; and,
-  after a torn copy 0, an old second copy that lies outside the new
+  after a torn or erased copy 0, an old second copy that lies outside the new
   layout's manifest and WAL regions.
+- In those cases `open()` takes the store for empty, as before, but now
+  also writes its own manifest there, so the old settings are refused
+  afterwards. For a v0.20 to v0.22 store, update horton first and change
+  the layout in a later build.
 - Two layouts share a digest by chance once in 2^32. The checks from
   before (table slots, key bounds) still run after the digest.
 

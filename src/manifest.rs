@@ -1261,10 +1261,11 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// found no manifest holds one of another layout after all, in the
     /// blocks of this layout's copies or in `wal`. Copy 0 usually shows it
     /// at once, being where every [`whole_device`](crate::Config::whole_device)
-    /// layout keeps one; this is for a copy 0 that a power cut tore, or
-    /// that was written in larger blocks. A blank copy 0 is a device never
-    /// opened and costs one read; a torn one costs a read of the regions,
-    /// only until the open that follows rewrites it.
+    /// layout keeps one; this is for a copy 0 that a power cut tore or left
+    /// erased, or that was written in larger blocks. A blank copy 0 alone
+    /// does not mean a device never opened, so the first open of one reads
+    /// these regions too, once: it then writes the manifest that ends the
+    /// search.
     pub(crate) async fn finds_other_layout<D: BlockDevice, const BLOCK: usize>(
         device: &D,
         scratch: &mut [u8; BLOCK],
@@ -1275,10 +1276,6 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             return Ok(false);
         };
         let stride = Self::max_blocks::<BLOCK>();
-        read_block(device, layout.copy_start(0, stride), scratch).await?;
-        if is_blank(scratch) {
-            return Ok(false);
-        }
         for k in 0..layout.copies() {
             let start = layout.copy_start(k, stride);
             for id in start..start.saturating_add(stride) {

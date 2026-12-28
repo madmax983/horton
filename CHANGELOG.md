@@ -21,7 +21,7 @@ misread (SPEC §4.5).
   carries a digest of the layout, and a mismatch is the new
   `Error::LayoutChanged`: nothing is damaged or written, and the old
   settings still open the store. The first `open()` of a blank device now
-  writes one manifest block.
+  reads the manifest and WAL regions once and writes one manifest block.
 - **The manifest format is `hrtman12`.** Images from v0.20 to v0.22 open
   and keep their data. Those versions refuse an image once this one has
   committed to it.

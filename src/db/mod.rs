@@ -1254,8 +1254,9 @@ impl<
     /// fresh memtable, and resumes the sequence counter and the WAL append
     /// position. Idempotent.
     ///
-    /// A device that holds no manifest yet gets its first one here (one
-    /// block written and a device flush), so that the layout is on record
+    /// A device that holds no manifest yet is searched for one of another
+    /// layout (its manifest copies and WAL region are read once) and gets
+    /// its first one here (one block written and a device flush), so that the layout is on record
     /// before the first write is acknowledged (ADR-0086).
     ///
     /// The table region is laid out as `LEVELS * TABLES` equal slots (see

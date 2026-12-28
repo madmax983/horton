@@ -354,9 +354,8 @@ without a `Db`) holds the level count there and is read as well.
   version's), and a body block that fails its check while decoding, are
   read again up to `RECOVERY_READS` times first, so a read glitch never
   passes for a torn commit (ADR-0061). An intact first block with another
-  `layout` rejects the image (`LayoutChanged`). When no copy is intact and
-  copy 0 is not blank, the copies and the WAL region are searched for such
-  a block first. A fresh device gets its first commit, to copy 0, before
+  `layout` rejects the image (`LayoutChanged`). When no copy is intact, the
+  copies and the WAL region are searched for such a block first. A fresh device gets its first commit, to copy 0, before
   `open()` returns (ADR-0086).
 - **Staged edits:** a commit is described by a `ManifestEdit` (scalars,
   removals and narrowings as pool-position masks, at most one added ref).

@@ -225,11 +225,18 @@ fn smaller_blocks_are_refused() {
     assert!(longest > 484, "every block fitted: {longest}");
 }
 
-/// A power cut tears a rewrite of the first copy, and the next boot is a
-/// firmware with another layout. The first copy proves nothing and the
-/// second is not where the new layout looks; it is still found.
+/// A power cut tears a rewrite of the first copy, or stops it after the
+/// erase, and the next boot is a firmware with another layout. The first
+/// copy proves nothing and the second is not where the new layout looks;
+/// it is still found, and the old settings still open the store.
 #[test]
 fn a_torn_first_copy_does_not_hide_the_old_layout() {
+    for erased in [false, true] {
+        a_lost_first_copy(erased);
+    }
+}
+
+fn a_lost_first_copy(erased: bool) {
     let seq = |dev: &MemDevice<512>, copy: usize| {
         u64::from_le_bytes(dev.blocks()[copy][8..16].try_into().unwrap())
     };
@@ -241,7 +248,11 @@ fn a_torn_first_copy_does_not_hide_the_old_layout() {
             continue;
         }
         torn += 1;
-        dev.blocks_mut()[0][30..].fill(0x5A);
+        if erased {
+            dev.blocks_mut()[0].fill(0xFF);
+        } else {
+            dev.blocks_mut()[0][30..].fill(0x5A);
+        }
         let (old, _) = open_as!(base, dev.clone(), cfg());
         assert!(old.is_ok(), "the second copy carries the store: {old:?}");
         let (r, _) = open_as!(wide_keys, dev.clone(), cfg());
