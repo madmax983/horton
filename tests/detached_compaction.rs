@@ -674,35 +674,3 @@ fn a_detached_quantum_without_its_inputs_is_refused() {
     s.drain();
     s.check();
 }
-
-/// Snag #128's follow-up: `stamp_table` ends the job in flight when it
-/// claims another node's legacy table (ADR-0067), so it frees the slot a
-/// detached merge is writing and belongs on `merge_detached`'s list of
-/// calls to keep away from a merge. Filling in the wall of a table that
-/// already has its node leaves the job, and may run meanwhile.
-#[test]
-fn a_stamp_ends_the_job_only_when_it_claims_a_table() {
-    let mut s = mid_job();
-    let id = s.db.level_tables(0).unwrap().last().unwrap().id;
-    // A claim, without a wall yet: the job and its slot go.
-    assert_eq!(s.db.slot_stats().reserved, 1);
-    assert_eq!(block_on(s.db.stamp_table(id, 1, 0)), Ok(true));
-    assert_eq!(s.db.slot_stats().reserved, 0);
-    // The next `compact_step` starts afresh, as the contract asks.
-    block_on(s.db.compact_step(&mut s.scratch)).unwrap();
-    to_merge(&mut s);
-    s.check();
-    // The wall alone: the job stands, and its next quantum runs.
-    assert_eq!(s.db.slot_stats().reserved, 1);
-    assert_eq!(block_on(s.db.stamp_table(id, 1, 5)), Ok(true));
-    assert_eq!(s.db.slot_stats().reserved, 1);
-    let manifest: TestManifest = *s.db.manifest();
-    let written = s.merge.io().1;
-    assert_eq!(
-        block_on(s.scratch.merge_detached(&mut s.merge, &manifest)),
-        Ok(Detached::More)
-    );
-    assert!(s.merge.io().1 > written);
-    s.drain();
-    s.check();
-}

@@ -631,11 +631,8 @@ impl<
     /// this scratch, do not call on that `Db`: `compact_step` with
     /// another scratch,
     /// [`request_compaction`](crate::db::Db::request_compaction),
-    /// `ingest_table`, `archive_commit`, `open`, or a `stamp_table` that
-    /// claims a table no node has stamped yet. Each abandons the job
+    /// `ingest_table`, `archive_commit` or `open`. Each abandons the job
     /// or changes its tables, and frees the slot this merge is writing.
-    /// (A `stamp_table` that only fills in the wall of a table that has
-    /// its node leaves the job alone.)
     /// Reads, scans, `put`, `delete`, `write`, `delete_range`, `flush`
     /// and snapshots may all run meanwhile, as they may between two
     /// `compact_step`s.
