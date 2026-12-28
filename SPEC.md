@@ -325,19 +325,21 @@ order, in any share of the pool. Tables of different nodes (replica
 merging, §4.9) may overlap there; reads rank every covering table by
 version, so placement never changes an answer (ADR-0067).
 
-Storage (format `hrtman11`, ADR-0011): two or more **copies**
+Storage (format `hrtman12`, ADR-0011, ADR-0086): two or more **copies**
 (`ManifestLayout::pair` or `ManifestLayout::ring`), each
 `Manifest::max_blocks::<BLOCK>()` blocks long, the compile-time worst
 case. Block layout:
 
 ```
-magic: u64 = "hrtman11" | seq: u64 | index: u16 | count: u16 | len: u32
+magic: u64 = "hrtman12" | seq: u64 | index: u16 | count: u16 | len: u32
 | body chunk[len] | crc32: u32
 ```
 
 The body (concatenated chunks) is `wal_head u64 | next_table_id u32 |
-flushed_seq u64 | seq_high u64 | nlevels u32`, then per level `count u32`
-and its table refs.
+flushed_seq u64 | seq_high u64 | layout u32`, then per level `count u32`
+and its table refs. `layout` is the CRC-32 of what decides where the data
+is (§7). A `hrtman11` copy (v0.20 to v0.22, or a manifest committed
+without a `Db`) holds the level count there and is read as well.
 
 - **Commit:** write copy `(seq + 1) % copies` block by block (only the
   blocks the body fills), then `flush()`. It is the single atomic commit
@@ -351,7 +353,11 @@ and its table refs.
   one is a fresh device. A copy that probes corrupt (or as another
   version's), and a body block that fails its check while decoding, are
   read again up to `RECOVERY_READS` times first, so a read glitch never
-  passes for a torn commit (ADR-0061).
+  passes for a torn commit (ADR-0061). An intact first block with another
+  `layout` rejects the image (`LayoutChanged`). When no copy is intact and
+  copy 0 is not blank, the copies and the WAL region are searched for such
+  a block first. A fresh device gets its first commit, to copy 0, before
+  `open()` returns (ADR-0086).
 - **Staged edits:** a commit is described by a `ManifestEdit` (scalars,
   removals and narrowings as pool-position masks, at most one added ref).
   `commit_edit` encodes the manifest as the edit would leave it and
@@ -362,7 +368,7 @@ and its table refs.
   a foreign magic is rejected, never misread. The WAL's layout is
   versioned by the manifest's magic (its record magic stays `0x6C73`, and
   a foreign one reads as a torn tail): an intact manifest copy of another
-  version (`hrtman`, two other digits, a valid CRC) rejects the whole
+  version (`hrtman`, digits other than 11 and 12, a valid CRC) rejects the whole
   image, even beside a blank copy, rather than reading as a fresh
   device; a copy torn inside its magic is merely torn. A WAL with no
   manifest yet (never flushed) written by an older build holds only
@@ -612,6 +618,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `BatchTooLarge`, `BatchFull` | batch exceeds `GROUP_BLOCKS_MAX` WAL blocks or an empty memtable (or a record a block) / `OPS` | split it |
 | `Busy` | another `get` holds the shared read buffers | finish it, retry |
 | `BadConfig` | regions overlap or are too small | fix the `Config` |
+| `LayoutChanged` | the store was written under another layout (§7); nothing is damaged | open it with the settings that wrote it |
 | `NotOpen` | used before `open()` | call `open()` |
 | `WouldResurrect` | archive refused | see the API docs |
 | `KeyTooLarge`, `ValueTooLarge`, `EmptyKey`, `BufferTooSmall`, `BadBufferLen`, `BadLevel` | caller input | fix the call |
@@ -623,6 +630,13 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 so a compact-then-retry loop always makes progress.
 
 ## 7. Region layout (`Config`)
+
+Every manifest commit stores a digest of the layout: `BLOCK`, `KEY_MAX`,
+`LEVELS`, `TABLES`, the manifest copies' number and place, and the bounds
+of the WAL and table regions. `open()` refuses a store with another
+digest (`LayoutChanged`, ADR-0086). `VAL_MAX`, the memtable sizes, the
+bloom filter, the cache, `node_id` and the compression level are not part
+of it.
 
 `Config::whole_device(n)` gives the database blocks `0..n`; `Db::new`
 resolves it for the shape: the manifest copies at block 0, then the WAL,

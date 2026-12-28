@@ -40,6 +40,18 @@ enum Best {
     Value(usize),
 }
 
+/// A table's value that outgrew a `VAL_MAX` staging buffer: it was written
+/// under a larger `VAL_MAX`, and no buffer of the caller's would help.
+fn over_val_max<E, const VAL_MAX: usize>(e: Error<E>) -> Error<E> {
+    match e {
+        Error::BufferTooSmall { need } => Error::ValueTooLarge {
+            len: need,
+            max: VAL_MAX,
+        },
+        e => e,
+    }
+}
+
 /// Accumulator for [`Db::get_at`]'s multi-table read: the winning staged
 /// value bytes plus the version that won them. Bundled into one struct so
 /// `consider_table` stays under the argument-count lint. While a value is
@@ -416,7 +428,8 @@ impl<
             let mut spare = [0u8; VAL_MAX];
             let found = reader
                 .lookup_at(scratch, decomp, key, &mut spare, max_seq)
-                .await?;
+                .await
+                .map_err(over_val_max::<_, VAL_MAX>)?;
             if let sstable::Lookup::Value { len, seq, .. } = found
                 && wins(seq, acc.best_ver)
             {
@@ -426,7 +439,8 @@ impl<
         } else {
             reader
                 .lookup_at(scratch, decomp, key, &mut acc.stage, max_seq)
-                .await?
+                .await
+                .map_err(over_val_max::<_, VAL_MAX>)?
         };
         match found {
             sstable::Lookup::Value {

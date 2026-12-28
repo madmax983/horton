@@ -93,15 +93,17 @@ fn run_crashed(crash_at: usize) -> MemDevice<BLOCK> {
 
 /// Exhaustive: every crash point of put/put/flush.
 ///
-/// Write order: WAL(a)=#0, WAL(b)=#1, table blocks #2..#5, manifest=#6.
+/// Write order: the first `open()`'s manifest=#0 (ADR-0086), WAL(a)=#1,
+/// WAL(b)=#2, table blocks #3..#6, manifest=#7.
 /// The manifest commit is the last write, so a crash either lands it
 /// (post-flush: one L0 table, WAL head advanced, nothing replays) or drops
 /// it (pre-flush: no tables, the WAL replays the landed puts).
 #[test]
 fn crash_during_flush_is_atomic() {
     let w = count_writes();
-    // Sanity on the assumed layout: 2 WAL writes + 4 table blocks + 1 manifest.
-    assert_eq!(w, 7, "write count changed; oracle below needs updating");
+    // Sanity on the assumed layout: open's manifest + 2 WAL writes + 4 table
+    // blocks + 1 manifest.
+    assert_eq!(w, 8, "write count changed; oracle below needs updating");
 
     for crash_at in 0..=w {
         let dev = run_crashed(crash_at);
@@ -117,17 +119,17 @@ fn crash_during_flush_is_atomic() {
         } else {
             // Manifest commit dropped: pre-flush state, WAL replays.
             assert_eq!(rep.l0_tables, 0, "crash_at={crash_at}");
-            let landed = crash_at.min(2);
+            let landed = crash_at.saturating_sub(1).min(2);
             assert_eq!(rep.recovered_records, landed as u64, "crash_at={crash_at}");
         }
 
         // The key state is exactly the landed prefix in both cases: no
         // partial table is ever visible, no acknowledged write is lost.
         let mut want = BTreeMap::new();
-        if crash_at >= 1 {
+        if crash_at >= 2 {
             want.insert(b"a".to_vec(), b"1".to_vec());
         }
-        if crash_at >= 2 {
+        if crash_at >= 3 {
             want.insert(b"b".to_vec(), b"2".to_vec());
         }
         assert_eq!(map, want, "crash_at={crash_at}");
@@ -163,8 +165,8 @@ fn crash_across_two_flushes() {
     block_on(db.put(b"b", b"2")).unwrap();
     block_on(db.flush()).unwrap();
     let w = db.into_device().writes;
-    // 1 WAL + 4 table + 1 manifest, twice.
-    assert_eq!(w, 12, "write count changed; oracle below needs updating");
+    // open's manifest, then 1 WAL + 4 table + 1 manifest, twice.
+    assert_eq!(w, 13, "write count changed; oracle below needs updating");
 
     // No crash: two tables, nothing replays.
     // Crash at w-1: second manifest commit dropped → first manifest wins,

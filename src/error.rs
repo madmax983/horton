@@ -16,7 +16,9 @@ pub enum Error<E> {
         /// The configured maximum.
         max: usize,
     },
-    /// Value longer than the table's `VAL_MAX`.
+    /// Value longer than the table's `VAL_MAX`. From a read or a
+    /// compaction: the value was stored under a larger `VAL_MAX`, and
+    /// reads again once that is back.
     ValueTooLarge {
         /// Length of the rejected value in bytes.
         len: usize,
@@ -140,6 +142,16 @@ pub enum Error<E> {
     /// spans [`Manifest::max_blocks`](crate::Manifest::max_blocks) blocks).
     /// Nothing was read or written.
     BadConfig,
+    /// From [`Db::open`](crate::Db::open): the device holds a store written
+    /// under another layout. The block size, `KEY_MAX`, `LEVELS`, `TABLES`,
+    /// the number or place of the manifest copies, or a region's bounds
+    /// (which follow the device size under
+    /// [`Config::whole_device`](crate::Config::whole_device)) differ from
+    /// the ones it was written with. Nothing is damaged and nothing was
+    /// written. **Remedy:** open it with the settings that wrote it. To
+    /// change them, read the data out under the old settings, erase the
+    /// regions, and write it back under the new ones (ADR-0086).
+    LayoutChanged,
     /// Another point read on this [`Db`](crate::Db) holds the shared read
     /// buffers: two `get` futures were polled concurrently on one handle.
     /// Nothing was read. **Remedy:** finish the other read, then retry —
@@ -195,6 +207,7 @@ impl Error<core::convert::Infallible> {
             Self::WouldResurrect { table } => Error::WouldResurrect { table },
             Self::StampConflict { id } => Error::StampConflict { id },
             Self::BadConfig => Error::BadConfig,
+            Self::LayoutChanged => Error::LayoutChanged,
             Self::Busy => Error::Busy,
             Self::NotOpen => Error::NotOpen,
             Self::RingFull => Error::RingFull,
@@ -243,6 +256,9 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
                 write!(f, "table {id} is stamped with a different origin")
             }
             Self::BadConfig => f.write_str("config regions are empty, too small or overlap"),
+            Self::LayoutChanged => {
+                f.write_str("the store was written under another layout: open it with the old one")
+            }
             Self::Busy => f.write_str("another read holds the read buffers: retry"),
             Self::NotOpen => f.write_str("database is not open"),
             Self::RingFull => f.write_str("admission ring is full: let the drainer sweep"),

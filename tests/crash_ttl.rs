@@ -117,7 +117,8 @@ fn run_crashed(crash_at: usize) -> MemDevice<BLOCK> {
 
 /// Exhaustive: every crash point of a flush racing a TTL expiry.
 ///
-/// Write order: WAL(kt)=#0, WAL(k2)=#1, table blocks #2..#5, manifest=#6 —
+/// Write order: the first `open()`'s manifest=#0 (ADR-0086), WAL(kt)=#1,
+/// WAL(k2)=#2, table blocks #3..#6, manifest=#7 —
 /// the same shape as the plain flush. The oracle:
 /// - for `now >= expire_at` the TTL'd key is missing at EVERY crash
 ///   point, even when its WAL record landed and replayed: flush stores
@@ -128,8 +129,9 @@ fn run_crashed(crash_at: usize) -> MemDevice<BLOCK> {
 #[test]
 fn crash_during_ttl_flush_never_resurrects_nor_loses() {
     let w = count_writes();
-    // Sanity on the assumed layout: 2 WAL writes + 4 table blocks + 1 manifest.
-    assert_eq!(w, 7, "write count changed; oracle below needs updating");
+    // Sanity on the assumed layout: open's manifest + 2 WAL writes + 4 table
+    // blocks + 1 manifest.
+    assert_eq!(w, 8, "write count changed; oracle below needs updating");
 
     for crash_at in 0..=w {
         let dev = run_crashed(crash_at);
@@ -143,7 +145,7 @@ fn crash_during_ttl_flush_never_resurrects_nor_loses() {
             "crash_at={crash_at}"
         );
         // Not yet expired: visible exactly when the WAL write landed.
-        let want_ttl = if crash_at >= 1 {
+        let want_ttl = if crash_at >= 2 {
             Some(b"vt".to_vec())
         } else {
             None
@@ -154,7 +156,7 @@ fn crash_during_ttl_flush_never_resurrects_nor_loses() {
             "crash_at={crash_at}"
         );
         // The plain key: the landed-prefix rule.
-        let want_plain = if crash_at >= 2 {
+        let want_plain = if crash_at >= 3 {
             Some(b"v2".to_vec())
         } else {
             None
@@ -173,7 +175,7 @@ fn crash_during_ttl_flush_never_resurrects_nor_loses() {
             assert_eq!(rep.l0_tables, 0, "crash_at={crash_at}");
             assert_eq!(
                 rep.recovered_records,
-                crash_at.min(2) as u64,
+                crash_at.saturating_sub(1).min(2) as u64,
                 "crash_at={crash_at}"
             );
         }
