@@ -1025,10 +1025,14 @@ pub struct TableWriter<
     const BLOOM_BYTES: usize,
     const KEY_MAX: usize,
     I = [u8; BLOCK],
+    B = [u8; BLOCK],
 > {
     base: u64,
     k: u8,
-    data: [u8; BLOCK],
+    /// The data block being filled: owned by default, or lent as `index`
+    /// is ([`with_buffers`](Self::with_buffers)). All zero past `payload`
+    /// while entries are pushed.
+    data: B,
     /// The index block being built: owned by default, or a block the
     /// caller lends for the table's lifetime
     /// ([`with_index`](Self::with_index)). Its prior contents do not
@@ -1080,6 +1084,22 @@ impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize, I>
 where
     I: BorrowMut<[u8; BLOCK]>,
 {
+    /// Starts a table at `base` with `k` bloom probes per key, building
+    /// its index in `index`: a `&mut [u8; BLOCK]` the caller lends keeps
+    /// a block out of the writer, for a caller with a block idle for the
+    /// table's lifetime (a flush, ADR-0054). Its contents do not matter.
+    #[must_use]
+    pub const fn with_index(base: u64, k: u8, index: I) -> Self {
+        Self::over(base, k, index, [0u8; BLOCK])
+    }
+}
+
+impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize, I, B>
+    TableWriter<BLOCK, BLOOM_BYTES, KEY_MAX, I, B>
+where
+    I: BorrowMut<[u8; BLOCK]>,
+    B: BorrowMut<[u8; BLOCK]>,
+{
     /// Bloom probes per key for a table expected to hold `entries`
     /// entries: [`bloom_k`] for the filter such a table stores. Pass the
     /// result to [`new`](Self::new). An estimate that is off costs a few
@@ -1093,16 +1113,22 @@ where
     /// The filter bytes the writer fills: the full shape's.
     const FULL_BLOOM: usize = BloomShape::full(BLOOM_BYTES, BLOCK).len;
 
-    /// Starts a table at `base` with `k` bloom probes per key, building
-    /// its index in `index`: a `&mut [u8; BLOCK]` the caller lends keeps
-    /// a block out of the writer, for a caller with a block idle for the
-    /// table's lifetime (a flush, ADR-0054). Its contents do not matter.
+    /// [`with_index`](TableWriter::with_index) with the data block lent
+    /// too, so the writer holds no block at all: for a caller with two
+    /// blocks idle for the table's lifetime (`open()`). The
+    /// contents of neither matter.
     #[must_use]
-    pub const fn with_index(base: u64, k: u8, index: I) -> Self {
+    pub fn with_buffers(base: u64, k: u8, index: I, mut data: B) -> Self {
+        data.borrow_mut().fill(0);
+        Self::over(base, k, index, data)
+    }
+
+    /// A new writer over `index` and a zeroed `data`.
+    const fn over(base: u64, k: u8, index: I, data: B) -> Self {
         Self {
             base,
             k,
-            data: [0u8; BLOCK],
+            data,
             index,
             bloom: [0u8; BLOOM_BYTES],
             bloom_now: Self::FULL_BLOOM,
@@ -1257,11 +1283,12 @@ where
             self.nrestarts += 1;
         }
         let p = self.payload;
-        self.data[p..p + 2].copy_from_slice(&kl.to_le_bytes());
-        self.data[p + 2..p + 4].copy_from_slice(&vl.to_le_bytes());
-        self.data[p + 4..p + 12].copy_from_slice(&e.seq.to_le_bytes());
+        let data = self.data.borrow_mut();
+        data[p..p + 2].copy_from_slice(&kl.to_le_bytes());
+        data[p + 2..p + 4].copy_from_slice(&vl.to_le_bytes());
+        data[p + 4..p + 12].copy_from_slice(&e.seq.to_le_bytes());
         let ttl = !e.tombstone && e.expire_at != 0;
-        self.data[p + 12] = if e.tombstone {
+        data[p + 12] = if e.tombstone {
             Op::Delete
         } else if ttl {
             Op::PutTtl
@@ -1270,13 +1297,13 @@ where
         }
         .to_u8();
         let ko = p + ENTRY_HEADER;
-        self.data[ko..ko + e.key.len()].copy_from_slice(e.key);
+        data[ko..ko + e.key.len()].copy_from_slice(e.key);
         // Tombstones store no value bytes.
         let vlen = if e.tombstone { 0 } else { e.val.len() };
-        self.data[ko + e.key.len()..ko + e.key.len() + vlen].copy_from_slice(&e.val[..vlen]);
+        data[ko + e.key.len()..ko + e.key.len() + vlen].copy_from_slice(&e.val[..vlen]);
         if ttl {
             let eo = ko + e.key.len() + vlen;
-            self.data[eo..eo + 8].copy_from_slice(&e.expire_at.to_le_bytes());
+            data[eo..eo + 8].copy_from_slice(&e.expire_at.to_le_bytes());
         }
         if self.block_first_len == 0 {
             self.block_first[..e.key.len()].copy_from_slice(e.key);
@@ -1345,7 +1372,7 @@ where
         seal_block(
             device,
             id,
-            &mut self.data,
+            self.data.borrow_mut(),
             self.payload,
             Some(&self.restarts[..self.nrestarts]),
             compress,
@@ -1365,7 +1392,7 @@ where
         self.nrestarts = 0;
         self.block_first_len = 0;
         self.block_max_seq = 0;
-        self.data.fill(0);
+        self.data.borrow_mut().fill(0);
         Ok(())
     }
 
@@ -1376,7 +1403,7 @@ where
     /// `seal_data`.
     pub(crate) fn spare_block(&mut self) -> &mut [u8; BLOCK] {
         debug_assert_eq!(self.n, 0, "seal_data must run before spare_block");
-        &mut self.data
+        self.data.borrow_mut()
     }
 
     /// Writes the bloom, index, and footer blocks after the data section
@@ -1429,11 +1456,11 @@ where
         for i in 0..u64::from(shape.blocks) {
             let chunk = chunks.next().unwrap_or(&[]);
             let id = bloom_id.checked_add(i).ok_or(Error::TableTooLarge)?;
-            self.data.fill(0);
-            if let Some(dst) = self.data.get_mut(..chunk.len()) {
+            self.data.borrow_mut().fill(0);
+            if let Some(dst) = self.data.borrow_mut().get_mut(..chunk.len()) {
                 dst.copy_from_slice(chunk);
             }
-            seal_block(device, id, &mut self.data, chunk.len(), None, None).await?;
+            seal_block(device, id, self.data.borrow_mut(), chunk.len(), None, None).await?;
         }
 
         // Index block: the entries, then the trailer that locates them.
@@ -1455,16 +1482,24 @@ where
         // Footer block: magic | index | bloom | entry_count | k |
         // rdel_blocks | min_seq | bloom_len.
         let footer_id = index_id.checked_add(1).ok_or(Error::TableTooLarge)?;
-        self.data.fill(0);
-        self.data[0..8].copy_from_slice(&SSTABLE_MAGIC.to_le_bytes());
-        self.data[8..16].copy_from_slice(&index_id.to_le_bytes());
-        self.data[16..24].copy_from_slice(&bloom_id.to_le_bytes());
-        self.data[24..32].copy_from_slice(&self.entry_count.to_le_bytes());
-        self.data[32] = self.k;
-        self.data[33..37].copy_from_slice(&rdel_blocks.to_le_bytes());
-        self.data[37..45].copy_from_slice(&min_seq.to_le_bytes());
-        self.data[45..FOOTER_LEN].copy_from_slice(&bloom_len.to_le_bytes());
-        seal_block(device, footer_id, &mut self.data, FOOTER_LEN, None, None).await?;
+        self.data.borrow_mut().fill(0);
+        self.data.borrow_mut()[0..8].copy_from_slice(&SSTABLE_MAGIC.to_le_bytes());
+        self.data.borrow_mut()[8..16].copy_from_slice(&index_id.to_le_bytes());
+        self.data.borrow_mut()[16..24].copy_from_slice(&bloom_id.to_le_bytes());
+        self.data.borrow_mut()[24..32].copy_from_slice(&self.entry_count.to_le_bytes());
+        self.data.borrow_mut()[32] = self.k;
+        self.data.borrow_mut()[33..37].copy_from_slice(&rdel_blocks.to_le_bytes());
+        self.data.borrow_mut()[37..45].copy_from_slice(&min_seq.to_le_bytes());
+        self.data.borrow_mut()[45..FOOTER_LEN].copy_from_slice(&bloom_len.to_le_bytes());
+        seal_block(
+            device,
+            footer_id,
+            self.data.borrow_mut(),
+            FOOTER_LEN,
+            None,
+            None,
+        )
+        .await?;
 
         // Table blocks are durable before the manifest commit makes them
         // visible.

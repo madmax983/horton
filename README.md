@@ -330,6 +330,17 @@ blocks (664 KiB) for the quick start. Below it `open()` returns
 depends only on `n`, `block`, `key_max`, `levels`, `tables_per_level`
 and the number of manifest copies, so a reopen with the same values finds
 the data where it left it. Changing the memtable sizes moves nothing.
+Raise or lower them in a firmware update as you like: writes still in the
+log that outgrow the new memtable go into a table when `open()` recovers
+them. That table needs a free slot, so such an `open()` can return
+`NeedsCompaction`; `compact_step` then runs on the closed handle:
+
+```rust,ignore
+while let Err(e) = db.open().await {
+    let Error::NeedsCompaction = e else { return Err(e) };
+    while db.compact_step(&mut scratch).await? != Progress::Done {}
+}
+```
 
 A bigger device stops helping at `MyDb::<D>::MAX_USEFUL_DEVICE_BLOCKS`.
 A table's one index block names each data block by its first key, so a
@@ -412,20 +423,20 @@ real-time deadlines around a write that triggers a flush.
 |---|---|---|
 | `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
-| `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
+| `NeedsCompaction` | level 0 is full, or no slot is free until tables merge. From `open()`: the log outgrows a memtable that an update made smaller | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
 | `TableTooLarge` | an entry, the index or the range tombstones do not fit a table | smaller entries, fewer range tombstones, bigger blocks or slots |
-| `KeyTooLarge { len, max }`, `ValueTooLarge { len, max }` | a key or value longer than `key_max` / `val_max` | a shorter key or value |
+| `KeyTooLarge { len, max }`, `ValueTooLarge { len, max }` | a key or value longer than `key_max` / `val_max`. From `open()`: a build with a larger limit left it in the log | a shorter key or value. From `open()`: restore the larger limit; the data is intact |
 | `EmptyKey` | the key is empty | a non-empty key |
 | `BufferTooSmall { need }` | your read buffer is short; nothing was truncated | a buffer of `need` bytes |
 | `Busy` | two `get` futures were polled at once on one `Db` | finish the other, or read through a `Scan` |
 | `NotOpen` | a call came before `open()` succeeded | `open()` first |
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
-| `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail, no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
+| `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail (a log larger than the memtable is not damage, `open()` recovers it), no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
 | `WouldResurrect { table }`, `StampConflict { id }` | an archive or a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
 | `Device(e)` | your `BlockDevice` failed | yours to handle; see below |
 

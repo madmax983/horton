@@ -27,6 +27,7 @@ use crate::memtable::MemTable;
 use crate::slots::{MAX_SLOTS, SlotMap};
 use crate::sstable;
 use crate::wal::{Op, RecoverState, WAL_RECORD_OVERHEAD, WalWriter};
+use recover::LogLoad;
 
 mod archive;
 mod compaction;
@@ -34,6 +35,7 @@ mod flush;
 mod group;
 mod invariants;
 mod read;
+mod recover;
 
 pub use archive::{ArchivePlan, Ingested, SealedTable};
 pub use group::{GROUP_BLOCKS_MAX, GroupCommit, GroupOp};
@@ -240,7 +242,8 @@ pub struct SlotStats {
 /// Summary of a [`Db::open`] call.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenReport {
-    /// WAL records replayed into the memtable.
+    /// WAL records recovered: replayed into the memtable, or written to a
+    /// level-0 table when they outgrow it (see [`Db::open`]).
     pub recovered_records: u64,
     /// Highest sequence number found; the next mutation uses `max_seq + 1`.
     pub max_seq: u64,
@@ -466,6 +469,11 @@ pub struct Db<
     /// [`Error::NotOpen`] otherwise: before recovery the WAL append
     /// position is `wal_start`, so a write would clobber live WAL blocks.
     opened: bool,
+    /// `open()` stopped with [`Error::NeedsCompaction`]: the log holds
+    /// more than the memtable, and needs a table slot that only
+    /// compaction can free (ADR-0085). The handle is closed, but the
+    /// manifest and the slots are recovered, so `compact_step` runs.
+    awaits_room: bool,
     /// Block-read buffer for point reads, and the block scratch of every
     /// `&mut self` operation (manifest commits, ingest's copy): their
     /// futures hold no block buffer of their own (F8).
@@ -499,7 +507,8 @@ pub struct Db<
 /// things keep that safe:
 ///
 /// - **Capacity.** Recovery must fit those records in the memtable next
-///   to the ones it does hold, or open fails with `CorruptWal`. So every
+///   to the ones it does hold, or open must first write them to a table
+///   (ADR-0085), which can need compaction. So every
 ///   capacity check counts `slots` and `arena` as already taken, and a
 ///   writer is told `TableFull` / `ArenaFull` in time; the flush that
 ///   follows moves `wal_head` past the records and clears the count
@@ -830,6 +839,7 @@ impl<
             snapshots: [0u64; MAX_SNAPSHOTS],
             n_snapshots: 0,
             opened: false,
+            awaits_room: false,
             get_scratch: RefCell::new([0u8; BLOCK]),
             decomp_scratch: RefCell::new([0u8; BLOCK]),
             cache: RefCell::new(BlockCache::new()),
@@ -1232,8 +1242,27 @@ impl<
     /// simply free. Any in-flight compaction job is forgotten (its scratch
     /// resets on its next step).
     ///
+    /// The memtable may be smaller than the one the log was written under
+    /// (a firmware update that lowers `memtable_entries` or
+    /// `memtable_arena`). A log that outgrows it goes into one level-0
+    /// table instead, the one a `flush()` before the update would have
+    /// written, and the memtable starts empty (ADR-0085). The log is read
+    /// once more for each memtable's worth of records in it. A crash
+    /// before the manifest commit leaves the log as it was.
+    ///
     /// # Errors
     ///
+    /// [`Error::NeedsCompaction`] when the log outgrows the memtable and
+    /// its table has no room until tables merge. The handle stays closed,
+    /// but [`compact_step`](Db::compact_step) runs: step it until
+    /// [`Progress::Done`](crate::Progress::Done), then open again.
+    /// [`Error::RegionFull`] when compaction cannot make that room
+    /// either, or [`Error::ArenaFull`] when one range deletion is larger
+    /// than the whole arena: nothing was written, and a build with the
+    /// former memtable still opens the store.
+    /// [`Error::ValueTooLarge`] when the log holds a value longer than
+    /// this build's `VAL_MAX`: the data is intact, and a build with the
+    /// former limit reads it.
     /// [`Error::BadConfig`] when the regions overlap or are empty, or the
     /// table region is too small for the slot layout (each slot must hold
     /// a full memtable's table),
@@ -1243,6 +1272,7 @@ impl<
     pub async fn open(&mut self) -> Result<OpenReport, Error<D::Error>> {
         // A failed or interrupted open leaves the handle closed.
         self.opened = false;
+        self.awaits_room = false;
         self.table.clear();
         self.jobs = [Job::IDLE; COMPACTION_LANES];
         self.lanes_driven = 1;
@@ -1294,14 +1324,16 @@ impl<
         // one derived from live tables: compaction and archival can remove
         // the tables holding the newest sequences, and a derived floor
         // would then fall below stale records and replay them.
+        let mut log = LogLoad::new(&mut self.table);
         let state: RecoverState = self
             .wal
-            .recover_from(
-                &mut self.table,
+            .replay(
+                &mut log,
                 self.manifest.wal_head(),
                 self.manifest.flushed_seq(),
             )
             .await?;
+        let overflow = log.overflow();
         // A group commit writes several blocks before its flush, and a
         // crash can leave records of it past where recovery stopped. Zero
         // the blocks after the stop that hold records newer than what was
@@ -1325,6 +1357,10 @@ impl<
             .max(self.manifest.seq_high())
             .max(self.manifest.max_seq())
             .max(left_behind);
+        if let Some(log) = overflow {
+            // A build with a larger memtable wrote this log.
+            self.flush_log(&log, &state).await?;
+        }
         self.opened = true;
         Ok(OpenReport {
             recovered_records: state.records,
