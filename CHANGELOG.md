@@ -70,6 +70,14 @@ misread (SPEC §4.5).
   recognised by the descriptor's other fields and origin, not its id.
   `Error::IngestConflict` is gone.
 
+- **`merge_detached` names `stamp_table` among the calls to keep away
+  from a detached merge** (Snag #128). Since ADR-0067 a stamp that claims
+  a legacy `(0, 0)` table ends the compaction job in flight and frees the
+  slot the merge is writing, but the contract did not say so. Filling in
+  the wall of a table that has its node is still allowed. Docs and a test
+  only; `tests/multi_node_snapshots.rs` also pins held snapshots across
+  multi-node compaction.
+
 - **The TTL purge remedy names every lane's scratch** (Snag #114,
   ADR-0065). Each compaction job applies its own scratch's
   `purge_before`, so a host stepping two lanes must set the cutoff on

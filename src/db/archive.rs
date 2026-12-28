@@ -400,7 +400,10 @@ impl<
     /// The stamp is a position-preserving manifest edit (one atomic
     /// manifest write): the table keeps its level and slot. A claim of a
     /// legacy table aborts any compaction job in flight (what it
-    /// committed stays; the next step selects afresh). Returns
+    /// committed stays; the next step selects afresh), so do not make one
+    /// while a merge runs detached
+    /// ([`Compaction::merge_detached`](crate::Compaction::merge_detached)).
+    /// Returns
     /// `Ok(true)` when stamped, `Ok(false)` when the table id is not
     /// attached (already archived, compacted away, or never existed —
     /// idempotent, safe to retry), and `Ok(true)` without a write when
