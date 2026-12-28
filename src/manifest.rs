@@ -88,6 +88,10 @@ const PLAIN_MAGIC: u64 = u64::from_le_bytes(*b"hrtman11");
 /// count: after `wal_head`, `next_table_id`, `flushed_seq` and `seq_high`.
 const LAYOUT_AT: usize = 8 + 4 + 8 + 8;
 
+/// The smallest block size horton supports (README), and so the finest
+/// step at which a copy of another layout can start.
+const MIN_BLOCK: usize = 512;
+
 /// Bytes of block header before a body chunk: magic, seq, index, count,
 /// len.
 const BLOCK_HEADER: usize = 24;
@@ -1011,7 +1015,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// [`Error::CorruptManifest`] on any inconsistency, including a copy
     /// that spans more than one block.
     pub fn decode<E, const BLOCK: usize>(buf: &[u8; BLOCK]) -> Result<Self, Error<E>> {
-        let head = check_block::<BLOCK>(buf).ok_or(Error::CorruptManifest)?;
+        let head = check_block(buf).ok_or(Error::CorruptManifest)?;
         if head.index != 0 || head.count != 1 {
             return Err(Error::CorruptManifest);
         }
@@ -1221,12 +1225,12 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         if is_foreign::<BLOCK>(scratch) {
             return Ok(Probe::Foreign);
         }
-        let Some(head) = check_block::<BLOCK>(scratch) else {
+        let Some(head) = check_block(scratch) else {
             return Ok(Probe::Corrupt);
         };
         // Before anything the layout decides, such as how long a copy may
         // be. One intact block is proof: a torn write cannot forge it.
-        if digest.is_some_and(|d| other_digest::<BLOCK>(scratch, d)) {
+        if digest.is_some_and(|d| other_digest(scratch, d)) {
             return Ok(Probe::OtherLayout);
         }
         if head.index != 0 || head.count == 0 || head.count as u64 > stride {
@@ -1238,7 +1242,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         }
         for i in 1..head.count {
             read_block(device, start + i as u64, scratch).await?;
-            let Some(h) = check_block::<BLOCK>(scratch) else {
+            let Some(h) = check_block(scratch) else {
                 return Ok(Probe::Corrupt);
             };
             let last = i + 1 == head.count;
@@ -1783,9 +1787,8 @@ struct BlockHead {
 
 /// Validates one manifest block — magic, chunk length, CRC — and returns
 /// its header.
-fn check_block<const BLOCK: usize>(buf: &[u8; BLOCK]) -> Option<BlockHead> {
-    check_block_of::<BLOCK>(buf, MANIFEST_MAGIC)
-        .or_else(|| check_block_of::<BLOCK>(buf, PLAIN_MAGIC))
+fn check_block(buf: &[u8]) -> Option<BlockHead> {
+    check_block_of(buf, MANIFEST_MAGIC).or_else(|| check_block_of(buf, PLAIN_MAGIC))
 }
 
 /// Never written: zeros, or erased NOR flash.
@@ -1795,10 +1798,10 @@ fn is_blank(buf: &[u8]) -> bool {
 
 /// Whether `buf`, an intact manifest block, is the first of a copy with a
 /// layout digest other than `digest`.
-fn other_digest<const BLOCK: usize>(buf: &[u8; BLOCK], digest: u32) -> bool {
+fn other_digest(buf: &[u8], digest: u32) -> bool {
     let at = BLOCK_HEADER + LAYOUT_AT;
-    buf[..8] == MANIFEST_MAGIC.to_le_bytes()
-        && buf[16..18] == [0, 0]
+    buf.starts_with(&MANIFEST_MAGIC.to_le_bytes())
+        && buf.get(16..18) == Some(&[0, 0])
         && buf
             .get(at..at + 4)
             .is_some_and(|stored| *stored != digest.to_le_bytes())
@@ -1809,15 +1812,23 @@ fn other_digest<const BLOCK: usize>(buf: &[u8; BLOCK], digest: u32) -> bool {
 /// larger blocks. The latter has no CRC to check here, but its chunk is
 /// longer than this block size ever writes. A torn block of this layout
 /// never looks like that: its length is whole, or its high byte is still
-/// the erased `0xFF`.
+/// the erased `0xFF`. A copy written in smaller blocks can also start
+/// inside this one, at a multiple of [`MIN_BLOCK`].
 fn starts_other_layout<const BLOCK: usize>(buf: &[u8; BLOCK], digest: u32) -> bool {
-    if !other_digest::<BLOCK>(buf, digest) {
+    let inside = |from: &[u8]| other_digest(from, digest) && check_block(from).is_some();
+    if (MIN_BLOCK..BLOCK)
+        .step_by(MIN_BLOCK)
+        .any(|at| inside(&buf[at..]))
+    {
+        return true;
+    }
+    if !other_digest(buf, digest) {
         return false;
     }
     let len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
     let cut_short = len < 1 << 24
         && usize::try_from(len).is_ok_and(|len| len > BLOCK - BLOCK_HEADER - BLOCK_CRC);
-    cut_short || check_block::<BLOCK>(buf).is_some()
+    cut_short || check_block(buf).is_some()
 }
 
 /// A manifest block of another format version: "hrtman" and two ASCII
@@ -1838,7 +1849,7 @@ fn is_foreign<const BLOCK: usize>(buf: &[u8; BLOCK]) -> bool {
         && bytes[7].is_ascii_digit()
         && bytes != MANIFEST_MAGIC.to_le_bytes()
         && bytes != PLAIN_MAGIC.to_le_bytes()
-        && (check_block_of::<BLOCK>(buf, u64::from_le_bytes(bytes)).is_some()
+        && (check_block_of(buf, u64::from_le_bytes(bytes)).is_some()
             || single_block_intact::<BLOCK>(buf))
 }
 
@@ -1869,7 +1880,7 @@ fn single_block_intact<const BLOCK: usize>(buf: &[u8; BLOCK]) -> bool {
 }
 
 /// [`check_block`] against `magic`.
-fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<BlockHead> {
+fn check_block_of(buf: &[u8], magic: u64) -> Option<BlockHead> {
     let u64_at = |o: usize| {
         buf.get(o..o + 8)
             .and_then(|b| b.try_into().ok())
@@ -1883,7 +1894,7 @@ fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<B
     let count = usize::from(u16::from_le_bytes(buf[18..20].try_into().ok()?));
     let len = usize::try_from(u32::from_le_bytes(buf[20..24].try_into().ok()?)).ok()?;
     let crc_end = BLOCK_HEADER.checked_add(len)?;
-    if crc_end.checked_add(BLOCK_CRC)? > BLOCK {
+    if crc_end.checked_add(BLOCK_CRC)? > buf.len() {
         return None;
     }
     let stored = u32::from_le_bytes(buf[crc_end..crc_end + BLOCK_CRC].try_into().ok()?);
@@ -1910,7 +1921,7 @@ async fn holds_other_layout<D: BlockDevice, const BLOCK: usize>(
         if starts_other_layout::<BLOCK>(scratch, digest) {
             return Ok(true);
         }
-        if is_blank(scratch) || check_block::<BLOCK>(scratch).is_some() {
+        if is_blank(scratch) || check_block(scratch).is_some() {
             break;
         }
     }
@@ -2043,7 +2054,7 @@ impl<D: BlockDevice, const BLOCK: usize> BodySource<D::Error> for BlockSource<'_
                 let mut head = None;
                 for _ in 0..RECOVERY_READS {
                     read_block(self.device, id, self.scratch).await?;
-                    head = check_block::<BLOCK>(self.scratch);
+                    head = check_block(self.scratch);
                     if head.is_some() {
                         break;
                     }

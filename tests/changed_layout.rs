@@ -34,6 +34,7 @@ shape!(five_levels, 512, 16, 64, 5, 4);
 shape!(three_tables, 512, 16, 64, 4, 3);
 shape!(six_by_six, 512, 16, 64, 6, 6);
 shape!(big_blocks, 1024, 16, 64, 4, 4);
+shape!(big_blocks_three_tables, 1024, 16, 64, 4, 3);
 shape!(big_vals, 512, 16, 96, 4, 4);
 shape!(small_vals, 512, 16, 32, 4, 4);
 
@@ -192,6 +193,26 @@ fn larger_blocks_are_refused() {
         let mut db = Box::new(big_blocks::Db::new(dev, Config::whole_device(N / 2)));
         assert_eq!(block_on(db.open()).err(), Some(Error::LayoutChanged));
     }
+}
+
+/// The same with the first copy erased: the second starts in the middle of
+/// a larger block.
+#[test]
+fn a_copy_inside_a_larger_block_is_found() {
+    let mut db = Box::new(three_tables::Db::new(MemDevice::<512>::new(), cfg()));
+    block_on(db.open()).unwrap();
+    assert_eq!(
+        db.config().manifest_b % 2,
+        1,
+        "copy 1 starts a larger block"
+    );
+    block_on(db.put(b"k", b"v")).unwrap();
+    block_on(db.flush()).unwrap();
+    let mut dev = db.into_device();
+    dev.blocks_mut()[0].fill(0xFF);
+    let config = Config::whole_device(N / 2);
+    let mut db = Box::new(big_blocks_three_tables::Db::new(Regrouped(dev), config));
+    assert_eq!(block_on(db.open()).err(), Some(Error::LayoutChanged));
 }
 
 /// The other way round, a manifest block longer than the new block size has
