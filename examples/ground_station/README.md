@@ -105,6 +105,9 @@ sequenceDiagram
 - **At-least-once delivery.** The device keeps every frame the logger has
   not acknowledged and resends it after a restart. Recording a frame twice
   writes the same keys and values, so a resend is harmless.
+- **One logger at a time.** The OPFS handle is exclusive, so a second tab
+  is refused. Only the logger that has the flash opens the archive, and it
+  keeps the flash until a reset has erased both.
 - **Proof on demand.** *Verify the whole history* marks which parts of
   every tick's frame the flash and each archived table hold (each table
   read back through horton's `ingest_table`) and checks every tick from
@@ -168,7 +171,9 @@ cargo run --release --example flight_recorder -- restore --dir target/live-expor
   real OPFS and IndexedDB until tables are archived, kills the Worker
   mid-stream, then crashes the whole tab (`chrome://crash`), opens a new
   tab and proves every acknowledged frame survived and the history is
-  whole; the downloaded `flash.img` then opens in the dump viewer.
+  whole; the downloaded `flash.img` then opens in the dump viewer. Then it
+  erases everything with a second tab open, and with another page holding
+  the archive.
 
 ## How it is built
 

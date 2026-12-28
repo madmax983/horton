@@ -23,6 +23,17 @@ misread (SPEC §4.5).
   path or on an open after a clean shutdown (ADR-0061,
   `tests/read_glitch_at_open.rs`). Format unchanged.
 
+- **The live logger's reset works with a second tab open** (issue #146).
+  A second tab, refused the flash, still held the IndexedDB archive open:
+  the page logged "erased the flash and the archive" with the archive
+  still there, then hung until that tab closed. Only the logger that has
+  the flash opens the archive now, and a reset reports the erase once it
+  has happened. Example only.
+
+- **`flight_recorder --ticks 0` is a usage error** (issue #146). It
+  panicked in a debug build and printed tick 18446744073709551615 in a
+  release build. Example only.
+
 - **A detached merge quantum on a stale scratch** (its `Db` reopened,
   or another job committed into its slot, both outside the documented
   contract) no longer writes over a live table. `merge_detached` checks
