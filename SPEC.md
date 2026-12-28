@@ -461,10 +461,13 @@ an open request has work.
   that fails loses the job (the next `compact_step` abandons it), and
   `Compaction::abandon` does the same on the caller's word. Until that
   next `compact_step`, the caller must not run `compact_step` with
-  another scratch, `request_compaction`, `ingest_table`,
+  another scratch in the same lane, `request_compaction`,
   `archive_commit` or `open` on the `Db`: they free the slot the merge
-  is writing. Everything that may run between two `compact_step`s may
-  run meanwhile. The result is the tree `compact_step` alone leaves,
+  is writing. Everything else that may run between two `compact_step`s
+  may run meanwhile. `stamp_table` (a claim of a legacy table) and
+  `ingest_table` abandon the job, but its inputs and its output slot
+  stay held until the lane's next step, which discards the merge and
+  selects afresh (ADR-0069). The result is the tree `compact_step` alone leaves,
   block for block.
 - **Two jobs at a time** (ADR-0025): `compact_step_in(lane, scratch)`
   steps the job of one of two lanes (`Lane`, `COMPACTION_LANES`), each

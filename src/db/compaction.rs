@@ -314,7 +314,7 @@ impl<
     /// not yet committed is invisible, and its reserved slots are released
     /// when the next `compact_step` (with any scratch) abandons the stale
     /// job. One job runs at a time; a scratch whose job was abandoned
-    /// (another scratch started one, or an archive or ingest aborted it)
+    /// (another scratch started one, or an archive, ingest or claim did)
     /// resets itself on its next step.
     ///
     /// # Errors
@@ -428,8 +428,9 @@ impl<
             self.lanes_driven |= 1 << lane;
         }
         // A scratch whose job is no longer its lane's (another scratch
-        // selected a job there, or the job was aborted) must not touch
-        // the device: its reservation is gone.
+        // selected a job there, or the job was abandoned) must not touch
+        // the device: its reservation is gone, or goes in this step (a
+        // job a claim or an ingest disowned, ADR-0069).
         if scratch.state != State::Idle
             && (!self.jobs[lane].active || scratch.job_gen != self.jobs[lane].generation)
         {

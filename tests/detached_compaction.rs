@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 mod common;
 use common::{Lcg, MemDevice, block_on};
-use horton::{BlockDevice, Compaction, Detached, Error, Manifest, Progress};
+use horton::{BlockDevice, Compaction, Detached, Error, Lane, Manifest, Progress};
 
 /// The device said no (a planted fault).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,4 +673,201 @@ fn a_detached_quantum_without_its_inputs_is_refused() {
     s.check();
     s.drain();
     s.check();
+}
+
+/// Twelve slots over three levels: a freed slot is soon used again.
+type SmallDb = horton::Db<Handle, 4096, 256, 1024, 64, 4096, 3, 4, 1024, 8>;
+
+/// What happens to the `Db` while the first lane's scratch is lent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
+    /// Only writes, flushes and the second lane's steps.
+    Writes,
+    /// Node 7 claims a level-0 input of the job (`stamp_table`), too.
+    Claim,
+    /// Another store's table is attached at level 0, too.
+    Ingest,
+}
+
+/// Lends the first lane's scratch to a merge, does `what` and flushes
+/// new keys while it is out, runs the merge with the manifest it was
+/// lent, and checks that it wrote over no live table and that every key
+/// reads back, live and after a reopen.
+fn lent_merge_keeps_writes(what: Meanwhile) {
+    let storage = Rc::new(RefCell::new(MemDevice::new()));
+    let config = horton::Config::whole_device(SmallDb::MIN_DEVICE_BLOCKS * 4);
+    let mut db = Box::new(SmallDb::new(Handle::to(&storage), config));
+    block_on(db.open()).unwrap();
+    let mut merge = Handle::to(&storage);
+    let (mut first, mut second) = (Box::new(Scratch::new()), Box::new(Scratch::new()));
+    let mut keys: Vec<(String, usize)> = Vec::new();
+
+    // Level 0 holds three tables, or the four that make it full. An
+    // ingest needs the fourth place, so its job is a requested one.
+    let tables = if what == Meanwhile::Ingest { 3 } else { 4 };
+    for r in 0..tables {
+        for k in 0..8 {
+            let key = format!("k{r}{k}");
+            block_on(db.put(key.as_bytes(), &[b'a'; 400])).unwrap();
+            keys.push((key, 400));
+        }
+        block_on(db.flush()).unwrap();
+    }
+    if what == Meanwhile::Ingest {
+        db.request_compaction(0).unwrap();
+    }
+    assert_eq!(
+        block_on(db.compact_step_in(Lane::First, &mut first)),
+        Ok(Progress::More)
+    );
+    assert!(first.wants_merge());
+    let lent: Manifest<3, 4, 256> = *db.manifest();
+    assert_eq!(db.slot_stats().reserved, 1);
+
+    match what {
+        Meanwhile::Writes => {}
+        Meanwhile::Claim => {
+            let id = db.tables(0).unwrap()[0].id;
+            assert_eq!(block_on(db.stamp_table(id, 7, 100)), Ok(true));
+        }
+        Meanwhile::Ingest => {
+            let mut other = Box::new(SmallDb::new(Handle::new(), config));
+            block_on(other.open()).unwrap();
+            block_on(other.put(b"shipped", &[b's'; 200])).unwrap();
+            block_on(other.flush()).unwrap();
+            let t = other.tables(0).unwrap()[0];
+            let sealed = other.archive_plan(0, t.id).unwrap().sealed();
+            let got = block_on(db.ingest_table(&sealed, other.device(), t.first_block)).unwrap();
+            assert!(got.attached);
+            keys.push(("shipped".into(), 200));
+        }
+    }
+    db.check_invariants().unwrap();
+    // The merge still writes to its slot: no table may be put there.
+    assert_eq!(db.slot_stats().reserved, 1, "{what:?} freed a lent slot");
+
+    // Writes go on, and the second lane compacts when a flush asks.
+    'writes: for v in 0..9 {
+        let key = format!("v{v}");
+        block_on(db.put(key.as_bytes(), &[b'V'; 300])).unwrap();
+        keys.push((key, 300));
+        let mut steps = 0;
+        while let Err(e) = block_on(db.flush()) {
+            assert_eq!(e, Error::NeedsCompaction);
+            steps += 1;
+            if steps > 200 {
+                // Room needs the first lane's job, whose scratch is out.
+                break 'writes;
+            }
+            block_on(db.compact_step_in(Lane::Second, &mut second)).unwrap();
+            db.check_invariants().unwrap();
+        }
+    }
+
+    // The merge runs on with the manifest it was lent.
+    merge.written.clear();
+    while block_on(first.merge_detached(&mut merge, &lent)) == Ok(Detached::More) {}
+    assert!(!merge.written.is_empty(), "the merge wrote nothing");
+    for level in 0..3 {
+        for t in db.tables(level).unwrap() {
+            let blocks = t.first_block..t.first_block + u64::from(t.block_count);
+            assert!(
+                !merge.written.iter().any(|b| blocks.contains(b)),
+                "{what:?}: the merge wrote over live table {}",
+                t.id
+            );
+        }
+    }
+
+    // The scratch comes back: the job ends, and nothing stays reserved
+    // once compaction has drained.
+    let mut steps = 0;
+    while db.compaction_pending() {
+        steps += 1;
+        assert!(steps < 10_000, "{what:?}: compaction never drains");
+        block_on(db.compact_step_in(Lane::First, &mut first)).unwrap();
+        db.check_invariants().unwrap();
+        block_on(db.compact_step_in(Lane::Second, &mut second)).unwrap();
+        db.check_invariants().unwrap();
+    }
+    assert_eq!(db.slot_stats().reserved, 0);
+
+    let check = |db: &SmallDb, when: &str| {
+        let mut buf = [0u8; 1024];
+        for (key, len) in &keys {
+            assert_eq!(
+                block_on(db.get(key.as_bytes(), &mut buf)),
+                Ok(Some(*len)),
+                "{what:?}: {key} {when}"
+            );
+        }
+    };
+    check(&db, "live");
+    block_on(db.flush()).unwrap();
+    drop(db);
+    let mut db = Box::new(SmallDb::new(Handle::to(&storage), config));
+    block_on(db.open()).unwrap();
+    check(&db, "after reopen");
+}
+
+/// Issue #133: `stamp_table` claiming a legacy table abandons the jobs
+/// in flight. A job whose scratch is lent keeps its output slot until
+/// its lane steps again, because the merge goes on writing there.
+///
+/// RED: the claim freed the slot, a flush put a table there, and the
+/// merge wrote over it: an acknowledged key read `Ok(None)`.
+#[test]
+fn a_claim_while_a_scratch_is_lent_frees_no_slot() {
+    lent_merge_keeps_writes(Meanwhile::Claim);
+}
+
+/// The same for `ingest_table`, which abandons the jobs in flight for
+/// the same reason (the tables they were selected over changed).
+#[test]
+fn an_ingest_while_a_scratch_is_lent_frees_no_slot() {
+    lent_merge_keeps_writes(Meanwhile::Ingest);
+}
+
+/// The control: with neither, the job commits.
+#[test]
+fn writes_while_a_scratch_is_lent_keep_the_job() {
+    lent_merge_keeps_writes(Meanwhile::Writes);
+}
+
+/// The slot held for a job that a claim abandoned (ADR-0069) comes free
+/// again: at once on a reopen or a `request_compaction`, and with the
+/// next `compact_step`, whichever scratch it is given.
+#[test]
+fn a_held_slot_comes_free() {
+    let claimed = || {
+        let mut s = mid_job();
+        let id = s.db.manifest().tables()[0].id;
+        assert_eq!(block_on(s.db.stamp_table(id, 7, 100)), Ok(true));
+        assert_eq!(s.db.slot_stats().reserved, 1);
+        assert!(s.db.compaction_pending());
+        s
+    };
+    let settled = |s: &mut Store| {
+        s.db.check_invariants().unwrap();
+        s.drain();
+        s.db.check_invariants().unwrap();
+        assert_eq!(s.db.slot_stats().reserved, 0);
+    };
+
+    let mut s = claimed();
+    block_on(s.db.open()).unwrap();
+    assert_eq!(s.db.slot_stats().reserved, 0, "after open");
+    settled(&mut s);
+
+    let mut s = claimed();
+    s.db.request_compaction(0).unwrap();
+    assert_eq!(s.db.slot_stats().reserved, 0, "after request_compaction");
+    settled(&mut s);
+
+    // The job's own scratch, then another one.
+    let mut s = claimed();
+    settled(&mut s);
+    let mut s = claimed();
+    *s.scratch = Scratch::new();
+    settled(&mut s);
 }
