@@ -150,6 +150,11 @@ pub enum Error<E> {
     /// `open()` first. (Writing before recovery would append over live WAL
     /// blocks and destroy acknowledged mutations.)
     NotOpen,
+    /// A [`Scan`](crate::Scan) or [`RevScan`](crate::RevScan) was stepped
+    /// without a position: no seek has run on it, or the last one failed
+    /// or was dropped before it finished. Nothing was read. **Remedy:**
+    /// `seek` (or `seek_prev`), and step only once it returns `Ok`.
+    NotPositioned,
     /// The multiwriter admission ring has no free slot. No ticket and no
     /// sequence number were consumed. **Remedy:** let the drainer sweep
     /// (it frees slots as it drains), then retry.
@@ -197,6 +202,7 @@ impl Error<core::convert::Infallible> {
             Self::BadConfig => Error::BadConfig,
             Self::Busy => Error::Busy,
             Self::NotOpen => Error::NotOpen,
+            Self::NotPositioned => Error::NotPositioned,
             Self::RingFull => Error::RingFull,
             Self::BadPayload => Error::BadPayload,
             Self::Device(e) => match e {},
@@ -245,6 +251,7 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
             Self::BadConfig => f.write_str("config regions are empty, too small or overlap"),
             Self::Busy => f.write_str("another read holds the read buffers: retry"),
             Self::NotOpen => f.write_str("database is not open"),
+            Self::NotPositioned => f.write_str("scan has no position: seek first"),
             Self::RingFull => f.write_str("admission ring is full: let the drainer sweep"),
             Self::BadPayload => f.write_str("ring payload did not decode"),
             Self::Device(e) => write!(f, "device error: {e}"),

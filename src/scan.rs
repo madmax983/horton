@@ -15,6 +15,9 @@
 //! Key/value bytes go into caller buffers. [`Error::BufferTooSmall`] is
 //! reported *before* any cursor advances, so retrying with a larger buffer
 //! yields the same entry — never silent truncation, never a skipped entry.
+//!
+//! `Ok(None)` means the range is exhausted, and only that. Stepping a scan
+//! that no seek has positioned is [`Error::NotPositioned`] (ADR-0074).
 
 use crate::cache::CachePort;
 use crate::compress::Inflate;
@@ -116,6 +119,16 @@ impl<
             Ok(())
         } else {
             Err(Error::NotOpen)
+        }
+    }
+
+    /// What a step of a scan no seek has positioned reports (ADR-0074).
+    #[cold]
+    const fn unpositioned(&self) -> Error<D::Error> {
+        if self.open {
+            Error::NotPositioned
+        } else {
+            Error::NotOpen
         }
     }
 
@@ -2631,6 +2644,7 @@ impl<const KEY_MAX: usize> ScanCursor<KEY_MAX> {
 ///
 /// All memory is caller-owned: one `[u8; BLOCK]` buffer plus one small
 /// cursor per table. No allocation, no hidden buffering.
+#[allow(clippy::struct_excessive_bools)] // independent flags, not one state
 pub struct Scan<
     'd,
     D: BlockDevice,
@@ -2663,6 +2677,10 @@ pub struct Scan<
     mem_seq: u64,
     mem_tombstone: bool,
     mem_live: bool,
+    /// The last seek ran to its end. False before the first one, and
+    /// from the start of each until it has succeeded, so one that fails
+    /// or is dropped leaves it false (ADR-0074).
+    positioned: bool,
     /// Absolute expiry tick of the memtable head; 0 = no expiry.
     mem_expire_at: u64,
     /// The end bound's bytes, the memtable head's key and value, and one
@@ -2695,7 +2713,8 @@ impl<
 > Scan<'d, D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>
 {
     /// Creates an unpositioned scan over `db`. Call [`seek`](Scan::seek)
-    /// before [`next`](Scan::next).
+    /// before [`next`](Scan::next), which is
+    /// [`Error::NotPositioned`] until then.
     #[must_use]
     pub const fn new(
         db: &'d Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>,
@@ -2727,6 +2746,7 @@ impl<
             mem_seq: 0,
             mem_tombstone: false,
             mem_live: false,
+            positioned: false,
             mem_expire_at: 0,
             k,
             cursor_counts: [0; LEVELS],
@@ -2839,8 +2859,13 @@ impl<
     /// error in such a table is reported by the `next` that gets there,
     /// before that `next` yields anything.
     ///
+    /// A seek that fails, or whose future is dropped before it finishes,
+    /// leaves the scan unpositioned, wherever it was before: `next` is
+    /// [`Error::NotPositioned`] until a seek succeeds.
+    ///
     /// # Errors
     ///
+    /// [`Error::NotOpen`] over a `Db` that is not open,
     /// [`Error::KeyTooLarge`] when a bound exceeds `KEY_MAX`,
     /// [`Error::EmptyKey`] for an empty `end` bound,
     /// [`Error::CorruptBlock`] on a torn index or data block,
@@ -2869,6 +2894,7 @@ impl<
         max_seq: u64,
         now: u64,
     ) -> Result<(), Error<D::Error>> {
+        self.positioned = false;
         self.src.ensure_open()?;
         if start.len() > KEY_MAX {
             return Err(Error::KeyTooLarge {
@@ -2938,6 +2964,7 @@ impl<
             }
             base += self.cursor_counts[li];
         }
+        self.positioned = true;
         Ok(())
     }
 
@@ -2982,6 +3009,9 @@ impl<
     ///
     /// # Errors
     ///
+    /// [`Error::NotPositioned`] when no [`seek`](Scan::seek) has
+    /// succeeded, or the last one did not ([`Error::NotOpen`] if the
+    /// `Db` is not open),
     /// [`Error::BufferTooSmall`] with the required length, [`Error::CorruptBlock`]
     /// on a torn data block (or a torn index block of a table the scan
     /// reaches for the first time),
@@ -2992,6 +3022,9 @@ impl<
         key_buf: &mut [u8],
         val_buf: &mut [u8],
     ) -> Result<Option<(usize, usize)>, Error<D::Error>> {
+        if !self.positioned {
+            return Err(self.src.unpositioned());
+        }
         let total = self.total_cursors();
         loop {
             // Pass 1: the source of the minimum live head key, or None
@@ -3648,6 +3681,7 @@ type RevHeadAt<const KEY_MAX: usize> = (
 /// skipped silently. Snapshot semantics mirror the forward scan: entries
 /// with `seq > max_seq` are invisible. `BufferTooSmall` fires before any
 /// cursor advances, so a retry yields the same entry.
+#[allow(clippy::struct_excessive_bools)] // independent flags, not one state
 pub struct RevScan<
     'd,
     D: BlockDevice,
@@ -3687,6 +3721,10 @@ pub struct RevScan<
     mem_seq: u64,
     mem_tombstone: bool,
     mem_live: bool,
+    /// The last seek ran to its end. False before the first one, and
+    /// from the start of each until it has succeeded, so one that fails
+    /// or is dropped leaves it false (ADR-0074).
+    positioned: bool,
     /// Absolute expiry tick of the memtable head; 0 = no expiry.
     mem_expire_at: u64,
     /// The key buffers (`ceil`, `lower`, the memtable head's key and
@@ -3736,7 +3774,8 @@ impl<
     }
 
     /// Creates an unpositioned reverse scan over `db`. Call
-    /// [`seek_prev`](RevScan::seek_prev) before [`prev`](RevScan::prev).
+    /// [`seek_prev`](RevScan::seek_prev) before [`prev`](RevScan::prev),
+    /// which is [`Error::NotPositioned`] until then.
     #[must_use]
     pub const fn new(
         db: &'d Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>,
@@ -3773,6 +3812,7 @@ impl<
             mem_seq: 0,
             mem_tombstone: false,
             mem_live: false,
+            positioned: false,
             mem_expire_at: 0,
             k,
             cursor_counts: [0; LEVELS],
@@ -3820,10 +3860,14 @@ impl<
     ///
     /// An empty `from` starts at the last key. A `from` below every key
     /// yields nothing. Re-seeking a scan is allowed and repositions every
-    /// cursor from scratch.
+    /// cursor from scratch. A seek that fails, or whose future is dropped
+    /// before it finishes, leaves the scan unpositioned:
+    /// [`prev`](RevScan::prev) is [`Error::NotPositioned`] until one
+    /// succeeds.
     ///
     /// # Errors
     ///
+    /// [`Error::NotOpen`] over a `Db` that is not open,
     /// [`Error::KeyTooLarge`] when a bound exceeds `KEY_MAX`,
     /// [`Error::CorruptBlock`] on a torn index or data block,
     /// [`Error::CorruptManifest`] on a malformed table range, or
@@ -3852,6 +3896,7 @@ impl<
         max_seq: u64,
         now: u64,
     ) -> Result<(), Error<D::Error>> {
+        self.positioned = false;
         self.src.ensure_open()?;
         if from.len() > KEY_MAX {
             return Err(Error::KeyTooLarge {
@@ -3929,6 +3974,7 @@ impl<
             }
             base += self.cursor_counts[li];
         }
+        self.positioned = true;
         Ok(())
     }
 
@@ -3942,6 +3988,9 @@ impl<
     ///
     /// # Errors
     ///
+    /// [`Error::NotPositioned`] when no
+    /// [`seek_prev`](RevScan::seek_prev) has succeeded, or the last one
+    /// did not ([`Error::NotOpen`] if the `Db` is not open),
     /// [`Error::BufferTooSmall`] with the required length,
     /// [`Error::CorruptBlock`] on a torn data block, or [`Error::Device`]
     /// on I/O failure.
@@ -3950,6 +3999,9 @@ impl<
         key_buf: &mut [u8],
         val_buf: &mut [u8],
     ) -> Result<Option<(usize, usize)>, Error<D::Error>> {
+        if !self.positioned {
+            return Err(self.src.unpositioned());
+        }
         let total = self.total_cursors();
         loop {
             // Pass 1: the source of the maximum live head key, or None
