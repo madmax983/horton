@@ -75,7 +75,8 @@ README is to erase the store. The data was intact.
   is nothing to find where it looks); a v0.20 to v0.22 image until its
   copies have been rewritten, two commits for the default pair; and,
   after a torn or erased copy 0, an old second copy that lies outside the new
-  layout's manifest and WAL regions.
+  layout's manifest and WAL regions, or that starts inside a larger block
+  at an offset that is not a multiple of 512 (block sizes such as 768).
 - In those cases `open()` takes the store for empty, as before, but now
   also writes its own manifest there, so the old settings are refused
   afterwards. For a v0.20 to v0.22 store, update horton first and change
