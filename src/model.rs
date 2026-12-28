@@ -342,7 +342,7 @@ pub const fn model_commit_ok(tight: bool, outputs: u32, retired: u32, free_after
 }
 
 /// Models how many nodes a store of `slots` table slots can hold and
-/// still take writes (ADR-0069).
+/// still take writes (ADR-0092).
 ///
 /// Jobs are pure-node (ADR-0067), so each node keeps a table, and a flush
 /// needs a free slot beyond the `reserve` slots compaction keeps. A store

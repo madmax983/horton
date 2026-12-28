@@ -1,5 +1,5 @@
 //! Each node keeps at least one table slot for good, so a shape holds a
-//! fixed number of nodes: `Db::MAX_NODES` (issue #127, ADR-0069).
+//! fixed number of nodes: `Db::MAX_NODES` (issue #127, ADR-0092).
 //!
 //! Compaction jobs are pure-node (ADR-0067). Once a store held tables of
 //! `levels * tables_per_level - 2` nodes, flush found only the compaction

@@ -648,7 +648,7 @@ impl<
     /// [`Error::TooManyNodes`]. Each node below it still takes a slot from
     /// the space the others' data can use, so leave slots to spare: more
     /// `tables_per_level` or `levels`, not a bigger device (issue #127,
-    /// ADR-0069).
+    /// ADR-0092).
     // At most 64 slots.
     #[allow(clippy::cast_possible_truncation)]
     pub const MAX_NODES: u32 = model_max_nodes(Self::SLOTS as u32, Self::COMPACTION_RESERVE);

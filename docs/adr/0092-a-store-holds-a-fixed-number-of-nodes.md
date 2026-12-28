@@ -1,4 +1,4 @@
-# ADR-0069: A store holds a fixed number of nodes, and says so
+# ADR-0092: A store holds a fixed number of nodes, and says so
 
 Status: Accepted (2026-12-28)
 

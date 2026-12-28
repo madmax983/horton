@@ -14,13 +14,13 @@ misread (SPEC §4.5).
 ### Added
 
 - **`Db::MAX_NODES` and `Error::TooManyNodes { nodes, max }`** (issue
-  #127, ADR-0069): how many nodes' tables a store of a shape can hold,
+  #127, ADR-0092): how many nodes' tables a store of a shape can hold,
   `levels × tables_per_level − 3`, and the error for passing it.
 
 ### Fixed
 
 - **One primary too many no longer wedges a replica** (issue #127,
-  ADR-0069). Compaction never merges two nodes' tables, so each node
+  ADR-0092). Compaction never merges two nodes' tables, so each node
   keeps a table slot for good; at `levels × tables_per_level − 2` nodes
   (14 at the defaults, 2 on a 4-slot shape) no flush or ingest found a
   slot again, and `RegionFull` named remedies that do nothing there.

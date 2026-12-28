@@ -77,7 +77,7 @@ pub enum Error<E> {
     /// is left for a flush. Nothing was written. **Remedy:** archive every
     /// table of a node ([`Db::archive_commit`](crate::Db::archive_commit)),
     /// or build with more tables (`tables_per_level`, `levels`). A larger
-    /// table region or deleting keys does not help (ADR-0069). Reads keep
+    /// table region or deleting keys does not help (ADR-0092). Reads keep
     /// working.
     TooManyNodes {
         /// Nodes the store holds, with the refused table's.

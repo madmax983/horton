@@ -191,7 +191,7 @@ identically inside the read path.
   only one node's tables disjoint; a job's targets are its node's
   tables, and other nodes' tables may overlap them. Reads already rank
   every covering table by version, not level.
-- **Node ceiling** (2026-12-28, ADR-0069, issue #127). Because jobs are
+- **Node ceiling** (2026-12-28, ADR-0092, issue #127). Because jobs are
   pure-node, each node keeps at least one table slot for good, and a
   store takes writes only while it holds at most `Db::MAX_NODES` nodes:
   `levels × tables_per_level − 3`, 13 at the default shape and 1 on four

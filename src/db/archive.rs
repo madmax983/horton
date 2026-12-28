@@ -243,7 +243,7 @@ impl<
         }
         // A node past the ceiling would leave flush and ingest no slot for
         // good: refuse it while the nodes already here still have room
-        // (ADR-0069).
+        // (ADR-0092).
         let nodes = self.nodes_with(Some(sealed.node_id));
         if nodes > Self::MAX_NODES {
             return Err(Error::TooManyNodes {
