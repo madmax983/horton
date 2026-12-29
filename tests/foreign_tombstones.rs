@@ -403,3 +403,34 @@ fn colliding_nodes_in_two_detached_lanes_never_bring_a_deleted_value_back() {
         colliding(seed, Drive::Lanes);
     }
 }
+
+/// A node that never stamps its own flushes (wall 0) still gets its space
+/// back beside another node's table: a stamp could still raise its
+/// tombstones over that table (ADR-0076), so each is looked up.
+#[test]
+fn an_unstamped_node_gives_space_back_beside_a_foreign_table() {
+    use wide::{C, S};
+    let config = Config::whole_device(S::<Shared>::MIN_DEVICE_BLOCKS * 2);
+    let dev = Shared(Rc::new(RefCell::new(MemDevice::new())));
+    let mut c = Box::new(C::new());
+    let mut db = Box::new(S::new(dev.clone(), config));
+    block_on(db.open()).unwrap();
+    for i in 0..10 {
+        block_on(db.put(&spread(1 << 40 | i), b"q")).unwrap();
+    }
+    seal!(db, c, 1, 1000).unwrap();
+    *db = S::new(dev, config.with_node_id(2));
+    block_on(db.open()).unwrap();
+    for i in 0..4000u64 {
+        write!(db, c, 2, 0, db.put(&spread(i), &[b'v'; 40]));
+        if i >= 50 {
+            write!(db, c, 2, 0, db.delete(&spread(i - 50)));
+        }
+        if i % 8 == 7 {
+            seal!(db, c, 2, 0).unwrap_or_else(|e| panic!("op {i}: {e:?}"));
+        }
+    }
+    db.request_compaction(0).unwrap();
+    settle!(db, c);
+    assert_eq!(entries!(db), 60);
+}

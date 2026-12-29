@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: A claim (`stamp_table`) or an ingest abandons the compaction jobs in flight but holds their slots until each lane's next step, so a merge still running detached writes over no live table (issue #133)
+
 ## Context
 
 `stamp_table` claiming a legacy `(0, 0)` table abandons every
