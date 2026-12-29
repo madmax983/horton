@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: A `Db` future dropped at a device wait leaves what a call that failed there leaves, and the next call cleans up: numbers and memtable room are charged before a WAL commit's first wait, `manifest_unsure` is set before a manifest commit, and a scratch left `InStep` gives its job up (issue #141)
+
 ## Context
 
 An async host puts a timeout around its storage calls (embassy's

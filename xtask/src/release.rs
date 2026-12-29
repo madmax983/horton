@@ -6,7 +6,7 @@ use smop::prelude::*;
 use crate::gates;
 use crate::run::{cargo, package_field, step};
 
-/// Checks the tag, tests, then publishes unless the version is already on
+/// Checks the tag and that the release notes are folded, tests, then publishes unless the version is already on
 /// crates.io (published by hand, or by an earlier run of this tag), which
 /// is not an error.
 pub fn job() -> Result<()> {
@@ -17,6 +17,7 @@ pub fn job() -> Result<()> {
         println!("::error::tag {tag} is not v{version}");
         bail!("tag {tag} is not v{version}");
     }
+    crate::notes::ensure_folded()?;
     step("cargo test --release", || {
         cargo().args(["test", "--release"]).run()
     })?;
