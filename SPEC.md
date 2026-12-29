@@ -515,7 +515,9 @@ an open request has work.
   false claim answers from the tables alone.
 - **Scans** (`Scan`, `RevScan`): a merge over the memtable and one
   cursor per table in caller-owned state, same winner rule, skipping
-  hidden keys; `BufferTooSmall` never consumes an entry. A call that
+  hidden keys; `BufferTooSmall` never consumes an entry. `Ok(None)`
+  means the range is exhausted: a scan whose last seek did not succeed,
+  or that never had one, answers `NotPositioned` (ADR-0074). A call that
   failed on a device read, or whose future was dropped, can be made
   again: the scan finishes moving off the last key at the start of a
   call, before it looks at any other (ADR-0082). A scan holds
@@ -622,6 +624,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `Busy` | another `get` holds the shared read buffers | finish it, retry |
 | `BadConfig` | regions overlap or are too small | fix the `Config` |
 | `NotOpen` | used before `open()` | call `open()` |
+| `NotPositioned` | a scan stepped before a seek succeeded on it | `seek` / `seek_prev` |
 | `WouldResurrect` | archive refused: a missing key could read as an older value | `request_compaction(0)` and compact, then archive |
 | `KeyTooLarge`, `ValueTooLarge`, `EmptyKey`, `BufferTooSmall`, `BadBufferLen`, `BadLevel` | caller input | fix the call |
 | `CorruptBlock`, `CorruptWal`, `CorruptManifest` | integrity failure | — |

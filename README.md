@@ -433,6 +433,7 @@ real-time deadlines around a write that triggers a flush.
 | `BufferTooSmall { need }` | your read buffer is short; nothing was truncated | a buffer of `need` bytes |
 | `Busy` | two `get` futures were polled at once on one `Db` | finish the other, or read through a `Scan` |
 | `NotOpen` | a call came before `open()` succeeded | `open()` first |
+| `NotPositioned` | a scan was stepped before a seek succeeded on it (none was made, or the last one failed) | `seek` (or `seek_prev`), then step |
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail, no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
