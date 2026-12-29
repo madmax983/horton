@@ -290,12 +290,13 @@ fn run_crashed(crash_at: usize) -> MemDevice<BLOCK> {
 
 /// Exhaustive: every crash point of put + batch-write.
 ///
-/// Write order: WAL(a)=#0, WAL(batch)=#1 — the batch commits as a single
+/// Write order: the first `open()`'s manifest=#0 (ADR-0086), WAL(a)=#1,
+/// WAL(batch)=#2 — the batch commits as a single
 /// block write, so recovery sees all of it or none of it, never a prefix.
 #[test]
 fn write_batch_crash_is_atomic() {
     let w = batch_script_writes();
-    assert_eq!(w, 2, "write count changed; oracle below needs updating");
+    assert_eq!(w, 3, "write count changed; oracle below needs updating");
 
     for crash_at in 0..=w {
         let dev = run_crashed(crash_at);
@@ -303,16 +304,16 @@ fn write_batch_crash_is_atomic() {
         let rep = block_on(db.open()).unwrap();
 
         let mut want = BTreeMap::new();
-        if crash_at >= 1 {
+        if crash_at >= 2 {
             want.insert(b"a".to_vec(), b"1".to_vec());
         }
-        let want_seq = if crash_at >= 2 {
+        let want_seq = if crash_at >= 3 {
             // All or nothing: the batch lands whole.
             want.insert(b"b".to_vec(), b"2".to_vec());
             want.insert(b"c".to_vec(), b"3".to_vec());
             4u64
         } else {
-            u64::from(crash_at >= 1)
+            u64::from(crash_at >= 2)
         };
         assert_eq!(rep.max_seq, want_seq, "crash_at={crash_at}");
 
@@ -376,17 +377,18 @@ impl BlockDevice for DropDevice {
     }
 }
 
-/// Exhaustive over a batch spanning two WAL blocks: put(a) is write #0,
-/// the batch's blocks #1 and #2, put(c) after it #3. Whichever of the
+/// Exhaustive over a batch spanning two WAL blocks: put(a) is write #1
+/// (after open's manifest), the batch's blocks #2 and #3, put(c) after it
+/// #4. Whichever of the
 /// batch's blocks a crash keeps, recovery replays all of it or none of
 /// it, keeps `a`, and reads `c` only when the batch is there too (a write
 /// lost before it ends the log).
 #[test]
 fn write_batch_spanning_crash_is_atomic() {
     for mask in 0..4usize {
-        let lost: Vec<usize> = [1, 2]
+        let lost: Vec<usize> = [2, 3]
             .into_iter()
-            .filter(|&w| mask & (1 << (w - 1)) == 0)
+            .filter(|&w| mask & (1 << (w - 2)) == 0)
             .collect();
         let dev = DropDevice {
             inner: MemDevice::<BLOCK>::new(),
@@ -398,7 +400,7 @@ fn write_batch_spanning_crash_is_atomic() {
         block_on(db.put(b"a", b"1")).unwrap();
         block_on(db.write(&spanning_batch(b'b'))).unwrap();
         block_on(db.put(b"c", b"3")).unwrap();
-        assert_eq!(db.device().writes, 4, "write count changed");
+        assert_eq!(db.device().writes, 5, "write count changed");
         let dev = db.into_device().inner;
         let mut db = TestDb::new(dev, test_config());
         block_on(db.open()).unwrap();

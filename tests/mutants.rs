@@ -891,7 +891,7 @@ fn mut_manifest_decode_bound_accepts_key_max() {
 #[test]
 fn mut_manifest_decode_bound_rejects_overlong() {
     use horton::crc::crc32;
-    use horton::{KeyBound, MANIFEST_MAGIC, Manifest, TableRef};
+    use horton::{KeyBound, Manifest, TableRef};
 
     let mut m = Manifest::<2, 4, 8>::new();
     m.add_l0_table::<Infallible>(TableRef {
@@ -917,7 +917,7 @@ fn mut_manifest_decode_bound_rejects_overlong() {
     // seq(8) + wal_head(8) + next_table_id(4) + flushed_seq(8) +
     // seq_high(8) + nlevels(4) + count(4) + id(4) + first_block(8) +
     // block_count(4) = offset 72.
-    assert_eq!(&buf[0..8], &MANIFEST_MAGIC.to_le_bytes());
+    assert_eq!(&buf[0..8], b"hrtman11");
     buf[72..74].copy_from_slice(&9u16.to_le_bytes());
     // Repair the CRC over the patched payload.
     let payload_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;

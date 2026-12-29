@@ -33,7 +33,7 @@
 /// |---|---|---|---|
 /// | `block` | Bytes the device reads or writes at once. | Your [`BlockDevice::BLOCK`](crate::BlockDevice::BLOCK): the erase sector on NOR flash (usually 4096), 512 on SD cards. At least 512, and `key_max + val_max + 31` must fit (a TTL put). | required |
 /// | `key_max` | Longest key, in bytes. | Longer keys fail with `KeyTooLarge`. RAM buffers are sized for it, so do not round up much. | required |
-/// | `val_max` | Longest value, in bytes. | Longer values fail with `ValueTooLarge`. | required |
+/// | `val_max` | Longest value, in bytes. | Longer values fail with `ValueTooLarge`. It may grow between builds, but not shrink below a stored value. | required |
 /// | `memtable_entries` | Writes held in RAM before they must be flushed. Every `put` or `delete` takes one until the next flush. | More means fewer flushes and less flash wear, but more RAM. When full, writes fail with `TableFull`: call `flush()`. | 64 |
 /// | `memtable_arena` | RAM bytes for those writes' keys and values. | About `memtable_entries` × your typical key + value size. When full, writes fail with `ArenaFull`: call `flush()`. | 128 per entry, and at least `key_max + val_max` |
 /// | `levels` | Levels of tables on the device. | 4 suits most uses. | 4 |

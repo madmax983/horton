@@ -218,13 +218,14 @@ fn oracle_prefix(ops: &[ScriptOp], len: usize) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// the oracle state of the longest fully-landed prefix.
 ///
 /// Each mutation performs exactly one WAL block write (per-mutation commit),
-/// so crashing at write `n` lands precisely the first `n` ops.
+/// after the one manifest block the first `open()` writes (ADR-0086), so
+/// crashing at write `1 + n` lands precisely the first `n` ops.
 #[test]
 fn crash_injector() {
     let keys: [&[u8]; 2] = [b"a", b"b"];
     for (si, script) in all_scripts().iter().enumerate() {
         for crash_at in 0..=3 {
-            let dev = apply_script(script, crash_at);
+            let dev = apply_script(script, 1 + crash_at);
             let mut db = TestDb::new(dev, test_config());
             let rep = block_on(db.open()).unwrap();
             assert_eq!(

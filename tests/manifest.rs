@@ -435,7 +435,9 @@ fn torn_multi_block_commit_falls_back_to_the_previous_copy() {
         write_block(&mut dev, torn, &read_block(&whole, torn));
         let (back, _) =
             block_on(TestManifest::recover_from(&mut dev, &mut scratch, layout)).unwrap();
-        assert_eq!(back.seq(), 1, "block {torn} alone must not win");
+        // Commit 1's, plus a round of the copies so that the torn 2 is not
+        // used again; `wal_head` says which commit won.
+        assert_eq!(back.seq(), 1 + 2, "block {torn} left number 2 behind");
         assert_eq!(back.wal_head(), 8);
         assert_eq!(back.level(1).unwrap().len(), 8);
     }

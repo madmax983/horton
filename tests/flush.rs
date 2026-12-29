@@ -296,8 +296,9 @@ impl horton::BlockDevice for FailOnceDevice {
 
 #[test]
 fn io_error_in_table_write_aborts_flush_cleanly() {
-    // Write #2 is the table's first data block (WAL(a)=#0, WAL(b)=#1).
-    let mut db = TestDb::new(FailOnceDevice::new(2), test_config());
+    // Write #3 is the table's first data block (open's manifest=#0,
+    // WAL(a)=#1, WAL(b)=#2).
+    let mut db = TestDb::new(FailOnceDevice::new(3), test_config());
     open(&mut db);
     block_on(db.put(b"a", b"1")).unwrap();
     block_on(db.put(b"b", b"2")).unwrap();

@@ -13,7 +13,7 @@
 //! Block layout (all little-endian):
 //!
 //! ```text
-//! magic: u64 = "hrtman11" | seq: u64 | index: u16 | count: u16
+//! magic: u64 = "hrtman12" | seq: u64 | index: u16 | count: u16
 //!     | len: u32 | body[len] | crc32: u32
 //! ```
 //!
@@ -24,7 +24,7 @@
 //!
 //! ```text
 //! wal_head: u64 | next_table_id: u32 | flushed_seq: u64 | seq_high: u64
-//!     | nlevels: u32
+//!     | layout: u32
 //! per level: count: u32 | count * tableref
 //! tableref: id: u32 | first_block: u64 | block_count: u32
 //!           | fk_len: u16 | fk_bytes[fk_len]
@@ -33,6 +33,12 @@
 //!           | bloom_blocks: u16 | bloom_k: u8 | bloom_len: u32
 //!           | node_id: u32 | seal_wall: u64
 //! ```
+//!
+//! `layout` is the digest of the [`Db`](crate::Db)'s layout, which
+//! [`Db::open`](crate::Db::open) compares with its own
+//! ([`Error::LayoutChanged`], ADR-0086). A manifest committed without a
+//! `Db` has no digest: it keeps the previous format, "hrtman11", whose
+//! `u32` there is the level count. Both are read.
 
 use core::future::{Future, poll_fn};
 
@@ -40,7 +46,8 @@ use crate::crc::crc32;
 use crate::device::{BlockDevice, RECOVERY_READS};
 use crate::error::Error;
 
-/// Manifest block magic: ASCII "hrtman11".
+/// Magic of a manifest block that carries a layout digest, as every one a
+/// [`Db`](crate::Db) writes does: ASCII "hrtman12".
 ///
 /// The magic changes whenever the layout changes (pre-1.0 format policy:
 /// no compatibility across minor versions). "hrtman01" was the v0.4.0
@@ -65,11 +72,25 @@ use crate::error::Error;
 /// image's. "hrtman11" (v0.20) names tables in the `hrtsst05` format,
 /// whose index blocks end in a trailer of restart offsets (ADR-0034): a
 /// `Db` reads no footer, so the manifest's magic is what keeps an image
-/// of `hrtsst04` tables from being searched by the new rule. A foreign
-/// magic decodes
-/// as [`Error::CorruptManifest`] — old bytes are rejected, never
-/// misparsed.
-pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"hrtman11");
+/// of `hrtsst04` tables from being searched by the new rule. "hrtman12"
+/// (v0.23) replaces the level count by the layout digest (ADR-0086) and
+/// changes nothing else, so "hrtman11" is still read: a v0.20 to v0.22
+/// image opens, and older builds refuse it once it holds a "hrtman12"
+/// copy. Any other magic decodes as [`Error::CorruptManifest`] — old
+/// bytes are rejected, never misparsed.
+pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"hrtman12");
+
+/// Magic of a manifest block without a layout digest (v0.20 to v0.22, and
+/// a manifest committed without a [`Db`](crate::Db)).
+const PLAIN_MAGIC: u64 = u64::from_le_bytes(*b"hrtman11");
+
+/// Body offset of the layout digest, or of a plain manifest's level
+/// count: after `wal_head`, `next_table_id`, `flushed_seq` and `seq_high`.
+const LAYOUT_AT: usize = 8 + 4 + 8 + 8;
+
+/// The smallest block size horton supports (README), and so the finest
+/// step at which a copy of another layout can start.
+const MIN_BLOCK: usize = 512;
 
 /// Bytes of block header before a body chunk: magic, seq, index, count,
 /// len.
@@ -91,6 +112,9 @@ pub struct ManifestLayout {
     second: u64,
     /// Ring copies; 0 for the two-copy pair at `first` and `second`.
     ring: u32,
+    /// Digest of the whole database layout, which commits store and
+    /// recovery compares; `None` for a manifest used without a `Db`.
+    digest: Option<u32>,
 }
 
 impl ManifestLayout {
@@ -102,6 +126,7 @@ impl ManifestLayout {
             first: a,
             second: b,
             ring: 0,
+            digest: None,
         }
     }
 
@@ -115,7 +140,14 @@ impl ManifestLayout {
             first: start,
             second: 0,
             ring: if copies < 2 { 2 } else { copies },
+            digest: None,
         }
+    }
+
+    /// This layout with the digest of the database layout it is part of.
+    pub(crate) const fn with_digest(mut self, digest: u32) -> Self {
+        self.digest = Some(digest);
+        self
     }
 
     /// Number of copies.
@@ -494,6 +526,52 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         &self.flat()[..self.live()]
     }
 
+    /// Whether tables of more than one node are live. Only then can a key
+    /// have versions of several nodes, which a read merges node by node
+    /// (ADR-0094).
+    pub(crate) fn has_several_nodes(&self) -> bool {
+        let mut tables = self.tables().iter();
+        tables
+            .next()
+            .is_some_and(|first| tables.any(|t| t.node_id != first.node_id))
+    }
+
+    /// The first node after `after`, in id order, with a table that
+    /// covers `key`, and the greatest wall of its tables there: nothing
+    /// the node holds for `key` in them ranks above it. The table
+    /// `exclude` is left out. Repeated from `None`, this visits every
+    /// such node once.
+    pub(crate) fn next_node_over(
+        &self,
+        key: &[u8],
+        after: Option<u32>,
+        exclude: Option<u32>,
+    ) -> Option<(u32, u64)> {
+        let mut next: Option<(u32, u64)> = None;
+        for t in self.tables() {
+            if after.is_some_and(|a| t.node_id <= a)
+                || next.is_some_and(|(n, _)| t.node_id > n)
+                || Some(t.id) == exclude
+                || !t.covers(key)
+            {
+                continue;
+            }
+            next = match next {
+                Some((n, wall)) if n == t.node_id => Some((n, wall.max(t.seal_wall))),
+                _ => Some((t.node_id, t.seal_wall)),
+            };
+        }
+        next
+    }
+
+    /// Whether tables of more than one node cover `key`.
+    pub(crate) fn several_nodes_over(&self, key: &[u8], exclude: Option<u32>) -> bool {
+        self.has_several_nodes()
+            && self
+                .next_node_over(key, None, exclude)
+                .is_some_and(|(n, _)| self.next_node_over(key, Some(n), exclude).is_some())
+    }
+
     /// Pool entries still free.
     #[must_use]
     pub fn free_refs(&self) -> usize {
@@ -519,7 +597,9 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         Ok(())
     }
 
-    /// Manifest sequence number (bumped per commit).
+    /// Manifest sequence number: the next commit takes the one after it.
+    /// Bumped per commit, and by whole rounds of the copies when recovery
+    /// finds that a torn commit used the next one.
     #[must_use]
     pub const fn seq(&self) -> u64 {
         self.seq
@@ -868,7 +948,8 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
 
     /// Writes the body of the manifest as `edit` would leave it to `w`,
     /// which keeps only the bytes of one block's chunk.
-    fn write_body(&self, edit: &ManifestEdit<KEY_MAX>, w: &mut Window<'_>) {
+    /// `digest` takes the place of the level count when there is one.
+    fn write_body(&self, edit: &ManifestEdit<KEY_MAX>, digest: Option<u32>, w: &mut Window<'_>) {
         w.u64(edit.wal_head.unwrap_or(self.wal_head));
         w.u32(self.next_table_id.max(edit.next_table_id));
         w.u64(self.flushed_seq.max(edit.flushed));
@@ -876,7 +957,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         // `LEVELS` and each level's count are bounded by the pool, far
         // below `u32::MAX`.
         #[allow(clippy::cast_possible_truncation)]
-        w.u32(LEVELS as u32);
+        w.u32(digest.unwrap_or(LEVELS as u32));
         for li in 0..LEVELS {
             let mut n = 0u32;
             self.view_level(edit, li, |_| n += 1);
@@ -903,7 +984,8 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     }
 
     /// Encodes block `index` of this manifest's copy into `out`: header,
-    /// the body's `index`-th chunk, CRC, zero padding.
+    /// the body's `index`-th chunk, CRC, zero padding. It carries no layout
+    /// digest: only a [`Db`](crate::Db)'s commits do.
     ///
     /// # Errors
     ///
@@ -913,15 +995,16 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         index: usize,
         out: &mut [u8; BLOCK],
     ) -> Result<(), Error<E>> {
-        self.encode_view_block(&ManifestEdit::EMPTY, self.seq, index, out)
+        self.encode_view_block(&ManifestEdit::EMPTY, self.seq, None, index, out)
     }
 
     /// Encodes block `index` of the copy of this manifest as `edit` would
-    /// leave it, stamped with `seq`.
+    /// leave it, stamped with `seq` and the layout `digest`.
     fn encode_view_block<E, const BLOCK: usize>(
         &self,
         edit: &ManifestEdit<KEY_MAX>,
         seq: u64,
+        digest: Option<u32>,
         index: usize,
         out: &mut [u8; BLOCK],
     ) -> Result<(), Error<E>> {
@@ -940,9 +1023,14 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
                 pos: 0,
                 lo,
             };
-            self.write_body(edit, &mut w);
+            self.write_body(edit, digest, &mut w);
         }
-        out[0..8].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+        let magic = if digest.is_some() {
+            MANIFEST_MAGIC
+        } else {
+            PLAIN_MAGIC
+        };
+        out[0..8].copy_from_slice(&magic.to_le_bytes());
         out[8..16].copy_from_slice(&seq.to_le_bytes());
         let (i16, c16, l32) = (
             u16::try_from(index).map_err(|_| Error::ManifestFull)?,
@@ -983,7 +1071,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// [`Error::CorruptManifest`] on any inconsistency, including a copy
     /// that spans more than one block.
     pub fn decode<E, const BLOCK: usize>(buf: &[u8; BLOCK]) -> Result<Self, Error<E>> {
-        let head = check_block::<BLOCK>(buf).ok_or(Error::CorruptManifest)?;
+        let head = check_block(buf).ok_or(Error::CorruptManifest)?;
         if head.index != 0 || head.count != 1 {
             return Err(Error::CorruptManifest);
         }
@@ -992,7 +1080,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         };
         // A slice source never waits: one poll runs the decode to the end.
         let decoded = {
-            let mut fut = core::pin::pin!(Self::decode_body::<E, _>(&mut src));
+            let mut fut = core::pin::pin!(Self::decode_body::<E, _>(&mut src, head.has_digest));
             let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
             match fut.as_mut().poll(&mut cx) {
                 core::task::Poll::Ready(d) => d,
@@ -1008,15 +1096,21 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     }
 
     /// Parses a body from `src`: [`Error::CorruptManifest`] on any
-    /// inconsistency.
-    async fn decode_body<E, S: BodySource<E>>(src: &mut S) -> Result<Self, Error<E>> {
+    /// inconsistency. A body with a layout digest has no level count of
+    /// its own: the digest covers it, and [`probe_copy`](Self::probe_copy)
+    /// compared it.
+    async fn decode_body<E, S: BodySource<E>>(
+        src: &mut S,
+        has_digest: bool,
+    ) -> Result<Self, Error<E>> {
         let corrupt = || Error::CorruptManifest;
         let mut out = Self::new();
         out.wal_head = src.u64().await?;
         out.next_table_id = src.u32().await?;
         out.flushed_seq = src.u64().await?;
         out.seq_high = src.u64().await?;
-        if usize::try_from(src.u32().await?).map_err(|_| corrupt())? != LEVELS {
+        let levels = src.u32().await?;
+        if !has_digest && usize::try_from(levels).map_err(|_| corrupt())? != LEVELS {
             return Err(corrupt());
         }
         let mut total = 0usize;
@@ -1102,15 +1196,16 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// # Errors
     ///
     /// [`Error::CorruptManifest`] when no copy is intact or blank, or a
-    /// copy is another format version's, or [`Error::Device`] on I/O
-    /// failure.
+    /// copy is another format version's; [`Error::LayoutChanged`] when a
+    /// [`Db`](crate::Db)'s layout does not match the digest in a copy; or
+    /// [`Error::Device`] on I/O failure.
     pub async fn recover_from<D: BlockDevice, const BLOCK: usize>(
         device: &mut D,
         scratch: &mut [u8; BLOCK],
         layout: ManifestLayout,
     ) -> Result<(Self, bool), Error<D::Error>> {
         let stride = Self::max_blocks::<BLOCK>();
-        let mut best: Option<(u64, u64, usize)> = None;
+        let mut best: Option<(u64, u64, usize, bool)> = None;
         let mut blank = false;
         for k in 0..layout.copies() {
             let start = layout.copy_start(k, stride);
@@ -1122,15 +1217,19 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             // read must not demote it to corrupt beside a blank copy.
             let mut probe = Probe::Corrupt;
             for _ in 0..RECOVERY_READS {
-                probe = Self::probe_copy(&*device, scratch, start, stride).await?;
+                probe = Self::probe_copy(&*device, scratch, start, stride, layout.digest).await?;
                 if !matches!(probe, Probe::Corrupt) {
                     break;
                 }
             }
             match probe {
-                Probe::Intact { seq, count } => {
-                    if best.is_none_or(|(s, _, _)| seq > s) {
-                        best = Some((seq, start, count));
+                Probe::Intact {
+                    seq,
+                    count,
+                    has_digest,
+                } => {
+                    if best.is_none_or(|(s, ..)| seq > s) {
+                        best = Some((seq, start, count, has_digest));
                     }
                 }
                 Probe::Blank => blank = true,
@@ -1139,9 +1238,10 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
                 // fresh device beside a blank copy (its WAL would replay
                 // over tables this version cannot see).
                 Probe::Foreign => return Err(Error::CorruptManifest),
+                Probe::OtherLayout => return Err(Error::LayoutChanged),
             }
         }
-        let Some((seq, start, count)) = best else {
+        let Some((seq, start, count, has_digest)) = best else {
             return if blank {
                 Ok((Self::new(), true))
             } else {
@@ -1157,12 +1257,55 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             off: 0,
             len: 0,
         };
-        let mut out = Self::decode_body(&mut src).await?;
+        let mut out = Self::decode_body(&mut src, has_digest).await?;
         if src.next != count || src.off != src.len {
             return Err(Error::CorruptManifest);
         }
         out.seq = seq;
+        out.number_past_torn(&*device, scratch, layout).await?;
         Ok((out, false))
+    }
+
+    /// Makes the next commit's number higher than every number left in the
+    /// copy it overwrites, by skipping whole rounds of the copies.
+    ///
+    /// A power cut inside a commit can leave any of its blocks there under
+    /// the number after this manifest's. Reused, that number would let a
+    /// second torn commit's blocks pass with them as one copy, as after a
+    /// failed commit ([`recommit_after_failure`](Self::recommit_after_failure)).
+    /// Costs a read of one copy.
+    async fn number_past_torn<D: BlockDevice, const BLOCK: usize>(
+        &mut self,
+        device: &D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+    ) -> Result<(), Error<D::Error>> {
+        let copies = u64::from(layout.copies());
+        let stride = Self::max_blocks::<BLOCK>();
+        let next = self.seq.saturating_add(1);
+        // `next % copies < copies <= u32::MAX`: the narrowing is exact.
+        #[allow(clippy::cast_possible_truncation)]
+        let start = layout.copy_start((next % copies) as u32, stride);
+        for id in start..start.saturating_add(stride) {
+            // A glitch must not hide a number (ADR-0061).
+            for _ in 0..RECOVERY_READS {
+                read_block(device, id, scratch).await?;
+                if let Some(head) = check_block(scratch) {
+                    if head.seq > self.seq {
+                        let rounds = (head.seq - self.seq).div_ceil(copies);
+                        self.seq = rounds
+                            .checked_mul(copies)
+                            .and_then(|skip| self.seq.checked_add(skip))
+                            .ok_or(Error::CounterExhausted)?;
+                    }
+                    break;
+                }
+                if is_blank(scratch) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks one copy: blank, intact (with its `seq` and block count), or
@@ -1172,17 +1315,23 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         scratch: &mut [u8; BLOCK],
         start: u64,
         stride: u64,
+        digest: Option<u32>,
     ) -> Result<Probe, Error<D::Error>> {
         read_block(device, start, scratch).await?;
-        if scratch.iter().all(|&b| b == 0) || scratch.iter().all(|&b| b == 0xFF) {
+        if is_blank(scratch) {
             return Ok(Probe::Blank);
         }
         if is_foreign::<BLOCK>(scratch) {
             return Ok(Probe::Foreign);
         }
-        let Some(head) = check_block::<BLOCK>(scratch) else {
+        let Some(head) = check_block(scratch) else {
             return Ok(Probe::Corrupt);
         };
+        // Before anything the layout decides, such as how long a copy may
+        // be. One intact block is proof: a torn write cannot forge it.
+        if digest.is_some_and(|d| other_digest(scratch, d)) {
+            return Ok(Probe::OtherLayout);
+        }
         if head.index != 0 || head.count == 0 || head.count as u64 > stride {
             return Ok(Probe::Corrupt);
         }
@@ -1192,7 +1341,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         }
         for i in 1..head.count {
             read_block(device, start + i as u64, scratch).await?;
-            let Some(h) = check_block::<BLOCK>(scratch) else {
+            let Some(h) = check_block(scratch) else {
                 return Ok(Probe::Corrupt);
             };
             let last = i + 1 == head.count;
@@ -1207,7 +1356,57 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         Ok(Probe::Intact {
             seq: head.seq,
             count: head.count,
+            has_digest: head.has_digest,
         })
+    }
+
+    /// Whether a device on which [`recover_from`](Self::recover_from)
+    /// found no manifest holds one of another layout after all, in the
+    /// blocks of this layout's copies or in `wal`. Copy 0 usually shows it
+    /// at once, being where every [`whole_device`](crate::Config::whole_device)
+    /// layout keeps one; this is for a copy 0 that a power cut tore or left
+    /// erased, or that was written in larger blocks. A blank copy 0 alone
+    /// does not mean a device never opened, so the first open of one reads
+    /// these regions too, once: it then writes the manifest that ends the
+    /// search.
+    pub(crate) async fn finds_other_layout<D: BlockDevice, const BLOCK: usize>(
+        device: &D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+        wal: core::ops::Range<u64>,
+    ) -> Result<bool, Error<D::Error>> {
+        let Some(digest) = layout.digest else {
+            return Ok(false);
+        };
+        let stride = Self::max_blocks::<BLOCK>();
+        for k in 0..layout.copies() {
+            let start = layout.copy_start(k, stride);
+            for id in start..start.saturating_add(stride) {
+                if holds_other_layout(device, id, scratch, digest).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        for id in wal {
+            if holds_other_layout(device, id, scratch, digest).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Makes the first commit of a device that holds no manifest go to copy
+    /// 0, which is where every layout looks first for a digest, under a
+    /// number no torn first commit left there.
+    pub(crate) async fn begin_at_copy_0<D: BlockDevice, const BLOCK: usize>(
+        &mut self,
+        device: &D,
+        scratch: &mut [u8; BLOCK],
+        layout: ManifestLayout,
+    ) -> Result<(), Error<D::Error>> {
+        // The next sequence number, `copies`, is copy 0's.
+        self.seq = u64::from(layout.copies()) - 1;
+        self.number_past_torn(device, scratch, layout).await
     }
 
     /// Commits to the two-copy manifest at blocks `a` and `b`: shorthand
@@ -1272,7 +1471,7 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         let start = layout.copy_start(k, Self::max_blocks::<BLOCK>());
         let blocks = Self::blocks_for::<BLOCK>(self.view_body_len(edit));
         for i in 0..blocks {
-            self.encode_view_block::<D::Error, BLOCK>(edit, seq, i, scratch)?;
+            self.encode_view_block::<D::Error, BLOCK>(edit, seq, layout.digest, i, scratch)?;
             let id = start + i as u64;
             poll_fn(|cx| device.poll_write_block(cx, id, scratch))
                 .await
@@ -1700,7 +1899,11 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize> Default
 /// What [`Manifest::probe_copy`] found.
 enum Probe {
     /// Every block intact and agreeing.
-    Intact { seq: u64, count: usize },
+    Intact {
+        seq: u64,
+        count: usize,
+        has_digest: bool,
+    },
     /// Never written.
     Blank,
     /// Written but not intact (torn or damaged).
@@ -1708,6 +1911,8 @@ enum Probe {
     /// An intact manifest block of another format version (see
     /// [`is_foreign`]).
     Foreign,
+    /// An intact first block whose layout digest is not this layout's.
+    OtherLayout,
 }
 
 /// A manifest block's parsed header.
@@ -1716,16 +1921,58 @@ struct BlockHead {
     index: usize,
     count: usize,
     len: usize,
+    /// The body has a layout digest in place of its level count.
+    has_digest: bool,
 }
 
 /// Validates one manifest block — magic, chunk length, CRC — and returns
 /// its header.
-fn check_block<const BLOCK: usize>(buf: &[u8; BLOCK]) -> Option<BlockHead> {
-    check_block_of::<BLOCK>(buf, MANIFEST_MAGIC)
+fn check_block(buf: &[u8]) -> Option<BlockHead> {
+    check_block_of(buf, MANIFEST_MAGIC).or_else(|| check_block_of(buf, PLAIN_MAGIC))
+}
+
+/// Never written: zeros, or erased NOR flash.
+fn is_blank(buf: &[u8]) -> bool {
+    buf.iter().all(|&b| b == 0) || buf.iter().all(|&b| b == 0xFF)
+}
+
+/// Whether `buf`, an intact manifest block, is the first of a copy with a
+/// layout digest other than `digest`.
+fn other_digest(buf: &[u8], digest: u32) -> bool {
+    let at = BLOCK_HEADER + LAYOUT_AT;
+    buf.starts_with(&MANIFEST_MAGIC.to_le_bytes())
+        && buf.get(16..18) == Some(&[0, 0])
+        && buf
+            .get(at..at + 4)
+            .is_some_and(|stored| *stored != digest.to_le_bytes())
+}
+
+/// Whether `buf` begins a manifest copy of another layout: an intact first
+/// block with another digest, or one cut short because it was written in
+/// larger blocks. The latter has no CRC to check here, but its chunk is
+/// longer than this block size ever writes. A torn block of this layout
+/// never looks like that: its length is whole, or its high byte is still
+/// the erased `0xFF`. A copy written in smaller blocks can also start
+/// inside this one, at a multiple of [`MIN_BLOCK`].
+fn starts_other_layout<const BLOCK: usize>(buf: &[u8; BLOCK], digest: u32) -> bool {
+    let inside = |from: &[u8]| other_digest(from, digest) && check_block(from).is_some();
+    if (MIN_BLOCK..BLOCK)
+        .step_by(MIN_BLOCK)
+        .any(|at| inside(&buf[at..]))
+    {
+        return true;
+    }
+    if !other_digest(buf, digest) {
+        return false;
+    }
+    let len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    let cut_short = len < 1 << 24
+        && usize::try_from(len).is_ok_and(|len| len > BLOCK - BLOCK_HEADER - BLOCK_CRC);
+    cut_short || check_block(buf).is_some()
 }
 
 /// A manifest block of another format version: "hrtman" and two ASCII
-/// digits other than this version's, over a block intact under that
+/// digits other than the two this version reads, over a block intact under that
 /// version's header (its CRC computed with its own magic): the one every
 /// version since "hrtman05" shares, or the single-block layout before it
 /// (`magic | len: u32 | payload | crc32`). A copy of this version torn
@@ -1741,7 +1988,8 @@ fn is_foreign<const BLOCK: usize>(buf: &[u8; BLOCK]) -> bool {
         && bytes[6].is_ascii_digit()
         && bytes[7].is_ascii_digit()
         && bytes != MANIFEST_MAGIC.to_le_bytes()
-        && (check_block_of::<BLOCK>(buf, u64::from_le_bytes(bytes)).is_some()
+        && bytes != PLAIN_MAGIC.to_le_bytes()
+        && (check_block_of(buf, u64::from_le_bytes(bytes)).is_some()
             || single_block_intact::<BLOCK>(buf))
 }
 
@@ -1772,7 +2020,7 @@ fn single_block_intact<const BLOCK: usize>(buf: &[u8; BLOCK]) -> bool {
 }
 
 /// [`check_block`] against `magic`.
-fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<BlockHead> {
+fn check_block_of(buf: &[u8], magic: u64) -> Option<BlockHead> {
     let u64_at = |o: usize| {
         buf.get(o..o + 8)
             .and_then(|b| b.try_into().ok())
@@ -1786,7 +2034,7 @@ fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<B
     let count = usize::from(u16::from_le_bytes(buf[18..20].try_into().ok()?));
     let len = usize::try_from(u32::from_le_bytes(buf[20..24].try_into().ok()?)).ok()?;
     let crc_end = BLOCK_HEADER.checked_add(len)?;
-    if crc_end.checked_add(BLOCK_CRC)? > BLOCK {
+    if crc_end.checked_add(BLOCK_CRC)? > buf.len() {
         return None;
     }
     let stored = u32::from_le_bytes(buf[crc_end..crc_end + BLOCK_CRC].try_into().ok()?);
@@ -1795,7 +2043,29 @@ fn check_block_of<const BLOCK: usize>(buf: &[u8; BLOCK], magic: u64) -> Option<B
         index,
         count,
         len,
+        has_digest: magic == MANIFEST_MAGIC,
     })
+}
+
+/// Whether block `id` [`starts_other_layout`]. A block that is neither
+/// blank nor intact is read again first: a glitch on the bus must not hide
+/// the only copy left (ADR-0061).
+async fn holds_other_layout<D: BlockDevice, const BLOCK: usize>(
+    device: &D,
+    id: u64,
+    scratch: &mut [u8; BLOCK],
+    digest: u32,
+) -> Result<bool, Error<D::Error>> {
+    for _ in 0..RECOVERY_READS {
+        read_block(device, id, scratch).await?;
+        if starts_other_layout::<BLOCK>(scratch, digest) {
+            return Ok(true);
+        }
+        if is_blank(scratch) || check_block(scratch).is_some() {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 /// Reads one block.
@@ -1924,7 +2194,7 @@ impl<D: BlockDevice, const BLOCK: usize> BodySource<D::Error> for BlockSource<'_
                 let mut head = None;
                 for _ in 0..RECOVERY_READS {
                     read_block(self.device, id, self.scratch).await?;
-                    head = check_block::<BLOCK>(self.scratch);
+                    head = check_block(self.scratch);
                     if head.is_some() {
                         break;
                     }
