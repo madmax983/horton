@@ -74,6 +74,20 @@ publishes the flashable image; the board's workload runs on the host in
 `.github/workflows/` for where it runs. If this file disagrees, they win;
 update this file.
 
+## Changelog and ADR index
+
+Parallel pull requests used to conflict in `CHANGELOG.md` and
+`docs/adr/README.md` on every merge (ADR-0093). So a pull request edits
+neither:
+
+- Put the changelog entry in a new file, `changelog.d/<issue or ADR>-<slug>.md`
+  (`changelog.d/README.md` has the shape).
+- Put a new ADR's index text in its `Index:` line.
+- `cargo xtask fmt` checks both, and that no two ADRs share a number.
+- Preparing a release: run `cargo xtask fold-notes`, then rename
+  `[Unreleased]` as before. The release job refuses a tag with notes left
+  in `changelog.d/`.
+
 ## Rules the code keeps
 
 - The library uses only `core`: no dependencies (except the optional,

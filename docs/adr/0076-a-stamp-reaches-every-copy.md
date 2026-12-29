@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: A wall filled in mid-compaction covers every copy of the table's versions: jobs re-read walls at each commit, the stamp raises same-node tables whose sequences meet the table's, and tombstones whose wall may still rise are kept (issue #135)
+
 ## Context
 
 On a multi-node store a flush seals with wall 0, and the host's seal log
