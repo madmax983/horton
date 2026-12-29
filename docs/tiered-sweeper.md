@@ -175,9 +175,13 @@ identically inside the read path.
   on conflicting re-stamp (table ids are never reused, so conflict =
   caller bug). A stamp may fill in a missing piece once — the wall on an
   own-node `(node, 0)` flush output, or the whole origin on a legacy
-  `(0, 0)` table — but a set `node_id` never changes hands and a set wall
-  never moves. Stamp promptly: unstamped sorts as wall 0, below every
-  stamped table.
+  `(0, 0)` table — but a set `node_id` never changes hands and a stamp
+  never replaces a set wall. Stamp promptly: unstamped sorts as wall 0,
+  below every stamped table, and a table compaction has taken whole can
+  no longer be stamped (`Ok(false)`). A wall that lands while a job is
+  still reading the table holds for all its versions, those already in a
+  committed output included (revised 2026-12-28, ADR-0076, issue #135:
+  the job used to keep the wall it read at select).
 - **Version-based read merge** (`src/version.rs`, pure and unit-tested).
   Version = `(node_id, seal_wall, seq)`; same node → higher seq wins
   (bit-identical to the legacy rule); different nodes → higher
@@ -205,7 +209,10 @@ identically inside the read path.
   iff `(tombstone_wall, tombstone_node) < (table_wall, table_node)`, or
   the table holds no key the tombstone covers. Until 2026-12-28 the
   second half was missing: one quiet node's table inside the range kept
-  every tombstone for good (ADR-0070, issue #125).
+  every tombstone for good (ADR-0070, issue #125). A tombstone whose
+  wall a stamp could still raise counts as above every foreign table
+  (ADR-0076), so stamp every flush: without a wall, a tombstone stays as
+  long as any foreign table holds a key it covers.
 - **Snapshots unchanged**: scalar `max_seq` watermarks stay a
   single-node concept; version-vector snapshots are explicitly out of
   scope.

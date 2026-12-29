@@ -213,12 +213,19 @@ pub struct Compaction<
     /// inputs and targets share one node — so every tombstone piece the
     /// merge drops is from this node.
     pub(crate) job_node: u32,
-    /// Maximum `seal_wall` over the job's inputs and targets: a
-    /// conservative upper bound for any dropped piece's wall. Using it in
-    /// place of the piece's true wall can only keep tombstones, never
-    /// drop unsoundly (a drop under the overestimate implies the drop
-    /// under the true wall).
+    /// Maximum `seal_wall` over the job's inputs and targets: the wall
+    /// of its outputs. Read when the job starts and again before each
+    /// output commits, because `stamp_table` may fill in an input's wall
+    /// while the job runs (issue #135).
     pub(crate) job_max_wall: u64,
+    /// An upper bound on the wall of any version in the job, for the
+    /// tombstone-drop gates: `job_max_wall` at the start, or `u64::MAX`
+    /// when a later stamp could still raise an input's wall. Using it in
+    /// place of a piece's true wall can only keep tombstones, never drop
+    /// unsoundly (a drop under the overestimate implies the drop under
+    /// the true wall). Fixed for the job: a merge quantum may run
+    /// detached from the `Db`.
+    pub(crate) job_drop_wall: u64,
     /// The job is *tight*: it did not get its estimate (plus the reserve,
     /// for a request), or it rewrites tables in place. It commits an output only when its
     /// committed outputs do not exceed its retired inputs
@@ -527,6 +534,7 @@ impl<
             outside_foreign_min: (u64::MAX, u32::MAX),
             job_node: 0,
             job_max_wall: 0,
+            job_drop_wall: 0,
             tight: false,
             manual: false,
             outputs: 0,
@@ -602,6 +610,7 @@ impl<
         self.outside_foreign_min = (u64::MAX, u32::MAX);
         self.job_node = 0;
         self.job_max_wall = 0;
+        self.job_drop_wall = 0;
         self.tight = false;
         self.manual = false;
         self.outputs = 0;
@@ -1469,10 +1478,10 @@ impl<
     /// Whether every foreign table over the job's range is newer than the
     /// job's tombstones, which then hide nothing in any of them.
     pub(crate) const fn foreign_clear(&self) -> bool {
-        // `(job_max_wall, job_node) < (w, n)` spelled out: tuple `<` is
+        // `(job_drop_wall, job_node) < (w, n)` spelled out: tuple `<` is
         // not const.
         let (w, n) = self.outside_foreign_min;
-        self.job_max_wall < w || (self.job_max_wall == w && self.job_node < n)
+        self.job_drop_wall < w || (self.job_drop_wall == w && self.job_node < n)
     }
 
     /// Whether an older foreign table holds, or may hold, the key at
