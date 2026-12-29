@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: Stepping a scan that no seek has positioned is `NotPositioned`, never `Ok(None)`
+
 ## Context
 
 `Scan::new` and `RevScan::new` return a scan with no cursors. A step

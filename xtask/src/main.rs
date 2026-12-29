@@ -10,6 +10,7 @@ mod gates;
 mod ground_station;
 mod jobs;
 mod kvstore;
+mod notes;
 mod release;
 mod run;
 mod xtensa;
@@ -27,7 +28,8 @@ struct Cli {
 /// One CI job each. The names match the job names in `ci.yml`.
 #[derive(Subcommand)]
 enum Job {
-    /// `cargo fmt --check` on the library and on this xtask.
+    /// `cargo fmt --check` on the library and on this xtask, and the shape
+    /// of the changelog files and ADRs (ADR-0093).
     Fmt,
     /// Clippy (pedantic, nursery) and rustdoc with warnings as errors; also
     /// lints and unit-tests this xtask.
@@ -85,6 +87,9 @@ enum Job {
     Board,
     /// Publish the tagged version to crates.io (CI, on a `v*` tag).
     Release,
+    /// Move the `changelog.d/` files into `CHANGELOG.md` and list new ADRs
+    /// in the index. Run it when preparing a release (ADR-0093).
+    FoldNotes,
     /// Every job that needs only the pinned stable toolchain: fmt, clippy,
     /// features, test (debug and release), kvstore, bench-build, package.
     Ci,
@@ -114,6 +119,7 @@ fn main() {
             Job::XtensaCheck => xtensa::check(),
             Job::Board => xtensa::board(),
             Job::Release => release::job(),
+            Job::FoldNotes => notes::fold(),
             Job::Ci => jobs::ci(),
         }
     })

@@ -11,6 +11,8 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
 
 - **A quiet node's table no longer stops every tombstone from
@@ -26,16 +28,6 @@ misread (SPEC §4.5).
   Reads and the format are unchanged; single-node stores do no extra
   I/O. A `Compaction` grows by 48 bytes on the ESP32-S3 profile.
 
-- **A scan with no position says so** (issue #132, ADR-0074).
-  `Scan::next` and `RevScan::prev` before any seek returned `Ok(None)`,
-  as an empty store does. After a seek that failed on a device read or
-  was dropped half-way, they could yield the entries of the sources the
-  seek had reached, with the other tables' keys missing. Both now return
-  the new `Error::NotPositioned` until a seek succeeds (`NotOpen` over a
-  `Db` that is not open), and so do `fingerprint` and `Diff` over such a
-  scan. **Behaviour change:** code that stepped a scan without a
-  successful seek and relied on `Ok(None)` now gets the error. Format
-  unchanged.
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed
   its CRC once (a bit flipped on the bus) for a torn write: it stopped

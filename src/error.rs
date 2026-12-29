@@ -117,10 +117,13 @@ pub enum Error<E> {
         /// The limit it exceeded.
         max: usize,
     },
-    /// Archiving a table was refused: removing it would resurrect a value
-    /// that is currently shadowed by one of the table's tombstones in some
-    /// live view (live read or a registered snapshot). The database is
-    /// unchanged; remove or outlive the shadowing value first.
+    /// Archiving a table was refused: in some live view (the live read or
+    /// a registered snapshot), removing it would bring back a value that
+    /// one of the table's tombstones hides, or that one of its values
+    /// with an expiry hides now or once it expires (ADR-0079). The
+    /// database is unchanged. Merge the versions first
+    /// ([`request_compaction`](crate::Db::request_compaction), then
+    /// compact), or archive the table with the older value first.
     WouldResurrect {
         /// Id of the table whose archival was refused.
         table: u32,
@@ -243,7 +246,10 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
                 )
             }
             Self::WouldResurrect { table } => {
-                write!(f, "archiving table {table} would bring deleted data back")
+                write!(
+                    f,
+                    "archiving table {table} would bring deleted or expired data back"
+                )
             }
             Self::StampConflict { id } => {
                 write!(f, "table {id} is stamped with a different origin")

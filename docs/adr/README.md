@@ -80,11 +80,15 @@ history keeps it); its §9 milestone log now lives in
 | [0067](0067-one-nodes-tables-are-disjoint-within-a-level.md) | Below level 0 only one node's tables must be disjoint (in key order); other nodes' tables may overlap, and a job's targets and neighbours are its own node's tables, so interleaved nodes no longer wedge the store (#102). `ingest_table` gives each copy a fresh local id and returns `Ingested { id, attached }`; `IngestConflict` is gone. The in-store conflation gap is documented; format unchanged |
 | [0068](0068-slots-fit-compactions-floor.md) | `MIN_SLOT_BLOCKS` is the larger of the flush bound and compaction's floor (full bloom + index + footer + `key_run_blocks(0)` + one range-tombstone block); the ESP32-S3 profile's minimum rises from 93 blocks, layouts above it are unchanged, smaller devices get `BadConfig` (issue #107) |
 | [0070](0070-tombstones-look-for-the-key.md) | A bottommost tombstone stays for another node's older table only if that table holds a key it covers: the merge looks it up with a cursor it leaves idle, so a quiet node's table no longer wedges a store with tombstones (#125, #126). A job holds the tables it looks in against the other lane; format unchanged |
-| [0074](0074-an-unpositioned-scan-is-an-error.md) | Stepping a scan that no seek has positioned is `NotPositioned`, never `Ok(None)` |
 
 ## Adding a record
 
-A new decision gets a new ADR with the next number. Existing records
+A new decision gets a new ADR with the next number that neither `main`
+nor an open pull request uses. **Do not add it to the table above.**
+Put the row's text in the record's `Index:` line; `cargo xtask
+fold-notes` adds the row when a release is prepared
+([ADR-0093](0093-one-changelog-file-per-pull-request.md)). Until then
+the newest records are only in this directory's file list. Existing records
 are not rewritten when a decision changes: write a new ADR that
 supersedes the old one, and change the old one's status to
 `Superseded by ADR-NNNN`.
@@ -95,6 +99,8 @@ Template:
 # ADR-NNNN: Title
 
 Status: Proposed | Accepted (vX.Y, YYYY-MM-DD) | Superseded by ADR-NNNN
+
+Index: the decision in one or two sentences, for the table above
 
 ## Context
 ## Decision
