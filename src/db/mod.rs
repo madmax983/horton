@@ -280,7 +280,8 @@ impl Lane {
 /// is abandoned. The job's working state is in its scratch.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Job {
-    /// The job's generation; its scratch carries the same.
+    /// The job's generation; its scratch carries the same, unless the
+    /// job was disowned (see `Db::disown_jobs`).
     pub(crate) generation: u32,
     /// True while the job holds its inputs and, between outputs, a slot.
     pub(crate) active: bool,
@@ -935,6 +936,24 @@ impl<
                 self.slots.release(job.reserved as u32);
             }
             *job = Job::IDLE;
+        }
+    }
+
+    /// Abandons every job in flight, as [`abort_job`](Self::abort_job)
+    /// does, but leaves each job's hold on its slots until its lane's next
+    /// step. For the calls a host may make while a scratch is lent to
+    /// [`merge_detached`](crate::Compaction::merge_detached): that merge
+    /// goes on reading the job's inputs and writing its output slot, and
+    /// the `Db` cannot tell it to stop, so neither may be given to another
+    /// table (issue #133, ADR-0069).
+    ///
+    /// The job takes a new generation, which no scratch carries: the
+    /// lane's next step finds its scratch stale, resets it, ends the job
+    /// and selects afresh, so the job can commit nothing more.
+    fn disown_jobs(&mut self) {
+        for job in self.jobs.iter_mut().filter(|j| j.active) {
+            self.job_gen = self.job_gen.wrapping_add(1);
+            job.generation = self.job_gen;
         }
     }
 

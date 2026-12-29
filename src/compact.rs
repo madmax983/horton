@@ -268,8 +268,8 @@ pub struct Compaction<
     pub(crate) out_lo: KeyBound<KEY_MAX>,
     /// The [`Db`](crate::db::Db)'s job generation when this scratch
     /// selected its job. A mismatch means another scratch started a job,
-    /// or the job was aborted (archive, ingest, reopen): the scratch is
-    /// stale and resets instead of touching the device.
+    /// or the job was abandoned (archive, ingest, claim, reopen): the
+    /// scratch is stale and resets instead of touching the device.
     pub(crate) job_gen: u32,
     pub(crate) writer: TableWriter<BLOCK, BLOOM_BYTES, KEY_MAX>,
     /// The compressor's hash table for the output tables: when the job
@@ -664,11 +664,16 @@ impl<
     /// this scratch, do not call on that `Db`: `compact_step` with
     /// another scratch,
     /// [`request_compaction`](crate::db::Db::request_compaction),
-    /// `ingest_table`, `archive_commit` or `open`. Each abandons the job
-    /// or changes its tables, and frees the slot this merge is writing.
+    /// `archive_commit` or `open`. Each abandons the job or changes its
+    /// tables, and frees the slot this merge is writing. (With two lanes,
+    /// "another scratch" is another one in this scratch's lane: the other
+    /// lane's steps may run.)
     /// Reads, scans, `put`, `delete`, `write`, `delete_range`, `flush`
     /// and snapshots may all run meanwhile, as they may between two
-    /// `compact_step`s.
+    /// `compact_step`s. So may `stamp_table` and `ingest_table`: they can
+    /// abandon the job, but it keeps its slots until the next
+    /// `compact_step` with this scratch, which then discards what this
+    /// merge wrote and selects afresh (ADR-0069).
     ///
     /// **A broken contract is refused where `manifest` shows it.** If
     /// `manifest` no longer holds one of the job's live input tables, or

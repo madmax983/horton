@@ -200,8 +200,12 @@ impl<
     /// lands, so a crash before the commit leaves only unreferenced blocks
     /// in a free slot; a crash after it leaves the table fully attached.
     /// Retrying after any crash converges to exactly one copy. A
-    /// successful ingest aborts any in-flight compaction job (the job's
-    /// tombstone-drop floor predates the ingested table).
+    /// successful ingest abandons any in-flight compaction job (the job's
+    /// tombstone-drop floor predates the ingested table). The job keeps
+    /// its slots until the next `compact_step` in its lane, so an ingest
+    /// may run while the job's scratch is lent to
+    /// [`Compaction::merge_detached`](crate::Compaction::merge_detached)
+    /// (ADR-0069).
     ///
     /// # Errors
     ///
@@ -306,8 +310,10 @@ impl<
         let bloom_k = reader.bloom_k();
         // The ingested table may hold versions older than tombstones an
         // in-flight compaction job is about to drop (the job's drop floor
-        // predates it), so the job restarts from scratch.
-        self.abort_job();
+        // predates it), so the job restarts from scratch. Its scratch may
+        // be lent to a detached merge: its slots stay held until its
+        // lane's next step (ADR-0069).
+        self.disown_jobs();
         // Graft into L0 through the atomic manifest commit, under the next
         // local id (the flush rule: the commit advances the counter).
         let id = self.manifest.next_table_id();
@@ -407,8 +413,12 @@ impl<
     /// sequence range meets this table's (ADR-0076). Once compaction has
     /// taken the whole table, the wall comes too late: the call returns
     /// `Ok(false)` and changes nothing. A claim of a
-    /// legacy table aborts any compaction job in flight (what it
-    /// committed stays; the next step selects afresh). Returns
+    /// legacy table abandons any compaction job in flight (what it
+    /// committed stays; its lane's next step selects afresh). The job
+    /// keeps its slots until that step, so a claim may run while the
+    /// job's scratch is lent to
+    /// [`Compaction::merge_detached`](crate::Compaction::merge_detached)
+    /// (ADR-0069). Returns
     /// `Ok(true)` when stamped, `Ok(false)` when the table id is not
     /// attached (already archived, compacted away, or never existed —
     /// idempotent, safe to retry), and `Ok(true)` without a write when
@@ -460,9 +470,10 @@ impl<
         // flight: one that left it out as foreign would commit an output
         // of that node over it, and one that took it in would stamp the
         // claimed data with its old node. Those jobs restart from
-        // scratch, as after an ingest; what they committed stays.
+        // scratch, as after an ingest; what they committed stays, and
+        // their slots stay held until their lanes' next steps (ADR-0069).
         if legacy_claim {
-            self.abort_job();
+            self.disown_jobs();
         }
         // After a failed or dropped commit, this one needs a number that
         // commit did not use (ADR-0058).
