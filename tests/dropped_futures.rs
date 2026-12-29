@@ -1,8 +1,10 @@
 //! Issue #142: a `Db` future dropped at a device wait (a timeout, the
 //! losing arm of a `select`), then ordinary work on the same handle.
-//! Here: `open`, `archive_commit`, `merge_detached`, `Scan` and
-//! `RevScan`. The drainer's `sweep` is in `tests/drainer_dropped.rs`;
-//! dropped writes and manifest commits are issue #141.
+//! These are the calls the session behind issue #141 did not cover (the
+//! ones it did are in `tests/dropped_call.rs`):
+//! `put_with_ttl`, `delete_range`, `open`, `ingest_table`,
+//! `archive_commit`, `stamp_table`, `merge_detached`, `Scan` and
+//! `RevScan`. The drainer's `sweep` is in `tests/drainer_dropped.rs`.
 //!
 //! Each tour drops one call at every wait it has: every read, write and
 //! flush, with the transfer done or not. A read that is cut short leaves
@@ -24,7 +26,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use common::{Lcg, MemDevice, TestDb, block_on, noop_waker, test_config};
-use horton::{BlockDevice, Compaction, Detached, Error, Manifest, RevScan, Scan};
+use horton::{BlockDevice, Compaction, Detached, Error, Manifest, RevScan, Scan, SealedTable};
 
 const BLOCK: usize = 4096;
 
@@ -333,6 +335,43 @@ fn small() -> World {
 }
 
 #[test]
+fn put_with_ttl_dropped_at_every_wait() {
+    // The expiry is never reached: reads here have no clock.
+    let waits = tour(
+        "put_with_ttl",
+        small,
+        |w| {
+            poll_then_drop(w.db.put_with_ttl(b"m", b"ttl", 1_000))?.expect("put_with_ttl");
+            w.exactly(b"m", Some(b"ttl"));
+            Some(())
+        },
+        |w| w.maybe(b"m", Some(b"ttl")),
+    );
+    assert!(waits >= 2, "a block write and a flush, not {waits}");
+}
+
+#[test]
+fn delete_range_dropped_at_every_wait() {
+    let waits = tour(
+        "delete_range",
+        small,
+        |w| {
+            poll_then_drop(w.db.delete_range(b"g", b"q"))?.expect("delete_range");
+            for k in [b"g", b"m", b"p"] {
+                w.exactly(k, None);
+            }
+            Some(())
+        },
+        |w| {
+            for k in [b"g", b"m", b"p"] {
+                w.maybe(k, None);
+            }
+        },
+    );
+    assert!(waits >= 2, "a block write and a flush, not {waits}");
+}
+
+#[test]
 fn open_dropped_at_every_wait() {
     let waits = tour(
         "open",
@@ -348,6 +387,85 @@ fn open_dropped_at_every_wait() {
         |w| assert!(!w.db.is_open(), "half open"),
     );
     assert!(waits >= 4, "manifest and WAL reads, not {waits}");
+}
+
+/// A sealed table of another store: `m` and `n`, newer than any here.
+fn foreign() -> (Disk, SealedTable<256>, u64) {
+    let mut src = World::new();
+    for _ in 0..20 {
+        src.put(b"m", b"filler");
+    }
+    src.put(b"m", b"shipped");
+    src.put(b"n", &[b'n'; 1000]);
+    block_on(src.db.flush()).unwrap();
+    let t = src.db.tables(0).unwrap()[0];
+    let sealed = src.db.archive_plan(0, t.id).unwrap().sealed();
+    (src.disk, sealed, t.first_block)
+}
+
+#[test]
+fn ingest_table_dropped_at_every_wait() {
+    let (remote, sealed, base) = foreign();
+    let waits = tour(
+        "ingest_table",
+        small,
+        |w| {
+            // The remote waits too: both devices count down one fuse.
+            let remote = Remote {
+                blocks: &remote,
+                fuse: &w.disk,
+            };
+            poll_then_drop(w.db.ingest_table(&sealed, &remote, base))?.expect("ingest_table");
+            // The table's `m` is newer unless `m` was written since.
+            if !w.model.contains_key(b"zz-own".as_slice()) {
+                w.exactly(b"m", Some(b"shipped"));
+            }
+            w.exactly(b"n", Some(&[b'n'; 1000]));
+            Some(())
+        },
+        |w| {
+            w.maybe(b"m", Some(b"shipped"));
+            w.maybe(b"n", Some(&[b'n'; 1000]));
+        },
+    );
+    assert!(waits >= 8, "two devices and a manifest, not {waits}");
+}
+
+/// Another device's blocks, read on the store's fuse.
+struct Remote<'a> {
+    blocks: &'a Disk,
+    fuse: &'a Disk,
+}
+
+impl BlockDevice for Remote<'_> {
+    type Error = core::convert::Infallible;
+    const BLOCK: usize = BLOCK;
+    fn poll_read_block(
+        &self,
+        cx: &mut Context<'_>,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Poll<Result<(), Self::Error>> {
+        match self.fuse.waits() {
+            Some(false) => Poll::Pending,
+            Some(true) => {
+                let _ = self.blocks.poll_read_block(cx, id, buf);
+                Poll::Pending
+            }
+            None => self.blocks.poll_read_block(cx, id, buf),
+        }
+    }
+    fn poll_write_block(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _id: u64,
+        _buf: &[u8],
+    ) -> Poll<Result<(), Self::Error>> {
+        unreachable!("the source is read only")
+    }
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        unreachable!("the source is read only")
+    }
 }
 
 /// `small`, its memtable flushed: table 1 of 2 holds `a`, `g`, `m`, `t`.
@@ -385,6 +503,27 @@ fn archive_commit_dropped_at_every_wait() {
         },
     );
     assert!(waits >= 3, "the table's blocks and a manifest, not {waits}");
+}
+
+#[test]
+fn stamp_table_dropped_at_every_wait() {
+    // The older table, stamped with a newer wall, wins `m`.
+    let waits = tour(
+        "stamp_table",
+        || two_tables().0,
+        |w| {
+            let id = w.db.tables(0).unwrap()[0].id;
+            poll_then_drop(w.db.stamp_table(id, 7, 100))?.expect("stamp_table");
+            if !w.model.contains_key(b"zz-own".as_slice()) {
+                w.exactly(b"m", Some(&[b'm'; 700]));
+            }
+            Some(())
+        },
+        |w| {
+            w.maybe(b"m", Some(&[b'm'; 700]));
+        },
+    );
+    assert!(waits >= 2, "a manifest write and a flush, not {waits}");
 }
 
 /// Three overlapping rounds of values that compress to about half, over
