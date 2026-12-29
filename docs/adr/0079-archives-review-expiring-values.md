@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: `archive_commit` refuses (`WouldResurrect`) exactly the tables whose removal could turn a missing key into an older value at some `now`: a value with an expiry over an older one that outlives it counts, like a tombstone (#139). A plain overwrite still archives and is documented; signature and format unchanged
+
 ## Context
 
 `archive_commit` refuses (`WouldResurrect`) a table whose removal would

@@ -11,6 +11,8 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
 
 - **A quiet node's table no longer stops every tombstone from
@@ -25,17 +27,6 @@ misread (SPEC §4.5).
   it leaves idle, and keeps only the tombstones that hide something.
   Reads and the format are unchanged; single-node stores do no extra
   I/O. A `Compaction` grows by 48 bytes on the ESP32-S3 profile.
-
-- **Archiving a table that holds an expired value no longer brings an
-  older value back** (issue #139). `archive_commit` reviewed only
-  tombstones, so a table whose value had expired archived with
-  `Ok(true)` and the key read as the older version in another table. It
-  now refuses (`WouldResurrect`) a table holding a value with an expiry
-  over an older value that outlives it, in the live view or any held
-  snapshot; values written once and renewed TTLs still archive. The
-  docs now also say that archiving a table that only overwrote a key
-  makes the older version readable again (ADR-0079,
-  `tests/archive_expired.rs`). Format unchanged.
 
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed
