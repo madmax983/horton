@@ -11,6 +11,8 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
 
 - **A quiet node's table no longer stops every tombstone from
