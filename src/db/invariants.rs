@@ -115,6 +115,20 @@ impl<
             }
             inputs |= job.inputs;
         }
+        // A job's merge may look in its foreign tables at any time: each
+        // must stay where it is until the job ends (ADR-0070).
+        for (i, job) in self.jobs.iter().enumerate().filter(|(_, j)| j.active) {
+            let others = self.jobs.iter().enumerate().filter(|&(o, _)| o != i);
+            let taken = others
+                .filter(|(_, o)| o.active)
+                .fold(0, |t, (_, o)| t | o.inputs);
+            if job.foreign & taken != 0 {
+                return Err("a compaction job may retire a table another one looks in");
+            }
+            if job.foreign & !seen != 0 {
+                return Err("a compaction job looks in a table that is gone");
+            }
+        }
         if self.slots.reserved_slots() != reserved {
             return Err("more slots reserved than the compaction jobs hold");
         }
