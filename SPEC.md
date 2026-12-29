@@ -441,7 +441,9 @@ an open request has work.
   `succ(k)`. Range tombstones are clipped to each output's range, and to
   each input's live lower bound.
 - **Drops:** a bottommost point tombstone older than every snapshot, with
-  nothing older outside the job, drops its key. A range tombstone older
+  nothing older outside the job, drops its key. An older table of
+  another node counts only if it holds the key (for a range tombstone, a
+  key in its range): the merge looks it up (ADR-0070). A range tombstone older
   than every snapshot drops every older version it covers, at any level;
   at the bottom it drops itself once nothing it hides is left (ADR-0010,
   F16). Expired values (`Compaction::purge_before`) become tombstones at
