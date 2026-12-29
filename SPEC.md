@@ -192,6 +192,18 @@ included. A record never spans blocks; a group may.
   rewrite leaves behind read as older and are rejected. In-flight units
   survive a crash whole or not at all, in any combination; what one
   recovery decides, later ones keep.
+- When the live records outgrow the memtable (a build with a larger one
+  wrote them), open writes them all to one level-0 table instead, the
+  one a flush under that build would have written, and commits it as a
+  flush does: the table, `wal_head` past the log and `flushed_seq` in
+  one manifest commit, so a crash before it leaves the log as it was
+  (ADR-0085). It is an external sort: each pass replays the log and
+  keeps the next memtable's worth of records in table order. A pass must
+  find the records the first replay found, and is repeated up to
+  `RECOVERY_READS` times if not. With no room for the table, open
+  returns `NeedsCompaction` and writes no table; `compact_step` then
+  runs on the closed handle, counting every sequence number above
+  `flushed_seq` as live outside the job.
 - A commit that fails after a block of it reached the device, or whose
   block write failed (a write that reports an error may still reach the
   medium), is not applied, but its records may replay: its sequence
@@ -619,7 +631,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 |---|---|---|
 | `TableFull`, `ArenaFull` | memtable full | `flush()`, retry |
 | `WalFull` | WAL region exhausted | `flush()` (it wraps the WAL), retry |
-| `NeedsCompaction` | L0 full, or no slot until tables merge | `compact_step` until `Done`, retry |
+| `NeedsCompaction` | L0 full, or no slot until tables merge (also from `open()`, for a log larger than the memtable) | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot, and compaction cannot free one | delete (or set `purge_before`), `request_compaction(0)` and compact; archive; or grow the region up to `Db::MAX_USEFUL_DEVICE_BLOCKS`, past which more tables or larger blocks (ADR-0064) |
 | `SnapshotLimit` | 8 snapshots live | release one |
 | `TableTooLarge` | an entry, index, or rdel section does not fit | smaller entries, bigger blocks or slots |

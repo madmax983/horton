@@ -310,6 +310,9 @@ impl<
     /// to the device, and the next `compact_step` picks up where they
     /// stopped. A host runs them outside the lock that guards its `Db`.
     ///
+    /// It also runs on a handle whose [`open`](Db::open) returned
+    /// [`Error::NeedsCompaction`], to make the room `open` needs.
+    ///
     /// The scratch is reusable across jobs and droppable mid-job: output
     /// not yet committed is invisible, and its reserved slots are released
     /// when the next `compact_step` (with any scratch) abandons the stale
@@ -422,7 +425,9 @@ impl<
                  an L0 job reads every L0 table plus the level below"
             );
         }
-        self.ensure_open()?;
+        if !self.awaits_room {
+            self.ensure_open()?;
+        }
         // A manifest a failed commit may have left names slots this step
         // may write: settle it first (ADR-0058).
         self.settle_manifest().await?;
@@ -787,7 +792,13 @@ impl<
         // The memtable: same-node folds into `same_min`; a foreign one is
         // newer than any table, so no tombstone hides anything in it.
         if self.cfg.node_id == c.job_node {
-            same_min = self.table.min_seq();
+            same_min = if self.awaits_room {
+                // The memtable does not hold the log yet: every record in
+                // it is above the flush floor.
+                self.manifest.flushed_seq().saturating_add(1)
+            } else {
+                self.table.min_seq()
+            };
         }
         for t in self.manifest.tables() {
             let in_job = c.inputs[..c.n_src].iter().any(|i| i.tref.id == t.id)
