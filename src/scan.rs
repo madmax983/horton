@@ -15,6 +15,9 @@
 //! Key/value bytes go into caller buffers. [`Error::BufferTooSmall`] is
 //! reported *before* any cursor advances, so retrying with a larger buffer
 //! yields the same entry — never silent truncation, never a skipped entry.
+//!
+//! `Ok(None)` means the range is exhausted, and only that. Stepping a scan
+//! that no seek has positioned is [`Error::NotPositioned`] (ADR-0074).
 
 use crate::cache::CachePort;
 use crate::compress::Inflate;
@@ -116,6 +119,16 @@ impl<
             Ok(())
         } else {
             Err(Error::NotOpen)
+        }
+    }
+
+    /// What a step of a scan no seek has positioned reports (ADR-0074).
+    #[cold]
+    const fn unpositioned(&self) -> Error<D::Error> {
+        if self.open {
+            Error::NotPositioned
+        } else {
+            Error::NotOpen
         }
     }
 
@@ -236,6 +249,7 @@ struct ScanKeys<
     const TABLES: usize,
 > {
     end: [u8; KEY_MAX],
+    leave: [u8; KEY_MAX],
     mem_key: [u8; KEY_MAX],
     mem_val: [u8; VAL_MAX],
     cursors: [[ScanCursor<KEY_MAX>; TABLES]; LEVELS],
@@ -247,6 +261,7 @@ impl<const KEY_MAX: usize, const VAL_MAX: usize, const LEVELS: usize, const TABL
     const fn new() -> Self {
         Self {
             end: [0u8; KEY_MAX],
+            leave: [0u8; KEY_MAX],
             mem_key: [0u8; KEY_MAX],
             mem_val: [0u8; VAL_MAX],
             cursors: [[ScanCursor::empty(); TABLES]; LEVELS],
@@ -259,8 +274,8 @@ impl<const KEY_MAX: usize, const VAL_MAX: usize, const LEVELS: usize, const TABL
 ///
 /// A caller that scans often, over a source that changes each time,
 /// builds and zeroes them once instead of for every scan: a block
-/// buffer and a read scratch of `BLOCK` bytes each, two key buffers, a
-/// value buffer and the cursors (43,872 bytes at the host store's shape
+/// buffer and a read scratch of `BLOCK` bytes each, three key buffers, a
+/// value buffer and the cursors (44,008 bytes at the host store's shape
 /// of 16 KiB blocks, 128-byte keys and 4 KiB values).
 ///
 /// A scan reads nothing of a state before it has written it. What
@@ -322,6 +337,7 @@ struct RevScanKeys<
 > {
     ceil: [u8; KEY_MAX],
     lower: [u8; KEY_MAX],
+    leave: [u8; KEY_MAX],
     mem_key: [u8; KEY_MAX],
     mem_val: [u8; VAL_MAX],
     cursors: [[RevCursor<KEY_MAX>; TABLES]; LEVELS],
@@ -334,6 +350,7 @@ impl<const KEY_MAX: usize, const VAL_MAX: usize, const LEVELS: usize, const TABL
         Self {
             ceil: [0u8; KEY_MAX],
             lower: [0u8; KEY_MAX],
+            leave: [0u8; KEY_MAX],
             mem_key: [0u8; KEY_MAX],
             mem_val: [0u8; VAL_MAX],
             cursors: [[RevCursor::empty(); TABLES]; LEVELS],
@@ -2631,6 +2648,7 @@ impl<const KEY_MAX: usize> ScanCursor<KEY_MAX> {
 ///
 /// All memory is caller-owned: one `[u8; BLOCK]` buffer plus one small
 /// cursor per table. No allocation, no hidden buffering.
+#[allow(clippy::struct_excessive_bools)] // independent flags, not one state
 pub struct Scan<
     'd,
     D: BlockDevice,
@@ -2663,6 +2681,10 @@ pub struct Scan<
     mem_seq: u64,
     mem_tombstone: bool,
     mem_live: bool,
+    /// The last seek ran to its end. False before the first one, and
+    /// from the start of each until it has succeeded, so one that fails
+    /// or is dropped leaves it false (ADR-0074).
+    positioned: bool,
     /// Absolute expiry tick of the memtable head; 0 = no expiry.
     mem_expire_at: u64,
     /// The end bound's bytes, the memtable head's key and value, and one
@@ -2678,6 +2700,11 @@ pub struct Scan<
     cursor_counts: [usize; LEVELS],
     /// Where each level's cursors start in the flattened pool.
     level_base: [usize; LEVELS],
+    /// Length of the key in `k.leave` while the heads still have to move
+    /// off it; `None` once every head has. The key was yielded or found
+    /// hidden, so a move cut short (a failed read, a dropped future) is
+    /// finished before any head is looked at again (issue #151).
+    leaving: Option<usize>,
 }
 
 impl<
@@ -2695,7 +2722,8 @@ impl<
 > Scan<'d, D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>
 {
     /// Creates an unpositioned scan over `db`. Call [`seek`](Scan::seek)
-    /// before [`next`](Scan::next).
+    /// before [`next`](Scan::next), which is
+    /// [`Error::NotPositioned`] until then.
     #[must_use]
     pub const fn new(
         db: &'d Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>,
@@ -2727,10 +2755,12 @@ impl<
             mem_seq: 0,
             mem_tombstone: false,
             mem_live: false,
+            positioned: false,
             mem_expire_at: 0,
             k,
             cursor_counts: [0; LEVELS],
             level_base: [0; LEVELS],
+            leaving: None,
         }
     }
 
@@ -2839,8 +2869,13 @@ impl<
     /// error in such a table is reported by the `next` that gets there,
     /// before that `next` yields anything.
     ///
+    /// A seek that fails, or whose future is dropped before it finishes,
+    /// leaves the scan unpositioned, wherever it was before: `next` is
+    /// [`Error::NotPositioned`] until a seek succeeds.
+    ///
     /// # Errors
     ///
+    /// [`Error::NotOpen`] over a `Db` that is not open,
     /// [`Error::KeyTooLarge`] when a bound exceeds `KEY_MAX`,
     /// [`Error::EmptyKey`] for an empty `end` bound,
     /// [`Error::CorruptBlock`] on a torn index or data block,
@@ -2869,6 +2904,7 @@ impl<
         max_seq: u64,
         now: u64,
     ) -> Result<(), Error<D::Error>> {
+        self.positioned = false;
         self.src.ensure_open()?;
         if start.len() > KEY_MAX {
             return Err(Error::KeyTooLarge {
@@ -2896,6 +2932,7 @@ impl<
         }
         self.max_seq = max_seq;
         self.now = now;
+        self.leaving = None;
         self.blocks.forget();
 
         // Copy the shared ref: everything derived from it lives
@@ -2938,6 +2975,7 @@ impl<
             }
             base += self.cursor_counts[li];
         }
+        self.positioned = true;
         Ok(())
     }
 
@@ -2980,8 +3018,15 @@ impl<
     /// [`Error::BufferTooSmall`] fires *before* any cursor advances, so a
     /// retry with a larger buffer yields the same entry.
     ///
+    /// After [`Error::Device`] or [`Error::CorruptBlock`], and after a
+    /// future of this call was dropped, calling again goes on where the
+    /// scan was: no entry is lost, repeated or given an older version.
+    ///
     /// # Errors
     ///
+    /// [`Error::NotPositioned`] when no [`seek`](Scan::seek) has
+    /// succeeded, or the last one did not ([`Error::NotOpen`] if the
+    /// `Db` is not open),
     /// [`Error::BufferTooSmall`] with the required length, [`Error::CorruptBlock`]
     /// on a torn data block (or a torn index block of a table the scan
     /// reaches for the first time),
@@ -2992,8 +3037,18 @@ impl<
         key_buf: &mut [u8],
         val_buf: &mut [u8],
     ) -> Result<Option<(usize, usize)>, Error<D::Error>> {
+        if !self.positioned {
+            return Err(self.src.unpositioned());
+        }
         let total = self.total_cursors();
         loop {
+            // Off the key the last turn, or the last call, was done with.
+            // Done here, not before that call returned its entry, so that
+            // no read can fail between the two.
+            if self.leaving.is_some() {
+                self.advance_past_key(total).await?;
+                self.leaving = None;
+            }
             // Pass 1: the source of the minimum live head key, or None
             // when every source is exhausted. Source 0 is the memtable;
             // sources 1..=total are table cursors in level-major order.
@@ -3044,29 +3099,25 @@ impl<
                     winner_expire_at = exp;
                 }
             }
-            let (winner_table, winner_bid, winner_off, winner_end) = if winner_src == 0 {
-                (0u32, 0u64, 0usize, 0usize)
-            } else {
-                let (wli, wti) = self.cursor_pos(winner_src);
-                let c = &self.k.cursors.as_flattened()[self.level_base[wli] + wti];
-                (c.table_id, c.block_id, c.off, c.end)
-            };
-            // The winner key is materialized into a local buffer first, so a
+            // The winner's slot in the cursor pool, if it is a cursor.
+            let cursor = (winner_src != 0).then(|| {
+                let (li, ti) = self.cursor_pos(winner_src);
+                self.level_base[li] + ti
+            });
+            let (winner_table, winner_bid, winner_off, winner_end) =
+                cursor.map_or((0u32, 0u64, 0usize, 0usize), |at| {
+                    let c = &self.k.cursors.as_flattened()[at];
+                    (c.table_id, c.block_id, c.off, c.end)
+                });
+            // The winner key is copied into the scan's own buffer first, so a
             // hidden winner (tombstone, range-covered, or expired) never
             // touches the caller's buffers: a hidden key must not fail
             // the scan with `BufferTooSmall`, and its bytes are still
             // needed to advance past it below.
-            let mut wkey = [0u8; KEY_MAX];
-            {
-                let wk: &[u8] = if winner_src == 0 {
-                    &self.k.mem_key[..winner_key_len]
-                } else {
-                    let (wli, wti) = self.cursor_pos(winner_src);
-                    &self.k.cursors.as_flattened()[self.level_base[wli] + wti].key[..winner_key_len]
-                };
-                wkey[..winner_key_len].copy_from_slice(wk);
-            }
-            let wkey = &wkey[..winner_key_len];
+            let k = &mut *self.k;
+            let wk = cursor.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
+            k.leave[..winner_key_len].copy_from_slice(&wk[..winner_key_len]);
+            let wkey = &self.k.leave[..winner_key_len];
             // Range tombstones and TTL expiry shadow the point winner: a
             // covering range tombstone newer than the winning version, or a
             // winning value with `expire_at <= now`, hides the key. An
@@ -3084,7 +3135,7 @@ impl<
             if winner_ver.seq == 0 || winner_tombstone || covered || expired {
                 // Hidden: advance past the key without yielding it and
                 // without demanding caller buffer space for it.
-                self.advance_past_key(wkey, total).await?;
+                self.leaving = Some(winner_key_len);
                 continue;
             }
             // Buffer checks and the key copy happen *before* any cursor
@@ -3117,28 +3168,22 @@ impl<
                 };
                 debug_assert_eq!(copied, winner_val_len);
             }
-            // Advance every head sitting on the minimum key — the winner
-            // included. Compare against the copy in `key_buf`: the heads
-            // move as cursors advance. A source may hold several versions
-            // of the yielded key (newest first); each advance parks at the
-            // next visible version, so loop until the head leaves the key —
-            // otherwise an older version would be yielded as a duplicate.
-            self.advance_past_key(&key_buf[..winner_key_len], total)
-                .await?;
+            // The entry is out: nothing below can fail. The next call
+            // moves every head off the key.
+            self.leaving = Some(winner_key_len);
             return Ok(Some((winner_key_len, winner_val_len)));
         }
     }
 
-    /// Advances every head currently sitting on `minkey` — the memtable
-    /// position and each live table cursor — so the next `next()` call sees
-    /// a fresh minimum key. A cursor holding several versions of the key
-    /// re-parks at the next visible version until its head leaves the key.
-    async fn advance_past_key(
-        &mut self,
-        minkey: &[u8],
-        total: usize,
-    ) -> Result<(), Error<D::Error>> {
-        while self.mem_live && &self.k.mem_key[..self.mem_key_len] == minkey {
+    /// Advances every head sitting on the key in `k.leave` (`leaving` long)
+    /// — the memtable position and each live table cursor — so the merge
+    /// sees a fresh minimum key. Cut short, it is run again: heads already
+    /// off the key stay where they are. A cursor holding several versions
+    /// of the key re-parks at the next visible version until its head
+    /// leaves the key.
+    async fn advance_past_key(&mut self, total: usize) -> Result<(), Error<D::Error>> {
+        let len = self.leaving.unwrap_or(0);
+        while self.mem_live && self.k.mem_key[..self.mem_key_len] == self.k.leave[..len] {
             self.mem_idx += 1;
             self.advance_mem();
         }
@@ -3146,7 +3191,7 @@ impl<
             let (li, ti) = self.cursor_pos(src);
             loop {
                 let c = &self.k.cursors.as_flattened()[self.level_base[li] + ti];
-                if !c.live || &c.key[..c.key_len] != minkey {
+                if !c.live || c.key[..c.key_len] != self.k.leave[..len] {
                     break;
                 }
                 self.park_cursor(li, ti, None).await?;
@@ -3648,6 +3693,7 @@ type RevHeadAt<const KEY_MAX: usize> = (
 /// skipped silently. Snapshot semantics mirror the forward scan: entries
 /// with `seq > max_seq` are invisible. `BufferTooSmall` fires before any
 /// cursor advances, so a retry yields the same entry.
+#[allow(clippy::struct_excessive_bools)] // independent flags, not one state
 pub struct RevScan<
     'd,
     D: BlockDevice,
@@ -3687,6 +3733,10 @@ pub struct RevScan<
     mem_seq: u64,
     mem_tombstone: bool,
     mem_live: bool,
+    /// The last seek ran to its end. False before the first one, and
+    /// from the start of each until it has succeeded, so one that fails
+    /// or is dropped leaves it false (ADR-0074).
+    positioned: bool,
     /// Absolute expiry tick of the memtable head; 0 = no expiry.
     mem_expire_at: u64,
     /// The key buffers (`ceil`, `lower`, the memtable head's key and
@@ -3698,6 +3748,11 @@ pub struct RevScan<
     cursor_counts: [usize; LEVELS],
     /// Where each level's cursors start in the flattened pool.
     level_base: [usize; LEVELS],
+    /// Length of the key in `k.leave` while the heads still have to move
+    /// off it; `None` once every head has. The key was yielded or found
+    /// hidden, so a move cut short (a failed read, a dropped future) is
+    /// finished before any head is looked at again (issue #151).
+    leaving: Option<usize>,
 }
 
 impl<
@@ -3736,7 +3791,8 @@ impl<
     }
 
     /// Creates an unpositioned reverse scan over `db`. Call
-    /// [`seek_prev`](RevScan::seek_prev) before [`prev`](RevScan::prev).
+    /// [`seek_prev`](RevScan::seek_prev) before [`prev`](RevScan::prev),
+    /// which is [`Error::NotPositioned`] until then.
     #[must_use]
     pub const fn new(
         db: &'d Db<D, BLOCK, KEY_MAX, VAL_MAX, CAP, ARENA, LEVELS, TABLES, BLOOM_BYTES, CACHE>,
@@ -3773,10 +3829,12 @@ impl<
             mem_seq: 0,
             mem_tombstone: false,
             mem_live: false,
+            positioned: false,
             mem_expire_at: 0,
             k,
             cursor_counts: [0; LEVELS],
             level_base: [0; LEVELS],
+            leaving: None,
         }
     }
 
@@ -3820,10 +3878,14 @@ impl<
     ///
     /// An empty `from` starts at the last key. A `from` below every key
     /// yields nothing. Re-seeking a scan is allowed and repositions every
-    /// cursor from scratch.
+    /// cursor from scratch. A seek that fails, or whose future is dropped
+    /// before it finishes, leaves the scan unpositioned:
+    /// [`prev`](RevScan::prev) is [`Error::NotPositioned`] until one
+    /// succeeds.
     ///
     /// # Errors
     ///
+    /// [`Error::NotOpen`] over a `Db` that is not open,
     /// [`Error::KeyTooLarge`] when a bound exceeds `KEY_MAX`,
     /// [`Error::CorruptBlock`] on a torn index or data block,
     /// [`Error::CorruptManifest`] on a malformed table range, or
@@ -3852,6 +3914,7 @@ impl<
         max_seq: u64,
         now: u64,
     ) -> Result<(), Error<D::Error>> {
+        self.positioned = false;
         self.src.ensure_open()?;
         if from.len() > KEY_MAX {
             return Err(Error::KeyTooLarge {
@@ -3883,6 +3946,7 @@ impl<
         }
         self.max_seq = max_seq;
         self.now = now;
+        self.leaving = None;
         // A seek starts with no decoded block, as a forward one does.
         self.blocks.forget();
         let db = self.src;
@@ -3929,6 +3993,7 @@ impl<
             }
             base += self.cursor_counts[li];
         }
+        self.positioned = true;
         Ok(())
     }
 
@@ -3940,8 +4005,15 @@ impl<
     /// [`Error::BufferTooSmall`] fires *before* any cursor advances, so a
     /// retry with a larger buffer yields the same entry.
     ///
+    /// After [`Error::Device`] or [`Error::CorruptBlock`], and after a
+    /// future of this call was dropped, calling again goes on where the
+    /// scan was: no entry is lost, repeated or given an older version.
+    ///
     /// # Errors
     ///
+    /// [`Error::NotPositioned`] when no
+    /// [`seek_prev`](RevScan::seek_prev) has succeeded, or the last one
+    /// did not ([`Error::NotOpen`] if the `Db` is not open),
     /// [`Error::BufferTooSmall`] with the required length,
     /// [`Error::CorruptBlock`] on a torn data block, or [`Error::Device`]
     /// on I/O failure.
@@ -3950,8 +4022,18 @@ impl<
         key_buf: &mut [u8],
         val_buf: &mut [u8],
     ) -> Result<Option<(usize, usize)>, Error<D::Error>> {
+        if !self.positioned {
+            return Err(self.src.unpositioned());
+        }
         let total = self.total_cursors();
         loop {
+            // Off the key the last turn, or the last call, was done with.
+            // Done here, not before that call returned its entry, so that
+            // no read can fail between the two.
+            if self.leaving.is_some() {
+                self.advance_past_key_rev(total).await?;
+                self.leaving = None;
+            }
             // Pass 1: the source of the maximum live head key, or None
             // when every source is exhausted. Source 0 is the memtable;
             // sources 1..=total are table cursors in level-major order.
@@ -3995,29 +4077,25 @@ impl<
                     winner_expire_at = exp;
                 }
             }
-            let (winner_table, winner_bid, winner_off, winner_end) = if winner_src == 0 {
-                (0u32, 0u64, 0usize, 0usize)
-            } else {
-                let (wli, wti) = self.cursor_pos(winner_src);
-                let c = &self.k.cursors.as_flattened()[self.level_base[wli] + wti];
-                (c.table_id, c.block_id, c.off, c.end)
-            };
-            // The winner key is materialized into a local buffer first, so a
+            // The winner's slot in the cursor pool, if it is a cursor.
+            let cursor = (winner_src != 0).then(|| {
+                let (li, ti) = self.cursor_pos(winner_src);
+                self.level_base[li] + ti
+            });
+            let (winner_table, winner_bid, winner_off, winner_end) =
+                cursor.map_or((0u32, 0u64, 0usize, 0usize), |at| {
+                    let c = &self.k.cursors.as_flattened()[at];
+                    (c.table_id, c.block_id, c.off, c.end)
+                });
+            // The winner key is copied into the scan's own buffer first, so a
             // hidden winner (tombstone, range-covered, or expired) never
             // touches the caller's buffers: a hidden key must not fail
             // the scan with `BufferTooSmall`, and its bytes are still
             // needed to advance past it below.
-            let mut wkey = [0u8; KEY_MAX];
-            {
-                let wk: &[u8] = if winner_src == 0 {
-                    &self.k.mem_key[..winner_key_len]
-                } else {
-                    let (wli, wti) = self.cursor_pos(winner_src);
-                    &self.k.cursors.as_flattened()[self.level_base[wli] + wti].key[..winner_key_len]
-                };
-                wkey[..winner_key_len].copy_from_slice(wk);
-            }
-            let wkey = &wkey[..winner_key_len];
+            let k = &mut *self.k;
+            let wk = cursor.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
+            k.leave[..winner_key_len].copy_from_slice(&wk[..winner_key_len]);
+            let wkey = &self.k.leave[..winner_key_len];
             // Range tombstones and TTL expiry shadow the point winner: a
             // covering range tombstone newer than the winning version, or a
             // winning value with `expire_at <= now`, hides the key. An
@@ -4035,7 +4113,7 @@ impl<
             if winner_ver.seq == 0 || winner_tombstone || covered || expired {
                 // Hidden: advance past the key without yielding it and
                 // without demanding caller buffer space for it.
-                self.advance_past_key_rev(wkey, total).await?;
+                self.leaving = Some(winner_key_len);
                 continue;
             }
             // Buffer checks and the key copy happen *before* any cursor
@@ -4068,15 +4146,9 @@ impl<
                 };
                 debug_assert_eq!(copied, winner_val_len);
             }
-            // Advance every head sitting on the maximum key — the winner
-            // included. Compare against the copy in `key_buf`: the heads
-            // move as cursors advance. A source may hold several versions
-            // of the yielded key (newest first); each advance parks
-            // strictly below the key, so loop until the head leaves the
-            // key — otherwise an older version would be yielded as a
-            // duplicate.
-            self.advance_past_key_rev(&key_buf[..winner_key_len], total)
-                .await?;
+            // The entry is out: nothing below can fail. The next call
+            // moves every head off the key.
+            self.leaving = Some(winner_key_len);
             return Ok(Some((winner_key_len, winner_val_len)));
         }
     }
@@ -4102,17 +4174,15 @@ impl<
         best
     }
 
-    /// Advances every head currently sitting on `maxkey` — the memtable
-    /// position and each live table cursor — so the next `prev()` call
-    /// sees a fresh maximum key. A table cursor holding several versions
+    /// Advances every head sitting on the key in `k.leave` (`leaving` long)
+    /// — the memtable position and each live table cursor — so the merge
+    /// sees a fresh maximum key. Cut short, it is run again: heads already
+    /// off the key stay where they are. A table cursor holding several versions
     /// of the key re-parks strictly below the key until its head leaves
     /// it.
-    async fn advance_past_key_rev(
-        &mut self,
-        maxkey: &[u8],
-        total: usize,
-    ) -> Result<(), Error<D::Error>> {
-        while self.mem_live && &self.k.mem_key[..self.mem_key_len] == maxkey {
+    async fn advance_past_key_rev(&mut self, total: usize) -> Result<(), Error<D::Error>> {
+        let len = self.leaving.unwrap_or(0);
+        while self.mem_live && self.k.mem_key[..self.mem_key_len] == self.k.leave[..len] {
             if self.mem_idx == 0 {
                 self.mem_live = false;
                 break;
@@ -4122,15 +4192,14 @@ impl<
         }
         // Copy the bound: the re-park borrows it while `self` is mutably
         // borrowed for the park.
-        let mut bk = [0u8; KEY_MAX];
-        bk[..maxkey.len()].copy_from_slice(maxkey);
-        let bound = &bk[..maxkey.len()];
+        let bk = self.k.leave;
+        let bound = &bk[..len];
         for src in 1..=total {
             let (li, ti) = self.cursor_pos(src);
             loop {
                 let tied = {
                     let c = &self.k.cursors.as_flattened()[self.level_base[li] + ti];
-                    c.live && &c.key[..c.key_len] == maxkey
+                    c.live && &c.key[..c.key_len] == bound
                 };
                 if !tied {
                     break;

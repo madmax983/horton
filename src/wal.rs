@@ -153,20 +153,39 @@ fn encode_record(
 }
 
 /// A successfully decoded record, borrowing the input block.
-struct Decoded<'a> {
-    seq: u64,
-    op: Op,
+pub(crate) struct Decoded<'a> {
+    pub(crate) seq: u64,
+    pub(crate) op: Op,
     /// More records of this record's atomic group follow ([`MORE`]).
     more: bool,
     /// The group continues in the next block ([`SPAN`]).
     span: bool,
     /// The record continues a group from the previous block ([`CONT`]).
     cont: bool,
-    key: &'a [u8],
-    val: &'a [u8],
+    pub(crate) key: &'a [u8],
+    pub(crate) val: &'a [u8],
     /// For [`Op::PutTtl`]: the absolute expiry tick; 0 otherwise.
-    expire_at: u64,
+    pub(crate) expire_at: u64,
     total_len: usize,
+}
+
+/// Takes the live records of the log, oldest first, as recovery finds
+/// them ([`WalWriter::replay`]).
+pub(crate) trait Replay {
+    /// Takes one record. An error ends the replay.
+    fn record<E>(&mut self, rec: &Decoded<'_>) -> Result<(), Error<E>>;
+}
+
+impl<const CAP: usize, const ARENA: usize, const KEY_MAX: usize, const VAL_MAX: usize> Replay
+    for MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>
+{
+    fn record<E>(&mut self, rec: &Decoded<'_>) -> Result<(), Error<E>> {
+        match rec.op {
+            Op::RangeDelete => self.insert_range_del(rec.key, rec.val, rec.seq),
+            Op::PutTtl => self.insert_ttl(rec.key, rec.val, rec.seq, rec.expire_at),
+            _ => self.insert(rec.key, rec.val, rec.seq, rec.op == Op::Delete),
+        }
+    }
 }
 
 /// What [`scan_record`] found at the current offset.
@@ -1015,12 +1034,15 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
     ///
     /// # Errors
     ///
-    /// [`Error::CorruptWal`] if a structurally valid record does not fit the
-    /// table. Through [`crate::Db`] that would take a WAL holding more than
-    /// one memtable's worth of records past `wal_head`: every write checks
-    /// capacity counting the records a failed commit may have left there
-    /// (ADR-0028), so it does not happen short of corruption. Or
-    /// [`Error::Device`] on I/O failure.
+    /// [`Error::TableFull`] / [`Error::ArenaFull`] if the log holds more
+    /// than the table does. One [`crate::Db`] never writes such a log
+    /// (every write checks capacity, counting the records a failed commit
+    /// may have left there, ADR-0028), but one built with a larger
+    /// memtable does, and [`Db::open`](crate::Db::open) handles it
+    /// (ADR-0085). [`Error::KeyTooLarge`] / [`Error::ValueTooLarge`] if a
+    /// record exceeds the table's `KEY_MAX` / `VAL_MAX`,
+    /// [`Error::CorruptWal`] if a structurally valid record is not one any
+    /// table takes, or [`Error::Device`] on I/O failure.
     pub async fn recover_from<
         const CAP: usize,
         const ARENA: usize,
@@ -1029,6 +1051,18 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
     >(
         &mut self,
         table: &mut MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>,
+        from: u64,
+        seq_floor: u64,
+    ) -> Result<RecoverState, Error<D::Error>> {
+        self.replay(table, from, seq_floor).await
+    }
+
+    /// [`recover_from`](WalWriter::recover_from), giving the records to
+    /// any [`Replay`]. Reads only: a second replay of the same log gives
+    /// the same records.
+    pub(crate) async fn replay<S: Replay>(
+        &mut self,
+        sink: &mut S,
         from: u64,
         seq_floor: u64,
     ) -> Result<RecoverState, Error<D::Error>> {
@@ -1082,7 +1116,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
                 match seen.closes_span {
                     Some(end) => {
                         // The group is whole: replay it from where it began.
-                        self.replay_span(table, open, id, end, seq_floor, &mut state)
+                        self.replay_span(sink, open, id, end, seq_floor, &mut state)
                             .await?;
                         span = None;
                         state.blocks_used = cursor + 1;
@@ -1117,7 +1151,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             }
             // Replay the complete groups after whatever the span took.
             let replayed = self.replay_range(
-                table,
+                sink,
                 id,
                 seen.closes_span.unwrap_or(0),
                 seen.complete,
@@ -1199,14 +1233,9 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
     /// offset `from` up to `to`: complete groups, as [`scan_block`] found
     /// them. Records at or below `seq_floor` are stale and skipped.
     /// Returns whether any record was replayed.
-    fn replay_range<
-        const CAP: usize,
-        const ARENA: usize,
-        const KEY_MAX: usize,
-        const VAL_MAX: usize,
-    >(
+    fn replay_range<S: Replay>(
         &self,
-        table: &mut MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>,
+        sink: &mut S,
         id: u64,
         from: usize,
         to: usize,
@@ -1219,7 +1248,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
             let Scan::Record(rec) = scan_record(&self.stage[at..]) else {
                 return Err(Error::CorruptWal { offset: id });
             };
-            live |= replay_record(table, &rec, id, seq_floor, state)?;
+            live |= replay_record(sink, &rec, id, seq_floor, state)?;
             at += rec.total_len;
         }
         Ok(live)
@@ -1230,14 +1259,9 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
     /// each of its blocks from where it began, so no record of it is held
     /// in RAM before the group is known to be whole. Leaves block `close`
     /// in the stage.
-    async fn replay_span<
-        const CAP: usize,
-        const ARENA: usize,
-        const KEY_MAX: usize,
-        const VAL_MAX: usize,
-    >(
+    async fn replay_span<S: Replay>(
         &mut self,
-        table: &mut MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>,
+        sink: &mut S,
         open: OpenSpan,
         close: u64,
         end: usize,
@@ -1263,7 +1287,7 @@ impl<D: BlockDevice, const BLOCK: usize> WalWriter<D, BLOCK> {
                 }
             }
             let to = to.ok_or(Error::CorruptWal { offset: id })?;
-            self.replay_range(table, id, from, to, seq_floor, state)?;
+            self.replay_range(sink, id, from, to, seq_floor, state)?;
             if id == close {
                 return Ok(());
             }
@@ -1417,16 +1441,10 @@ fn span_end(block: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Applies one recovered record to `table` unless it is stale (at or
+/// Gives one recovered record to `sink` unless it is stale (at or
 /// below `seq_floor`), and counts it. Returns whether it was applied.
-fn replay_record<
-    const CAP: usize,
-    const ARENA: usize,
-    const KEY_MAX: usize,
-    const VAL_MAX: usize,
-    E,
->(
-    table: &mut MemTable<CAP, ARENA, KEY_MAX, VAL_MAX>,
+fn replay_record<S: Replay, E>(
+    sink: &mut S,
     rec: &Decoded<'_>,
     id: u64,
     seq_floor: u64,
@@ -1440,12 +1458,15 @@ fn replay_record<
     if rec.seq <= seq_floor {
         return Ok(false);
     }
-    let applied = match rec.op {
-        Op::RangeDelete => table.insert_range_del::<E>(rec.key, rec.val, rec.seq),
-        Op::PutTtl => table.insert_ttl::<E>(rec.key, rec.val, rec.seq, rec.expire_at),
-        _ => table.insert::<E>(rec.key, rec.val, rec.seq, rec.op == Op::Delete),
-    };
-    applied.map_err(|_| Error::CorruptWal { offset: id })?;
+    sink.record::<E>(rec).map_err(|e| match e {
+        // The record is intact: the table is too small for the log, or
+        // built for shorter keys or values than the log's writer.
+        Error::TableFull
+        | Error::ArenaFull
+        | Error::KeyTooLarge { .. }
+        | Error::ValueTooLarge { .. } => e,
+        _ => Error::CorruptWal { offset: id },
+    })?;
     state.records += 1;
     Ok(true)
 }

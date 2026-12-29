@@ -40,7 +40,7 @@ future, and the executor stores the future: in a static task arena
 | Future | Bytes | Notes |
 |---|---|---|
 | `flush()` | 7,416 | table writer (its data block) and the compressor's hash table; the index builds in the `Db`'s block scratch (ADR-0054), the stream stages in its decompression buffer (ADR-0050) |
-| `open()` | 3,120 | WAL recovery; the manifest is recovered through the `Db`'s block scratch (ADR-0054) |
+| `open()` | 3,272 | WAL recovery; the manifest is recovered through the `Db`'s block scratch (ADR-0054), and a log larger than the memtable is written to a table through both read scratches (ADR-0085) |
 | `archive_commit()` | 6,104 | the resurrection review's entry stream over the candidate: one cursor, reading through the `Db`'s block scratch (ADR-0050) |
 | `compact_step()` | 3,072 | merge state lives in the caller's `Compaction` |
 | `get()` | 1,432 | blocks are read through the `Db`'s shared buffers; a table's reader is built from its manifest record, with no footer read to hold state for (ADR-0021) |

@@ -38,6 +38,15 @@ shape!(big_blocks_three_tables, 1024, 16, 64, 4, 3);
 shape!(big_vals, 512, 16, 96, 4, 4);
 shape!(small_vals, 512, 16, 32, 4, 4);
 
+/// `base` after a firmware update that shrank the memtable.
+mod small_table {
+    horton::db_types! {
+        block: 512, key_max: 16, val_max: 64, memtable_entries: 2,
+        levels: 4, tables_per_level: 4, bloom_bytes: 64;
+        pub type Db = Db; pub type Scan = Scan; pub type Compaction = Compaction;
+    }
+}
+
 const fn cfg() -> Config {
     Config::whole_device(N)
 }
@@ -414,6 +423,33 @@ fn a_v022_image_opens_and_is_then_protected() {
         Err(Error::LayoutChanged)
     );
     assert_eq!(open_as!(base, dev, cfg()).0, Ok(3));
+}
+
+/// A never-flushed v0.22 log that outgrows a smaller memtable goes into a
+/// table (ADR-0085), and that commit already records the layout: `open()`
+/// does not follow it with a second one.
+#[test]
+fn a_log_flushed_by_the_first_open_records_the_layout_once() {
+    let mut dev = store(cfg(), 6, false);
+    dev.blocks_mut()[..manifest_blocks()].fill([0; 512]);
+    let mut db = Box::new(small_table::Db::new(dev, cfg()));
+    assert_eq!(block_on(db.open()).unwrap().l0_tables, 1);
+    let mut v = [0; 64];
+    for i in 0..6u32 {
+        assert_eq!(block_on(db.get(&key(i), &mut v)).unwrap(), Some(4));
+        assert_eq!(v[..4], i.to_le_bytes());
+    }
+    let dev = db.into_device();
+    let copies = dev.blocks()[..manifest_blocks()]
+        .iter()
+        .filter(|b| b[..8] == MANIFEST_MAGIC.to_le_bytes())
+        .count();
+    assert_eq!(copies, 1, "one commit, one copy");
+    assert_eq!(
+        open_as!(wide_keys, dev.clone(), cfg()).0,
+        Err(Error::LayoutChanged)
+    );
+    assert_eq!(open_as!(base, dev, cfg()).0, Ok(0));
 }
 
 /// `val_max` moves nothing. Raising it reads everything; lowered below a

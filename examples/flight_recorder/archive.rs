@@ -16,14 +16,13 @@ use std::task::{Context, Poll};
 use horton::{ArchivePlan, BlockDevice, Error, SealedTable};
 
 use crate::{
-    BLOCK, KEY_MAX, ObjectName, RecorderCompaction, RecorderDb, block_on, decode_archive_header,
-    encode_archive_header, tick_of,
+    BLOCK, KEY_MAX, ObjectName, RecorderCompaction, RecorderDb, Recording, block_on,
+    decode_archive_header, encode_archive_header, tick_of,
 };
 
-/// The object key a table is archived under. Table ids never repeat, so
-/// re-uploading after a crash overwrites the object with the same bytes.
-pub fn object_key(table_id: u32) -> String {
-    ObjectName::new(table_id).as_str().to_owned()
+/// The object key a table of `recording` is archived under.
+pub fn object_key(recording: Recording, table_id: u32) -> String {
+    ObjectName::new(recording, table_id).as_str().to_owned()
 }
 
 /// Decodes a header block, or says why it is not one.
@@ -31,30 +30,55 @@ pub fn parse_header(h: &[u8]) -> Result<SealedTable<KEY_MAX>, String> {
     decode_archive_header(h).map_err(String::from)
 }
 
-/// Streams one table to `store`: the header, then every block read
-/// straight off the device. Returns the bytes uploaded.
+/// Writes one table's archive object: the header, then every block read
+/// straight off the device.
+fn write_object<D: BlockDevice>(
+    db: &RecorderDb<D>,
+    plan: &ArchivePlan<KEY_MAX>,
+    w: &mut dyn Write,
+) -> io::Result<()>
+where
+    D::Error: core::fmt::Debug,
+{
+    w.write_all(&encode_archive_header(&plan.sealed()))?;
+    let first = plan.table.first_block;
+    let mut buf = [0u8; BLOCK];
+    for id in first..first + u64::from(plan.table.block_count) {
+        block_on(poll_fn(|cx| db.device().poll_read_block(cx, id, &mut buf)))
+            .map_err(|e| io::Error::other(format!("reading block {id}: {e:?}")))?;
+        w.write_all(&buf)?;
+    }
+    Ok(())
+}
+
+/// Streams one table to `store` as `name`. Returns the bytes uploaded.
 pub fn upload<D: BlockDevice>(
     db: &RecorderDb<D>,
     plan: &ArchivePlan<KEY_MAX>,
     store: &mut dyn crate::cloud::ObjectStore,
+    name: &str,
 ) -> io::Result<u64>
 where
     D::Error: core::fmt::Debug,
 {
-    let sealed = plan.sealed();
-    let first = plan.table.first_block;
-    let blocks = u64::from(plan.table.block_count);
-    store.put(&object_key(sealed.id), &mut |w: &mut dyn Write| {
-        w.write_all(&encode_archive_header(&sealed))?;
-        let mut buf = [0u8; BLOCK];
-        for id in first..first + blocks {
-            block_on(poll_fn(|cx| db.device().poll_read_block(cx, id, &mut buf)))
-                .map_err(|e| io::Error::other(format!("reading block {id}: {e:?}")))?;
-            w.write_all(&buf)?;
-        }
-        Ok(())
-    })?;
-    Ok((blocks + 1) * BLOCK as u64)
+    store.put(name, &mut |w: &mut dyn Write| write_object(db, plan, w))?;
+    Ok((u64::from(plan.table.block_count) + 1) * BLOCK as u64)
+}
+
+/// Whether the object stored as `name` is this table, byte for byte.
+pub fn holds<D: BlockDevice>(
+    db: &RecorderDb<D>,
+    plan: &ArchivePlan<KEY_MAX>,
+    store: &dyn crate::cloud::ObjectStore,
+    name: &str,
+) -> io::Result<bool>
+where
+    D::Error: core::fmt::Debug,
+{
+    let stored = store.get(name)?;
+    let mut table = Vec::with_capacity(stored.len());
+    write_object(db, plan, &mut table)?;
+    Ok(stored == table)
 }
 
 /// A table fetched back from the store, ready to ingest.

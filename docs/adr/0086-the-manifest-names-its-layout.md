@@ -2,6 +2,8 @@
 
 Status: Accepted (v0.23, 2026-12-28)
 
+Index: Every manifest copy carries a digest of the layout (`hrtman12`), the first `open()` of a blank device commits one, and a store written under another layout is refused with `LayoutChanged` instead of opening empty or reading as corrupt (issue #148); `hrtman11` images still open
+
 ## Context
 
 `block`, `key_max`, `levels`, `tables_per_level`, the manifest copies and

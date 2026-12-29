@@ -73,9 +73,12 @@ impl<
         self.unapplied = Unapplied::NONE;
     }
 
-    /// Writes out what is staged and flushes the device, which also makes
-    /// durable any blocks a failed commit left unflushed.
+    /// Flushes the device, which makes durable any blocks a failed commit
+    /// left unflushed. Every commit that returns leaves the stage empty, so
+    /// records in it are a dropped commit's: they are discarded, not
+    /// written (ADR-0088).
     pub(super) async fn sync_wal(&mut self) -> Result<(), Error<D::Error>> {
+        self.wal.truncate_stage(0);
         self.wal.commit().await?;
         self.unapplied.unsynced = false;
         Ok(())
@@ -109,7 +112,7 @@ impl<
     /// Builds the flushed table's [`TableRef`]. Key bounds and `max_seq`
     /// cover both sections: range tombstones participate in table pruning
     /// and winner selection.
-    fn flush_tref(
+    pub(super) fn flush_tref(
         node_id: u32,
         id: u32,
         base: u64,
@@ -269,22 +272,33 @@ impl<
                 (bloom.blocks, bloom.len, k)
             );
         }
-        // The manifest commit is the atomic visibility point. Stage the
-        // change as an edit, applied in memory only once the commit lands,
-        // so a returned I/O error leaves the in-memory state exactly as it
-        // was and the flush can simply be retried.
-        let mut edit = ManifestEdit::new();
-        let id = self.manifest.next_table_id();
-        edit.advance_next_table_id(id.checked_add(1).ok_or(Error::CounterExhausted)?);
         let tref = Self::flush_tref(
             self.cfg.node_id,
-            id,
+            self.manifest.next_table_id(),
             base,
             total,
             (bloom, k),
             &plan,
             &rdel_plan,
         )?;
+        let (edit, wrap) = self.flush_edit(tref)?;
+        self.commit_manifest(&edit).await?;
+        self.flush_landed(slot, wrap);
+        Ok(())
+    }
+
+    /// The manifest change that makes `tref`, a table of every unflushed
+    /// record, visible in level 0 and moves the WAL past those records;
+    /// and whether the WAL wraps with it. Its commit is the atomic
+    /// visibility point. Staged as an edit, applied in memory only once
+    /// the commit lands, so a returned I/O error leaves the in-memory
+    /// state exactly as it was and the flush can simply be retried.
+    pub(super) fn flush_edit(
+        &self,
+        tref: TableRef<KEY_MAX>,
+    ) -> Result<(ManifestEdit<KEY_MAX>, bool), Error<D::Error>> {
+        let mut edit = ManifestEdit::new();
+        edit.advance_next_table_id(tref.id.checked_add(1).ok_or(Error::CounterExhausted)?);
         edit.add::<D::Error>(0, tref)?;
         // Advance the WAL head past the flushed records; wrap the region
         // when it is exhausted. Folded into this same atomic commit, so no
@@ -298,12 +312,15 @@ impl<
         // Every issued mutation is now in a table or behind `wal_head`:
         // raise the persisted replay floor with this same commit.
         edit.note_flushed(self.next_seq);
-        self.commit_manifest(&edit).await?;
-        // Commit point passed: the edit is applied; claim the slot.
+        Ok((edit, wrap))
+    }
+
+    /// After the commit of a [`flush_edit`](Self::flush_edit): claims the
+    /// table's slot and drops the memtable, whose contents now live in
+    /// the table.
+    pub(super) fn flush_landed(&mut self, slot: u32, wrap: bool) {
         self.slots.claim(slot);
-        // The flushed contents now live in the table; drop the memtable.
         self.table.clear();
         self.wal_head_moved(wrap);
-        Ok(())
     }
 }

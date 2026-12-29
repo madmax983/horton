@@ -441,6 +441,42 @@ impl<const CAP: usize, const ARENA: usize, const KEY_MAX: usize, const VAL_MAX: 
         }
     }
 
+    /// The entry last in key-ascending, sequence-descending order.
+    pub(crate) fn last(&self) -> Option<Entry<'_, CAP, ARENA, KEY_MAX, VAL_MAX>> {
+        let idx = self.len.checked_sub(1)?;
+        Iter { table: self, idx }.next()
+    }
+
+    /// Removes the entry last in key-ascending, sequence-descending order
+    /// and gives its slot and arena bytes back. A no-op on an empty table.
+    ///
+    /// Entries lie in the arena in arrival order with no gaps, so closing
+    /// the gap moves what arrived later down by the entry's size.
+    pub(crate) fn evict_last(&mut self) {
+        let Some(&at32) = self.order[..self.len].last() else {
+            return;
+        };
+        let at = at32 as usize;
+        let gone = self.slots[at];
+        let size = u32::from(gone.key_len) + u32::from(gone.val_len);
+        let start = gone.key_off as usize;
+        let end = start + size as usize;
+        self.arena.copy_within(end..self.arena_len, start);
+        self.arena_len -= end - start;
+        self.slots.copy_within(at + 1..self.len, at);
+        self.len -= 1;
+        self.range_dels -= usize::from(gone.range_del);
+        for slot in &mut self.slots[at..self.len] {
+            slot.key_off -= size;
+            slot.val_off -= size;
+        }
+        for pos in &mut self.order[..self.len] {
+            if *pos > at32 {
+                *pos -= 1;
+            }
+        }
+    }
+
     /// Validates an insert (sizes and capacity) without mutating the table.
     ///
     /// # Errors

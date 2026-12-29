@@ -119,10 +119,13 @@ pub enum Error<E> {
         /// The limit it exceeded.
         max: usize,
     },
-    /// Archiving a table was refused: removing it would resurrect a value
-    /// that is currently shadowed by one of the table's tombstones in some
-    /// live view (live read or a registered snapshot). The database is
-    /// unchanged; remove or outlive the shadowing value first.
+    /// Archiving a table was refused: in some live view (the live read or
+    /// a registered snapshot), removing it would bring back a value that
+    /// one of the table's tombstones hides, or that one of its values
+    /// with an expiry hides now or once it expires (ADR-0079). The
+    /// database is unchanged. Merge the versions first
+    /// ([`request_compaction`](crate::Db::request_compaction), then
+    /// compact), or archive the table with the older value first.
     WouldResurrect {
         /// Id of the table whose archival was refused.
         table: u32,
@@ -162,6 +165,11 @@ pub enum Error<E> {
     /// `open()` first. (Writing before recovery would append over live WAL
     /// blocks and destroy acknowledged mutations.)
     NotOpen,
+    /// A [`Scan`](crate::Scan) or [`RevScan`](crate::RevScan) was stepped
+    /// without a position: no seek has run on it, or the last one failed
+    /// or was dropped before it finished. Nothing was read. **Remedy:**
+    /// `seek` (or `seek_prev`), and step only once it returns `Ok`.
+    NotPositioned,
     /// The multiwriter admission ring has no free slot. No ticket and no
     /// sequence number were consumed. **Remedy:** let the drainer sweep
     /// (it frees slots as it drains), then retry.
@@ -210,6 +218,7 @@ impl Error<core::convert::Infallible> {
             Self::LayoutChanged => Error::LayoutChanged,
             Self::Busy => Error::Busy,
             Self::NotOpen => Error::NotOpen,
+            Self::NotPositioned => Error::NotPositioned,
             Self::RingFull => Error::RingFull,
             Self::BadPayload => Error::BadPayload,
             Self::Device(e) => match e {},
@@ -250,7 +259,10 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
                 )
             }
             Self::WouldResurrect { table } => {
-                write!(f, "archiving table {table} would bring deleted data back")
+                write!(
+                    f,
+                    "archiving table {table} would bring deleted or expired data back"
+                )
             }
             Self::StampConflict { id } => {
                 write!(f, "table {id} is stamped with a different origin")
@@ -261,6 +273,7 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
             }
             Self::Busy => f.write_str("another read holds the read buffers: retry"),
             Self::NotOpen => f.write_str("database is not open"),
+            Self::NotPositioned => f.write_str("scan has no position: seek first"),
             Self::RingFull => f.write_str("admission ring is full: let the drainer sweep"),
             Self::BadPayload => f.write_str("ring payload did not decode"),
             Self::Device(e) => write!(f, "device error: {e}"),
