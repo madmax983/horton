@@ -80,6 +80,7 @@ history keeps it); its §9 milestone log now lives in
 | [0067](0067-one-nodes-tables-are-disjoint-within-a-level.md) | Below level 0 only one node's tables must be disjoint (in key order); other nodes' tables may overlap, and a job's targets and neighbours are its own node's tables, so interleaved nodes no longer wedge the store (#102). `ingest_table` gives each copy a fresh local id and returns `Ingested { id, attached }`; `IngestConflict` is gone. The in-store conflation gap is documented; format unchanged |
 | [0068](0068-slots-fit-compactions-floor.md) | `MIN_SLOT_BLOCKS` is the larger of the flush bound and compaction's floor (full bloom + index + footer + `key_run_blocks(0)` + one range-tombstone block); the ESP32-S3 profile's minimum rises from 93 blocks, layouts above it are unchanged, smaller devices get `BadConfig` (issue #107) |
 | [0069](0069-a-claim-or-ingest-keeps-a-lent-jobs-slots.md) | A claim (`stamp_table`) or an ingest abandons the compaction jobs in flight but holds their slots until each lane's next step, so a merge still running detached writes over no live table (issue #133) |
+| [0070](0070-tombstones-look-for-the-key.md) | A bottommost tombstone stays for another node's older table only if that table holds a key it covers: the merge looks it up with a cursor it leaves idle, so a quiet node's table no longer wedges a store with tombstones (#125, #126). A job holds the tables it looks in against the other lane; format unchanged |
 
 ## Adding a record
 

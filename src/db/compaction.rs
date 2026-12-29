@@ -36,8 +36,8 @@
 use super::{COMPACTION_LANES, Db, Job, Lane, MAX_SNAPSHOTS};
 use crate::cache::CachePort;
 use crate::compact::{
-    Compaction, Input, MergeOutcome, Progress, RdelDrop, RdelMerger, RdelStats, State, TargetView,
-    count_rdel_merge, init_cursor, ranges_overlap,
+    Compaction, ForeignTables, Input, MergeOutcome, Progress, RdelDrop, RdelMerger, RdelStats,
+    State, TargetView, count_rdel_merge, init_cursor, ranges_overlap,
 };
 use crate::device::BlockDevice;
 use crate::error::Error;
@@ -477,14 +477,14 @@ impl<
     }
 
     /// What the jobs in the lanes other than `lane` hold: the slots of
-    /// their input tables, the levels they write to (one bit each), the
+    /// the tables they read (inputs and foreign ones), the levels they write to (one bit each), the
     /// free slots they were admitted for and have not yet taken, and
     /// whether one of them must run alone.
     fn other_jobs(&self, lane: usize) -> (u64, u64, u64, bool) {
         let (mut inputs, mut targets, mut need, mut alone) = (0u64, 0u64, 0u64, false);
         for (i, job) in self.jobs.iter().enumerate() {
             if i != lane && job.active {
-                inputs |= job.inputs;
+                inputs |= job.inputs | job.foreign;
                 targets |= 1u64 << job.target;
                 // The output slot it has reserved is already out of the
                 // free slots.
@@ -521,10 +521,7 @@ impl<
         let outcome = match core::mem::replace(&mut c.state, State::Merging) {
             State::Split => MergeOutcome::Split,
             State::Exhausted => MergeOutcome::Exhausted,
-            _ => {
-                let tgt_level = self.manifest.level(c.target_level).unwrap_or(&[]);
-                c.merge_step(self.wal.device_mut(), tgt_level).await?
-            }
+            _ => c.merge_step(self.wal.device_mut(), &self.manifest).await?,
         };
         match outcome {
             MergeOutcome::More => Ok(Progress::More),
@@ -702,6 +699,43 @@ impl<
         true
     }
 
+    /// The greatest `seal_wall` over the inputs of the job in `c`.
+    fn job_wall<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> u64 {
+        let sources = c.inputs[..c.n_src].iter().map(|i| i.tref.seal_wall);
+        let targets = c.tgt[..c.n_tgt]
+            .iter()
+            .filter_map(|&id| self.manifest.find_table(id).map(|t| t.seal_wall));
+        sources.chain(targets).max().unwrap_or(0)
+    }
+
+    /// Whether the job in `c` reads every cursor, yet must look in an
+    /// older foreign table before it drops a tombstone (see `outside_set`),
+    /// which takes one. Such a job goes with a source fewer: in a shape
+    /// with as few cursors as it may have, a full level-0 job would never
+    /// drop a tombstone (ADR-0070). With two cursors in all, a job keeps
+    /// both: one source at a time would merge no two small tables.
+    fn lacks_a_spare_cursor<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+        tgt: usize,
+        first: KeyBound<KEY_MAX>,
+        last: KeyBound<KEY_MAX>,
+    ) -> bool {
+        if CURSORS <= 2 || c.n_cursors() < CURSORS || !self.is_bottommost_output(tgt, first, last) {
+            return false;
+        }
+        let node = c.inputs[0].tref.node_id;
+        let job = (self.job_wall(c), node);
+        self.manifest.tables().iter().any(|t| {
+            t.node_id != node
+                && (t.seal_wall, t.node_id) < job
+                && ranges_overlap(first, last, t.first_key, t.last_key)
+        })
+    }
+
     /// The tombstone-drop gates for the job in `c`: the minimum `min_seq`
     /// over same-node outside tables and the minimum `(seal_wall,
     /// node_id)` over foreign ones (see [`Compaction::outside_same_min`]).
@@ -710,20 +744,33 @@ impl<
     /// these minima exactly: same-node compares sequence numbers, foreign
     /// compares `(seal_wall, node_id)`, and a drop must clear every
     /// outside table, i.e. the minimum.
+    ///
+    /// Where a foreign table is older than the job's tombstones, the
+    /// minimum alone would keep every tombstone of the job for a table
+    /// that may hold none of their keys, forever if its node went quiet
+    /// (issue #125). So the older ones are also listed for the merge to
+    /// look in ([`ForeignTables`](crate::compact::ForeignTables),
+    /// ADR-0070), and their slots are returned: no other job may retire
+    /// one meanwhile. When a job beside this one already holds one, it may
+    /// go at any commit: then none is listed, and the tombstones stay.
     fn outside_set<const CURSORS: usize>(
         &self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         first: KeyBound<KEY_MAX>,
         last: KeyBound<KEY_MAX>,
-    ) {
+        lane: usize,
+    ) -> u64 {
+        let held = (0..COMPACTION_LANES)
+            .filter(|&i| i != lane && self.jobs[i].active)
+            .fold(0u64, |held, i| held | self.jobs[i].inputs);
+        let job = (c.job_max_wall, c.job_node);
+        let (mut n, mut slots, mut look) = (0usize, 0u64, true);
         let mut same_min = u64::MAX;
         let mut foreign_min = (u64::MAX, u32::MAX);
-        // The memtable: same-node folds into `same_min`; foreign is
-        // `(u64::MAX, own_node)` — never below a real table's wall.
+        // The memtable: same-node folds into `same_min`; a foreign one is
+        // newer than any table, so no tombstone hides anything in it.
         if self.cfg.node_id == c.job_node {
             same_min = self.table.min_seq();
-        } else {
-            foreign_min = (u64::MAX, self.cfg.node_id);
         }
         for t in self.manifest.tables() {
             let in_job = c.inputs[..c.n_src].iter().any(|i| i.tref.id == t.id)
@@ -733,11 +780,28 @@ impl<
                     same_min = same_min.min(t.min_seq);
                 } else {
                     foreign_min = foreign_min.min((t.seal_wall, t.node_id));
+                    if (t.seal_wall, t.node_id) < job {
+                        let slot = self.slot_of(t).filter(|&s| held & (1u64 << s) == 0);
+                        match (slot, c.tgt.get_mut(c.n_tgt + n)) {
+                            (Some(slot), Some(id)) => {
+                                *id = t.id;
+                                n += 1;
+                                slots |= 1u64 << slot;
+                            }
+                            _ => look = false,
+                        }
+                    }
                 }
             }
         }
         c.outside_same_min = same_min;
         c.outside_foreign_min = foreign_min;
+        // Only a bottommost job drops tombstones, so only it looks.
+        if !look || !c.bottommost {
+            (n, slots) = (0, 0);
+        }
+        c.n_foreign = n;
+        slots
     }
 
     /// Whether table `t` fills less than three quarters of a slot: worth
@@ -1070,10 +1134,10 @@ impl<
     /// outside its range there, and whatever another job does with that
     /// table (moves it down, or merges it with the level below) happens
     /// beside the range, not in it. Another node's table may lie in the
-    /// range; this job neither reads nor writes it, and the drop gates
-    /// it set at select time only grow more careful if another job
-    /// merges it (an output's wall is its inputs' greatest). A table
+    /// range; this job writes none, and looks for keys only in those it
+    /// holds as `Job::foreign`, which no job beside it takes (ADR-0070). A table
     /// move counts as a job here, for the level it moves into.
+    #[allow(clippy::too_many_lines)] // one admission, read top to bottom
     async fn try_select_group<const CURSORS: usize>(
         &mut self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
@@ -1101,7 +1165,8 @@ impl<
             0
         };
         let budget = free.saturating_sub(keep);
-        // L0 sources at most, lowered when a job does not fit its slot.
+        // Sources at most, for a job that may take several: lowered when a
+        // job does not fit its slot, or needs a cursor of its own.
         let mut limit = usize::MAX;
         loop {
             let Some(src_data) = self.pick_sources(c, src, node, pick, (budget, limit), busy)
@@ -1196,6 +1261,10 @@ impl<
                 last = last.max(t.last_key);
             }
             c.n_tgt = b - a;
+            if c.n_src > 1 && self.lacks_a_spare_cursor(c, tgt, first, last) {
+                limit = c.n_src - 1;
+                continue;
+            }
             c.tight = tight;
             c.manual = pick.manual;
             let need = if tight {
@@ -1226,7 +1295,8 @@ impl<
     ///   allow and at most `limit`; only the oldest for a tight job.
     /// - The bottom level (a manual rewrite): the first due table in key
     ///   order, plus the small same-node tables on both sides of it, up
-    ///   to `CURSORS` in all (a rewrite reads no target).
+    ///   to `CURSORS` in all (a rewrite reads no target) and at most
+    ///   `limit`.
     /// - Another level: the one table whose range overlaps the fewest
     ///   target tables (ties to the lowest key), the cheapest to push
     ///   down.
@@ -1288,11 +1358,12 @@ impl<
             // A rewrite has no level below: every cursor reads a source
             // (issue #108; with two cursors, keeping one back for a
             // target would rewrite each table alone and never merge two).
+            let most = CURSORS.min(limit);
             let (mut lo, mut hi) = (due, due + 1);
-            while lo > 0 && hi - lo < CURSORS && joins(lo - 1) {
+            while lo > 0 && hi - lo < most && joins(lo - 1) {
                 lo -= 1;
             }
-            while hi < n && hi - lo < CURSORS && joins(hi) {
+            while hi < n && hi - lo < most && joins(hi) {
                 hi += 1;
             }
             for t in mine.skip(lo).take(hi - lo) {
@@ -1370,17 +1441,8 @@ impl<
         } else {
             0
         };
-        let mut max_wall = 0u64;
-        for i in 0..c.n_src {
-            max_wall = max_wall.max(c.inputs[i].tref.seal_wall);
-        }
-        for j in 0..c.n_tgt {
-            if let Some(t) = self.manifest.find_table(c.tgt[j]) {
-                max_wall = max_wall.max(t.seal_wall);
-            }
-        }
-        c.job_max_wall = max_wall;
-        self.outside_set(c, first, last);
+        c.job_max_wall = self.job_wall(c);
+        let foreign = self.outside_set(c, first, last, lane);
         // The version-retention set: snapshots live at select time pin this
         // job's keep-set. Watermarks are stored descending so the merge
         // can walk its thresholds (live view, then each snapshot) in
@@ -1452,7 +1514,7 @@ impl<
         );
         // The job is live from here: its first output slot is reserved,
         // and archiving any of its inputs aborts it.
-        self.job_begin(c, tgt, lane, need);
+        self.job_begin(c, tgt, lane, need, foreign);
         self.compact_open_output(c, lane)?;
         // Position one cursor per source, and the concatenating cursor on
         // the first target with entries.
@@ -1473,13 +1535,15 @@ impl<
 
     /// Makes the job in `c` its lane's: stamps a generation into both and
     /// records what other lanes must keep off (its input tables' slots
-    /// and its target level), and what it was admitted for.
+    /// and its target level, and the `foreign` tables' slots the merge
+    /// looks in), and what it was admitted for.
     fn job_begin<const CURSORS: usize>(
         &mut self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         tgt: usize,
         lane: usize,
         need: u64,
+        foreign: u64,
     ) {
         self.job_gen = self.job_gen.wrapping_add(1);
         c.job_gen = self.job_gen;
@@ -1505,6 +1569,7 @@ impl<
             reserved: Job::NO_SLOT,
             need: u8::try_from(need).unwrap_or(u8::MAX),
             inputs,
+            foreign,
         };
     }
 
@@ -1556,6 +1621,7 @@ impl<
     /// the last output), so the outputs stay disjoint and every covered key
     /// is covered by exactly the output holding it. A non-final output's
     /// range therefore ends exactly at its last key.
+    #[allow(clippy::too_many_lines)] // borrows the scratch field by field
     async fn compact_seal_output<const CURSORS: usize>(
         &mut self,
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
@@ -1588,10 +1654,15 @@ impl<
         let drop = RdelDrop::new(
             c.bottommost,
             c.oldest_snapshot,
-            c.drop_origin(),
+            c.outside_same_min,
             &c.inexact,
             c.n_inexact,
         );
+        let foreign_clear = c.foreign_clear();
+        // The output's tombstones start below keys the merge has passed:
+        // the foreign cursors seek anew.
+        c.probed = [None; CURSORS];
+        let n_cursors = c.n_cursors();
         // The rdel section stages in the writer's data buffer (idle until
         // `finish_meta`), in what the data left of the slot: the merge
         // ended the output while its share still fit (ADR-0048).
@@ -1602,6 +1673,11 @@ impl<
         let mut rdel_out = sstable::RdelWriter::<BLOCK>::new(rdel_base, c.writer.spare_block())
             .with_block_limit(u32::try_from(rdel_limit).unwrap_or(u32::MAX));
         let mut rdel_stats = RdelStats::<KEY_MAX>::new();
+        let mut foreign = ForeignTables {
+            ids: &c.tgt[c.n_tgt..c.n_tgt + c.n_foreign],
+            cursors: &mut c.cursors[n_cursors..],
+            probed: &mut c.probed[n_cursors..],
+        };
         {
             // Retired inputs lie behind this output's range (their blocks
             // may hold other tables now): only live ones can reach it.
@@ -1618,9 +1694,21 @@ impl<
                 c.oldest_snapshot,
             );
             while merger.next_merged(&*device, &mut c.raw, &targets).await? {
-                if let Some(piece) = clip(merger.current_entry(), Some(&lo), hi.as_ref())
-                    && !drop.drops(piece.start, piece.end, piece.seq)
-                {
+                if let Some(piece) = clip(merger.current_entry(), Some(&lo), hi.as_ref()) {
+                    if drop.drops(piece.start, piece.end, piece.seq)
+                        && (foreign_clear
+                            || !foreign
+                                .hold(
+                                    &*device,
+                                    &self.manifest,
+                                    &mut c.raw,
+                                    piece.start,
+                                    Some(piece.end),
+                                )
+                                .await?)
+                    {
+                        continue;
+                    }
                     rdel_out.push(&mut *device, piece).await?;
                     rdel_stats.observe::<D::Error>(&piece, rdel_base)?;
                 }
