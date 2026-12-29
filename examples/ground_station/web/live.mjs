@@ -2,8 +2,10 @@
 // the logger Worker (logger-worker.mjs), and what the logger reports back.
 //
 // The device keeps every frame the logger has not acknowledged and sends
-// them again after the logger restarts (at-least-once delivery). Frames
-// are a pure function of their tick (recorder.mjs), so "keeping" them is
+// them again after the logger restarts (at-least-once delivery). A logger
+// that fails to store a frame takes no more, and starting the stream again
+// restarts it, so a failure is recovered the way a crash is. Frames are a
+// pure function of their tick (recorder.mjs), so "keeping" them is
 // remembering the newest acknowledged tick.
 
 import { frameAt } from './recorder.mjs';
@@ -18,6 +20,7 @@ const charts = new SensorCharts({ charts: $('charts'), tip: $('tip'), note: $('b
 const state = {
   worker: null,
   ready: false,
+  failed: false, // the logger could not start or store a frame; only a restart recovers it
   running: false,
   rate: 50, // frames per second; 0 = as fast as the logger acknowledges
   acked: -1, // newest tick acknowledged (durable)
@@ -47,18 +50,22 @@ function log(msg) {
 
 function showState() {
   const inFlight = state.sent - state.acked;
-  $('state').textContent = !state.ready
-    ? 'The logger is starting: recovering the flash…'
-    : state.running
-      ? `Streaming ${state.rate ? `${state.rate} frames/s` : 'as fast as the logger acknowledges'}; ${inFlight} frame${inFlight === 1 ? '' : 's'} in flight.`
-      : 'The stream is paused. Everything acknowledged is on disk.';
+  $('state').textContent = state.failed
+    ? 'The logger has stopped. Start the stream to restart it; the device resends every unacknowledged frame.'
+    : !state.ready
+      ? 'The logger is starting: recovering the flash…'
+      : state.running
+        ? `Streaming ${state.rate ? `${state.rate} frames/s` : 'as fast as the logger acknowledges'}; ${inFlight} frame${inFlight === 1 ? '' : 's'} in flight.`
+        : 'The stream is paused. Everything acknowledged is on disk.';
   $('toggle').textContent = state.running ? 'Pause the stream' : 'Start the stream';
   for (const b of document.querySelectorAll('[data-rate]')) b.setAttribute('aria-pressed', String(Number(b.dataset.rate) === state.rate));
 }
 
 function startWorker() {
   state.ready = false;
+  state.failed = false;
   state.windowPending = false;
+  $('error').textContent = '';
   showState();
   const w = new Worker('logger-worker.mjs', { type: 'module' });
   state.worker = w;
@@ -133,6 +140,7 @@ function onMessage(w, m) {
     case 'error':
       $('error').textContent = `The logger stopped (${m.during}): ${m.message}`;
       state.running = false;
+      if (m.during === 'frames' || m.during === 'start') state.failed = true;
       showState();
       break;
     default:
@@ -217,6 +225,11 @@ function renderVerify(r, ms) {
 $('toggle').addEventListener('click', () => {
   state.running = !state.running;
   last = performance.now();
+  if (state.running && state.failed) {
+    state.worker.terminate();
+    log('restarting the logger after its failure');
+    startWorker();
+  }
   showState();
 });
 for (const b of document.querySelectorAll('[data-rate]')) {
@@ -232,6 +245,7 @@ $('crash').addEventListener('click', () => {
   state.worker.terminate();
   state.worker = null;
   state.ready = false;
+  state.failed = false;
   log(`killed the logger mid-stream with ${inFlight} frame${inFlight === 1 ? '' : 's'} unacknowledged`);
   setTimeout(startWorker, 300);
 });

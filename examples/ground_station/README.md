@@ -105,6 +105,11 @@ sequenceDiagram
 - **At-least-once delivery.** The device keeps every frame the logger has
   not acknowledged and resends it after a restart. Recording a frame twice
   writes the same keys and values, so a resend is harmless.
+- **A failed frame stops the logger.** An ack covers every earlier frame,
+  so when one cannot be stored (the browser is out of storage, say) the
+  Worker records nothing after it, and the page pauses. *Start the stream*
+  restarts the logger, and the device resends from the last ack, as after
+  a crash.
 - **Proof on demand.** *Verify the whole history* marks which parts of
   every tick's frame the flash and each archived table hold (each table
   read back through horton's `ingest_table`) and checks every tick from
@@ -168,7 +173,9 @@ cargo run --release --example flight_recorder -- restore --dir target/live-expor
   real OPFS and IndexedDB until tables are archived, kills the Worker
   mid-stream, then crashes the whole tab (`chrome://crash`), opens a new
   tab and proves every acknowledged frame survived and the history is
-  whole; the downloaded `flash.img` then opens in the dump viewer.
+  whole; the downloaded `flash.img` then opens in the dump viewer. It also
+  runs the browser out of storage mid-stream and proves the frames that
+  failed are resent.
 
 ## How it is built
 
