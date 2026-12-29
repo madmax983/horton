@@ -45,6 +45,9 @@
 //!    [`model_level_ok`] is the invariant and [`model_insert_position`]
 //!    the placement rule that keeps a node's tables in order however the
 //!    other nodes' tables lie.
+//! 6. **A dropped tombstone hides nothing in another node's table**
+//!    (ADR-0070). [`model_foreign_drop_ok`] is the rule: every foreign
+//!    table that holds a covered key is newer than the tombstone.
 
 /// One key-version in the model: a mutation's sequence number and whether
 /// it was a deletion.
@@ -171,6 +174,28 @@ pub const fn model_may_drop_tombstone(
     oldest_snapshot: u64,
 ) -> bool {
     bottommost && tomb_seq < oldest_snapshot
+}
+
+/// Another node's table, as one tombstone of a compaction job sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignTable {
+    /// The table's origin, `(seal_wall, node_id)`.
+    pub origin: (u64, u32),
+    /// Whether it holds an entry for a key the tombstone covers.
+    pub holds: bool,
+}
+
+/// Models the cross-node half of the tombstone-drop rule (ADR-0070).
+///
+/// A tombstone of origin `tomb`, `(seal_wall, node_id)`, may drop only if
+/// no older table of another node holds a key it covers.
+///
+/// Property (see the tests): where this holds, the winner among the
+/// foreign versions and the tombstone, read as present or absent, is the
+/// same without the tombstone.
+#[must_use]
+pub fn model_foreign_drop_ok(tomb: (u64, u32), foreign: &[ForeignTable]) -> bool {
+    foreign.iter().all(|t| !t.holds || tomb < t.origin)
 }
 
 /// One source head in the scan model. Key bytes are modeled as a rank: the
@@ -575,6 +600,42 @@ mod tests {
         assert!(model_may_drop_tombstone(7, true, u64::MAX));
         // Not bottommost: never drops, snapshots or not.
         assert!(!model_may_drop_tombstone(7, false, u64::MAX));
+    }
+
+    /// Exhaustive over up to three foreign tables around the tombstone:
+    /// the rule allows a drop only where no read can tell.
+    #[test]
+    fn foreign_drop_is_allowed_only_where_no_read_changes() {
+        // The value a read sees: the newest foreign holder's, unless the
+        // tombstone is newer than it.
+        fn read(tomb: Option<(u64, u32)>, foreign: &[ForeignTable]) -> Option<(u64, u32)> {
+            let newest = foreign.iter().filter(|t| t.holds).map(|t| t.origin).max()?;
+            tomb.is_none_or(|t| t < newest).then_some(newest)
+        }
+        let tomb = (5, 5);
+        let origins = [(4, 9), (5, 4), (5, 6), (6, 1)];
+        let mut tables = Vec::new();
+        for origin in origins {
+            for holds in [false, true] {
+                tables.push(ForeignTable { origin, holds });
+            }
+        }
+        assert!(model_foreign_drop_ok(tomb, &[]));
+        for &a in &tables {
+            for &b in &tables {
+                for &c in &tables {
+                    let f = [a, b, c];
+                    if model_foreign_drop_ok(tomb, &f) {
+                        assert_eq!(read(Some(tomb), &f), read(None, &f), "{f:?}");
+                    } else {
+                        // Something older holds the key: a newer holder may
+                        // cover for it, but only until that one is gone.
+                        let older: Vec<_> = f.iter().copied().filter(|t| t.origin < tomb).collect();
+                        assert_ne!(read(Some(tomb), &older), read(None, &older), "{f:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

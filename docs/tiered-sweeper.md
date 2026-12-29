@@ -202,7 +202,10 @@ identically inside the read path.
   `min_seq = 9000`: dropping the tombstone resurrects B's versions). New
   rule: drop only if the tombstone hides nothing in any overlapping
   outside table — same node → the legacy seq check; foreign node → drop
-  iff `(tombstone_wall, tombstone_node) < (table_wall, table_node)`.
+  iff `(tombstone_wall, tombstone_node) < (table_wall, table_node)`, or
+  the table holds no key the tombstone covers. Until 2026-12-28 the
+  second half was missing: one quiet node's table inside the range kept
+  every tombstone for good (ADR-0070, issue #125).
 - **Snapshots unchanged**: scalar `max_seq` watermarks stay a
   single-node concept; version-vector snapshots are explicitly out of
   scope.
