@@ -11,6 +11,8 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
 
 - **A quiet node's table no longer stops every tombstone from
@@ -25,15 +27,6 @@ misread (SPEC §4.5).
   it leaves idle, and keeps only the tombstones that hide something.
   Reads and the format are unchanged; single-node stores do no extra
   I/O. A `Compaction` grows by 48 bytes on the ESP32-S3 profile.
-
-- **The flight recorder no longer drops tables when a new flash meets an
-  old archive** (issue #145, ADR-0091). A blank flash (a new chip, or
-  `--fresh` with a used S3 prefix) numbers its tables from the start
-  again, and the recorder took the old recording's objects for its own.
-  Each recording now has an id, stored on its flash and part of its
-  objects' names; an object found under a table's name is compared with
-  the table before the table leaves the flash; and `restore` rebuilds
-  each recording in the archive. Example only.
 
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed

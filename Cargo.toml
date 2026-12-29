@@ -18,6 +18,7 @@ categories = [
 exclude = [
     ".github/",
     "CLAUDE.md",
+    "changelog.d/",
     "push_main.py",
     ".cargo/",
     "rust-toolchain.toml",

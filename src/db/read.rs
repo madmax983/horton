@@ -40,6 +40,14 @@ enum Best {
     Value(usize),
 }
 
+/// A point read's visible value: its length in the caller's buffer, and
+/// its expiry tick (0 = none), which the archive review compares.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PointHit {
+    pub(super) len: usize,
+    pub(super) expire_at: u64,
+}
+
 /// Accumulator for [`Db::get_at`]'s multi-table read: the winning staged
 /// value bytes plus the version that won them. Bundled into one struct so
 /// `consider_table` stays under the argument-count lint. While a value is
@@ -318,6 +326,7 @@ impl<
             None,
         )
         .await
+        .map(|hit| hit.map(|h| h.len))
     }
 
     /// The table phase of the point-read rule, shared by [`Db::get`]'s
@@ -340,7 +349,7 @@ impl<
         val_buf: &mut [u8],
         now: u64,
         exclude: Option<u32>,
-    ) -> Result<Option<usize>, Error<R::Error>> {
+    ) -> Result<Option<PointHit>, Error<R::Error>> {
         // Level 0, newest table first: its tables overlap, and newer tables
         // hold higher sequence numbers. Deeper levels in order:
         // highest-version-wins keeps the result exact however tables are
@@ -372,7 +381,10 @@ impl<
                     return Err(Error::BufferTooSmall { need: len });
                 }
                 val_buf[..len].copy_from_slice(&acc.stage[..len]);
-                Ok(Some(len))
+                Ok(Some(PointHit {
+                    len,
+                    expire_at: acc.best_expire_at,
+                }))
             }
         }
     }
@@ -560,7 +572,9 @@ impl<
         now: u64,
     ) -> Result<Option<usize>, Error<D::Error>> {
         self.ensure_open()?;
-        self.read_point(key, val_buf, max_seq, now, None).await
+        self.read_point(key, val_buf, max_seq, now, None)
+            .await
+            .map(|hit| hit.map(|h| h.len))
     }
 
     /// The first phase of a point read, by itself: what the memtable
@@ -739,7 +753,7 @@ impl<
         max_seq: u64,
         now: u64,
         exclude: Option<u32>,
-    ) -> Result<Option<usize>, Error<D::Error>> {
+    ) -> Result<Option<PointHit>, Error<D::Error>> {
         let mut acc = self.memtable_acc(key, max_seq);
         let (Ok(mut scratch), Ok(mut decomp)) = (
             self.get_scratch.try_borrow_mut(),

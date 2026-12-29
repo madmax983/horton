@@ -16,7 +16,7 @@ use crate::device::BlockDevice;
 use crate::error::Error;
 use crate::wal::{Op, WAL_RECORD_OVERHEAD};
 
-use super::{Db, StageMark};
+use super::Db;
 
 /// Most WAL blocks one [`Db::write_group`] writes before its flush.
 ///
@@ -255,28 +255,25 @@ impl<
         let nu64 = u64::try_from(plan.ops).map_err(|_| Error::CounterExhausted)?;
         let last = base.checked_add(nu64 - 1).ok_or(Error::CounterExhausted)?;
         // Blocks a failed commit left unflushed are flushed before this
-        // group adds its own (see `Unapplied`). Then drain anything left
-        // staged, as `write` does: the group's blocks start clean. A
-        // manifest a failed commit may have left is settled first
-        // (ADR-0058).
+        // group adds its own (see `Unapplied`). A manifest a failed commit
+        // may have left is settled first (ADR-0058).
         self.settle_manifest().await?;
         self.sync_unapplied().await?;
-        if self.wal.staged_bytes() > 0 {
-            self.wal.commit().await?;
-        }
-        let mark = self.stage_mark();
+        let mark = self.begin_commit(last, plan.ops, plan.arena);
         // Records appended so far: the group's record `i` takes
         // `base + i`, never stepping past `last`.
         let mut appended = 0u64;
         for unit in &units[..plan.units] {
             if let Err(e) = self.append_unit(unit, base, &mut appended).await {
-                return Err(self.abandon_group(mark, appended, &plan, e));
+                self.rollback_commit(mark, &e);
+                return Err(e);
             }
         }
         if let Err(e) = self.wal.commit().await {
-            return Err(self.abandon_group(mark, nu64, &plan, e));
+            self.rollback_commit(mark, &e);
+            return Err(e);
         }
-        self.next_seq = last;
+        self.finish_commit(mark);
         // Durable: apply in order. The memtable is unchanged since the
         // plan checked it, so none of this can fail.
         let applied = units[..plan.units]
@@ -458,34 +455,5 @@ impl<
             *appended += 1;
         }
         Ok(())
-    }
-
-    /// Undoes a group that failed after `appended` records were staged:
-    /// the records still in the stage never reached the device and are
-    /// dropped, so no later commit writes them. If any block may have
-    /// reached the device (one was written, or a block write failed: it
-    /// may have landed all the same), its records may replay after a
-    /// crash: every sequence
-    /// number the group used is consumed and never reused, and the
-    /// group's memtable cost is counted as taken until a flush moves
-    /// `wal_head` past it (see `Unapplied`). Returns `e`.
-    fn abandon_group(
-        &mut self,
-        mark: StageMark,
-        appended: u64,
-        plan: &GroupPlan,
-        e: Error<D::Error>,
-    ) -> Error<D::Error> {
-        let landed = self.may_have_landed(mark, &e);
-        self.wal
-            .truncate_stage(mark.stage_len.min(self.wal.staged_bytes()));
-        if landed {
-            self.note_unapplied(plan.ops, plan.arena);
-            match self.next_seq.checked_add(appended) {
-                Some(next) => self.next_seq = next,
-                None => return Error::CounterExhausted,
-            }
-        }
-        e
     }
 }

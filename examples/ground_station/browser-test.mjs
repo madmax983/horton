@@ -7,7 +7,38 @@
 //   node browser-test.mjs
 
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { chromium as loadChromium, serve } from './serve.mjs';
+import { GroundStation } from './web/ground-station.mjs';
+
+const web = (name) => readFile(new URL(`./web/${name}`, import.meta.url));
+
+/** The recording with one bit flipped in a table block that opening and
+ *  summarizing the dump do not read, so only the integrity scan finds it. */
+async function damagedDump() {
+  const gs = await GroundStation.load(await web('ground_station.wasm'));
+  const dump = await web('flash.img');
+  gs.open(dump);
+  const [start, end] = gs.summary().tables;
+  for (let block = start; block < end; block++) {
+    const at = block * 4096 + 100;
+    dump[at] ^= 1;
+    try {
+      gs.open(dump);
+      gs.summary();
+    } catch {
+      dump[at] ^= 1;
+      continue;
+    }
+    try {
+      gs.verify();
+    } catch {
+      return dump;
+    }
+    dump[at] ^= 1;
+  }
+  throw new Error('no table block fails only the integrity scan');
+}
 
 const chromium = await loadChromium();
 const server = await serve();
@@ -77,6 +108,15 @@ try {
   await page.goto(url);
   await page.setInputFiles('#file', { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
   assert.match(await page.textContent('#error'), /notes\.txt: a recorder flash dump is/);
+  assert.ok(await page.locator('#report').isHidden());
+  checks += 2;
+
+  // A damaged dump says so, and never shows the last dump's report.
+  await page.click('#sample');
+  await page.waitForSelector('#report:not([hidden])');
+  await page.setInputFiles('#file', { name: 'damaged.img', mimeType: 'application/octet-stream', buffer: await damagedDump() });
+  await page.waitForFunction(() => document.getElementById('error').textContent, null, { timeout: 5000 });
+  assert.match(await page.textContent('#error'), /damaged\.img: scan: CorruptBlock/);
   assert.ok(await page.locator('#report').isHidden());
   checks += 2;
 } finally {

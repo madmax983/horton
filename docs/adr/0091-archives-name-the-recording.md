@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: Each flight recorder recording has an id, stored on its flash and part of its objects' names, so a new flash never takes an old archive's objects for its own; an object found under a table's name is compared with the table before the table leaves the flash (issue #145). Example only
+
 ## Context
 
 The flight recorder example archived a table as `tables/<table id>.hrt`
