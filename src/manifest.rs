@@ -310,12 +310,23 @@ pub struct TableRef<const KEY_MAX: usize> {
     /// Wall-clock (seconds) the host observed when this table sealed:
     /// the replica LWW merge's recency half. `0` = unstamped (sorts below
     /// every stamped table). A compaction output inherits the maximum
-    /// over its inputs; a flush starts at `0` until the host stamps it
-    /// (see `Db::stamp_table`).
+    /// over its inputs, and a later stamp of one of them raises it; a
+    /// flush starts at `0` until the host stamps it (see
+    /// `Db::stamp_table`).
     pub seal_wall: u64,
 }
 
 impl<const KEY_MAX: usize> TableRef<KEY_MAX> {
+    /// Whether this table's sequence range meets `(min, max)`, that of
+    /// another table of its node. If it does not, the two share no
+    /// version. A node's flushes have disjoint ranges, so only a
+    /// compaction output can meet a flushed table's; it then holds a
+    /// version sealed no earlier than the flush, so its true wall is no
+    /// lower than the flush's (ADR-0076).
+    pub(crate) const fn may_share_versions(&self, (min, max): (u64, u64)) -> bool {
+        self.min_seq <= max && min <= self.max_seq
+    }
+
     /// An empty (zero) reference, used for array initialization.
     /// Unstamped: `node_id` 0 sorts every comparison into the legacy
     /// sequence-number rule (see the `version` module).
@@ -849,11 +860,8 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
             t.first_key = edit.narrow_to;
         }
         // A stamp rides along with whatever ref the position holds.
-        if let Some((id, node_id, seal_wall)) = edit.stamped
-            && t.id == id
-        {
-            t.node_id = node_id;
-            t.seal_wall = seal_wall;
+        if let Some(stamp) = &edit.stamped {
+            stamp.apply(&mut t);
         }
         t
     }
@@ -1361,6 +1369,12 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     /// position-preserving: the table keeps its level and slot. Returns
     /// `false` (and stages nothing) when the table is not there.
     ///
+    /// Filling in the wall of a table that already has its node also
+    /// raises, to at least `seal_wall`, the wall of each table of that
+    /// node whose sequence range meets the table's: a compaction output
+    /// may hold versions copied out of it before the stamp (issue #135,
+    /// ADR-0076).
+    ///
     /// # Errors
     ///
     /// [`Error::ManifestFull`] when the edit already stamps a table.
@@ -1371,13 +1385,18 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         node_id: u32,
         seal_wall: u64,
     ) -> Result<bool, Error<E>> {
-        if self.find_table(id).is_none() {
+        let Some(t) = self.find_table(id) else {
             return Ok(false);
-        }
+        };
         if edit.stamped.is_some() {
             return Err(Error::ManifestFull);
         }
-        edit.stamped = Some((id, node_id, seal_wall));
+        edit.stamped = Some(Stamp {
+            id,
+            node_id,
+            seal_wall,
+            spread: (t.node_id == node_id).then_some((t.min_seq, t.max_seq)),
+        });
         Ok(true)
     }
 
@@ -1461,16 +1480,10 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         let narrow_to = edit.narrow_to;
         // Stamps address tables by id (never reused), so they survive
         // position shifts and are position-preserving themselves.
-        if let Some((id, node_id, seal_wall)) = edit.stamped {
-            let found = self.flat_mut()[..live]
-                .iter_mut()
-                .find(|t| t.id == id)
-                .is_some_and(|t| {
-                    t.node_id = node_id;
-                    t.seal_wall = seal_wall;
-                    true
-                });
-            debug_assert!(found, "stage_stamp admitted a missing id");
+        if let Some(stamp) = &edit.stamped {
+            for t in &mut self.flat_mut()[..live] {
+                stamp.apply(t);
+            }
         }
         for (pos, t) in self.flat_mut()[..live].iter_mut().enumerate() {
             if bit(edit.narrowed, pos) {
@@ -1572,8 +1585,37 @@ pub struct ManifestEdit<const KEY_MAX: usize> {
     narrowed: u64,
     narrow_to: KeyBound<KEY_MAX>,
     added: Option<(usize, TableRef<KEY_MAX>)>,
-    /// `(id, node_id, seal_wall)`: stamps a table's replica-merge origin.
-    stamped: Option<(u32, u32, u64)>,
+    /// Stamps a table's replica-merge origin.
+    stamped: Option<Stamp>,
+}
+
+/// A staged origin stamp (see [`Manifest::stage_stamp`]).
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    id: u32,
+    node_id: u32,
+    seal_wall: u64,
+    /// For a wall fill, the stamped table's `(min_seq, max_seq)`: the
+    /// wall also covers the versions a compaction already copied out of
+    /// it. `None` for a claim, which moves this one table to a node.
+    spread: Option<(u64, u64)>,
+}
+
+impl Stamp {
+    /// Applies the stamp to `t`: the stamped table takes the origin, and
+    /// a table of its node that may hold some of its versions has its
+    /// wall raised to the stamp's.
+    fn apply<const KEY_MAX: usize>(&self, t: &mut TableRef<KEY_MAX>) {
+        if t.id == self.id {
+            t.node_id = self.node_id;
+            t.seal_wall = self.seal_wall;
+        } else if let Some(seqs) = self.spread
+            && t.node_id == self.node_id
+            && t.may_share_versions(seqs)
+        {
+            t.seal_wall = t.seal_wall.max(self.seal_wall);
+        }
+    }
 }
 
 impl<const KEY_MAX: usize> ManifestEdit<KEY_MAX> {

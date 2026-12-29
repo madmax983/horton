@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: A tombstone is dropped with the versions it hid, so a table ingested after a later delete was compacted undoes the delete (issue #137): one primary's flushed tables are delivered in flush order, without its compaction outputs, and a redelivery replays every later table; documented and pinned by `tests/redelivery.rs`, no code or format change
+
 ## Context
 
 `ingest_table`'s docs, ADR-0067 and `docs/tiered-sweeper.md` §7 said that

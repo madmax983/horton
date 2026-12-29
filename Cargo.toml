@@ -18,6 +18,7 @@ categories = [
 exclude = [
     ".github/",
     "CLAUDE.md",
+    "changelog.d/",
     "push_main.py",
     ".cargo/",
     "rust-toolchain.toml",
@@ -53,6 +54,11 @@ multiwriter = []
 # layer; `cargo test` runs them.
 [[example]]
 name = "kvstore"
+test = true
+
+# The flight recorder tests its restarts.
+[[example]]
+name = "flight_recorder"
 test = true
 
 [[bench]]

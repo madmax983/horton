@@ -5,7 +5,9 @@
 // awaits it between two horton calls.
 //
 // Messages are handled strictly one after another, so frames are recorded
-// in the order they arrive and acknowledged only once durable.
+// in the order they arrive and acknowledged only once durable. An ack
+// covers every earlier frame, so once a frame fails none after it is
+// recorded: the page restarts the logger and the device resends.
 
 import { LiveLogger } from './live-logger.mjs';
 
@@ -17,6 +19,8 @@ const BLOCK = 4096;
 let logger = null;
 let handle = null;
 let idb = null;
+/** A frame failed. Recording a later one would leave a gap behind its ack. */
+let refusing = false;
 
 const post = (msg, transfer) => self.postMessage(msg, transfer ?? []);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -76,7 +80,7 @@ function tx(mode, fn) {
     const t = idb.transaction(STORE, mode, { durability: 'strict' });
     const result = fn(t.objectStore(STORE));
     t.oncomplete = () => resolve(result.result);
-    t.onerror = () => reject(t.error);
+    // A failed request aborts the transaction, and only then is t.error set.
     t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
   });
 }
@@ -110,9 +114,12 @@ async function status() {
 const handlers = {
   async start() {
     const wasm = await (await fetch('live.wasm')).arrayBuffer();
-    idb = await openArchive();
     logger = await LiveLogger.load(wasm, { device, archive, log: (msg) => post({ type: 'log', msg }) });
+    // Flash first: its handle is exclusive, so only the logger that has the
+    // flash opens the archive. A second tab stops here, and holds nothing
+    // that could block this one's reset.
     await openFlash(logger.flashLen);
+    idb = await openArchive();
     const replayed = await logger.open();
     const sum = logger.x.lv_summary();
     const boots = new Float64Array(logger.x.memory.buffer, logger.x.lv_out_ptr(), sum)[2];
@@ -120,10 +127,13 @@ const handlers = {
   },
 
   async frames({ frames }) {
+    if (refusing) return; // queued before the page heard of the failure
+    refusing = true; // until this whole batch is stored
     for (const f of frames) {
       await logger.record(f);
       if (logger.coldWaiting) await logger.archiveCold();
     }
+    refusing = false;
     post({ type: 'ack', upTo: frames.at(-1).tick, stats: logger.stats() });
   },
 
@@ -150,24 +160,30 @@ const handlers = {
   },
 
   async reset() {
-    handle?.close();
-    handle = null;
-    idb?.close();
-    const root = await navigator.storage.getDirectory();
-    await root.removeEntry(FLASH).catch(() => {});
+    // Keep the flash handle until both are erased, so no other tab's logger
+    // can start in between.
+    idb.close();
     await new Promise((resolve, reject) => {
       const req = indexedDB.deleteDatabase(DB);
       req.onsuccess = resolve;
       req.onerror = () => reject(req.error);
-      req.onblocked = resolve;
+      // Not a failure: the delete goes ahead once the other connection closes.
+      req.onblocked = () => post({ type: 'log', msg: 'waiting for another tab to close the archive before erasing it' });
     });
+    handle.truncate(0); // openFlash fills an empty file with erased flash
+    handle.flush();
+    handle.close();
+    handle = null;
     post({ type: 'reset' });
   },
 };
+
+// Chromium's QuotaExceededError has a name and no message.
+const describe = (err) => err?.message || err?.name || String(err);
 
 let queue = Promise.resolve();
 self.onmessage = (e) => {
   queue = queue
     .then(() => handlers[e.data.type](e.data))
-    .catch((err) => post({ type: 'error', message: String(err?.message ?? err), during: e.data.type }));
+    .catch((err) => post({ type: 'error', message: describe(err), during: e.data.type }));
 };
