@@ -5,14 +5,16 @@ use smop::prelude::*;
 use crate::gates;
 use crate::run::{self, cargo, cargo_in, clippy_in, root, step};
 
-/// `fmt`: the library and this xtask are formatted.
+/// `fmt`: the library and this xtask are formatted, and the changelog
+/// files and ADRs can be folded at release.
 pub fn fmt() -> Result<()> {
     step("cargo fmt --check (library)", || {
         cargo().args(["fmt", "--all", "--check"]).run()
     })?;
     step("cargo fmt --check (xtask)", || {
         cargo_in("xtask").args(["fmt", "--check"]).run()
-    })
+    })?;
+    step("changelog files and ADR index", crate::notes::check)
 }
 
 /// `clippy`: the library's lints and docs, then this xtask's lints and
