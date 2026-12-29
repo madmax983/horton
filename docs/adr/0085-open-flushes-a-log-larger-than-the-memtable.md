@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: `open()` writes a log that outgrows the memtable (an update made it smaller) to one level-0 table by an external sort over the log, in one manifest commit; without room it returns `NeedsCompaction` and `compact_step` runs on the closed handle (issue #147)
+
 ## Context
 
 `open()` replayed the whole log into the memtable and reported any

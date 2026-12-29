@@ -29,6 +29,9 @@
 //!    [`model_ttl_emit_tombstone`] pins compaction's purge emission:
 //!    an expired value becomes a tombstone at the same sequence number —
 //!    never a silent drop (see its docs for why the drop is unsound).
+//!    [`model_archive_reveals`] is the same concern for an archive: a
+//!    table leaves only if no read, at any `now`, goes from missing to
+//!    an older value.
 //! 4. **Tight compaction never grows the region.** A job admitted with
 //!    fewer free slots than its estimate commits an output only when its
 //!    committed outputs do not exceed its retired inputs.
@@ -341,6 +344,26 @@ pub fn model_visible_value(
 #[must_use]
 pub const fn model_ttl_emit_tombstone(expire_at: u64, purge_before: u64) -> bool {
     expire_at != 0 && expire_at <= purge_before
+}
+
+/// Models the archive review's rule for one key in one view (ADR-0079):
+/// whether removing a table can turn a missing key into a present one.
+///
+/// `before` and `after` are the key's visible value with the table and
+/// without it, given as the value's `expire_at` (0 = never expires);
+/// `None` when the key is absent or deleted. The rule needs no clock: it
+/// is `true` iff *some* `now` reads the key as missing before and as a
+/// value after. For two values that takes an older one that outlives the
+/// newer: from the newer's expiry on, the older one would show through.
+///
+/// The archive review calls this function, so the model is the code.
+#[must_use]
+pub const fn model_archive_reveals(before: Option<u64>, after: Option<u64>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(newer), Some(older)) => newer != 0 && (older == 0 || older > newer),
+    }
 }
 
 /// Models the commit rule of a tight compaction job (ADR-0015).
@@ -839,6 +862,26 @@ mod tests {
         assert!(!model_ttl_emit_tombstone(101, 100));
         assert!(!model_ttl_emit_tombstone(0, u64::MAX));
         assert!(!model_ttl_emit_tombstone(100, 0));
+    }
+
+    /// The clock-free rule against its definition, over every pair of
+    /// states with expiries up to 5 and every `now` past them.
+    #[test]
+    fn archive_reveals_iff_some_now_goes_from_missing_to_present() {
+        let states = || core::iter::once(None).chain((0..=5u64).map(Some));
+        let live = |v: Option<u64>, now: u64| v.is_some_and(|e| e == 0 || e > now);
+        for before in states() {
+            for after in states() {
+                let want = (0..=6).any(|now| !live(before, now) && live(after, now));
+                assert_eq!(
+                    model_archive_reveals(before, after),
+                    want,
+                    "before {before:?}, after {after:?}"
+                );
+            }
+        }
+        assert!(model_archive_reveals(Some(u64::MAX), Some(0)));
+        assert!(!model_archive_reveals(Some(u64::MAX), Some(u64::MAX)));
     }
 
     #[test]

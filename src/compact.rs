@@ -213,12 +213,19 @@ pub struct Compaction<
     /// inputs and targets share one node — so every tombstone piece the
     /// merge drops is from this node.
     pub(crate) job_node: u32,
-    /// Maximum `seal_wall` over the job's inputs and targets: a
-    /// conservative upper bound for any dropped piece's wall. Using it in
-    /// place of the piece's true wall can only keep tombstones, never
-    /// drop unsoundly (a drop under the overestimate implies the drop
-    /// under the true wall).
+    /// Maximum `seal_wall` over the job's inputs and targets: the wall
+    /// of its outputs. Read when the job starts and again before each
+    /// output commits, because `stamp_table` may fill in an input's wall
+    /// while the job runs (issue #135).
     pub(crate) job_max_wall: u64,
+    /// An upper bound on the wall of any version in the job, for the
+    /// tombstone-drop gates: `job_max_wall` at the start, or `u64::MAX`
+    /// when a later stamp could still raise an input's wall. Using it in
+    /// place of a piece's true wall can only keep tombstones, never drop
+    /// unsoundly (a drop under the overestimate implies the drop under
+    /// the true wall). Fixed for the job: a merge quantum may run
+    /// detached from the `Db`.
+    pub(crate) job_drop_wall: u64,
     /// The job is *tight*: it did not get its estimate (plus the reserve,
     /// for a request), or it rewrites tables in place. It commits an output only when its
     /// committed outputs do not exceed its retired inputs
@@ -351,7 +358,8 @@ pub struct Compaction<
     pub(crate) meta_blocks: u64,
 }
 
-/// Where a scratch's job stands. `Split`, `Exhausted` and `Failed` are
+/// Where a scratch's job stands. `InStep` is left by a step whose future
+/// was dropped. `Split`, `Exhausted` and `Failed` are
 /// left by a detached merge quantum
 /// ([`Compaction::merge_detached`]) for the next
 /// [`Db::compact_step`](crate::db::Db::compact_step) to act on: the `Db`
@@ -363,6 +371,12 @@ pub(crate) enum State {
     Idle,
     /// A job is set up and its next step is a merge quantum.
     Merging,
+    /// A step or a detached quantum of the job is running. Between calls it
+    /// means that one's future was dropped at a device wait, with the
+    /// merge part way through a change to its cursors, its writer or its
+    /// output: the job cannot go on, and the next step abandons it
+    /// (ADR-0088).
+    InStep,
     /// A detached quantum found the output full at a key boundary.
     Split,
     /// A detached quantum exhausted every input.
@@ -520,6 +534,7 @@ impl<
             outside_foreign_min: (u64::MAX, u32::MAX),
             job_node: 0,
             job_max_wall: 0,
+            job_drop_wall: 0,
             tight: false,
             manual: false,
             outputs: 0,
@@ -595,6 +610,7 @@ impl<
         self.outside_foreign_min = (u64::MAX, u32::MAX);
         self.job_node = 0;
         self.job_max_wall = 0;
+        self.job_drop_wall = 0;
         self.tight = false;
         self.manual = false;
         self.outputs = 0;
@@ -664,6 +680,11 @@ impl<
     /// stands; this check turns the common way of breaking it from lost
     /// data into lost work (ADR-0066).
     ///
+    /// The future may be dropped at a device wait (ADR-0088). The job's
+    /// uncommitted output is then given up: [`wants_merge`](Self::wants_merge)
+    /// is false, and the next `compact_step` with this scratch selects
+    /// afresh.
+    ///
     /// # Errors
     ///
     /// As a merge step of `compact_step`: [`Error::CorruptBlock`] on a
@@ -687,8 +708,13 @@ impl<
             self.state = State::Failed;
             return Ok(Detached::NeedsDb);
         }
+        // Until the quantum returns: see `State::InStep`.
+        self.state = State::InStep;
         match self.merge_step(device, manifest).await {
-            Ok(MergeOutcome::More) => Ok(Detached::More),
+            Ok(MergeOutcome::More) => {
+                self.state = State::Merging;
+                Ok(Detached::More)
+            }
             Ok(MergeOutcome::Split) => {
                 self.state = State::Split;
                 Ok(Detached::NeedsDb)
@@ -1452,10 +1478,10 @@ impl<
     /// Whether every foreign table over the job's range is newer than the
     /// job's tombstones, which then hide nothing in any of them.
     pub(crate) const fn foreign_clear(&self) -> bool {
-        // `(job_max_wall, job_node) < (w, n)` spelled out: tuple `<` is
+        // `(job_drop_wall, job_node) < (w, n)` spelled out: tuple `<` is
         // not const.
         let (w, n) = self.outside_foreign_min;
-        self.job_max_wall < w || (self.job_max_wall == w && self.job_node < n)
+        self.job_drop_wall < w || (self.job_drop_wall == w && self.job_node < n)
     }
 
     /// Whether an older foreign table holds, or may hold, the key at
@@ -2544,8 +2570,9 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
         init_cursor(self.device, raw, tref, &mut self.cur).await
     }
 
-    /// The parked entry's key, sequence, and tombstone flag, or `None`
-    /// when the table is exhausted.
+    /// The parked entry's key, its sequence, and whether it can make the
+    /// key read as missing (a tombstone, or a value with an expiry), or
+    /// `None` when the table is exhausted.
     #[must_use]
     pub(crate) fn head(&self) -> Option<(&[u8], u64, bool)> {
         if !self.cur.live {
@@ -2554,7 +2581,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
         Some((
             &self.cur.key[..self.cur.key_len],
             self.cur.seq,
-            self.cur.tombstone,
+            self.cur.tombstone || self.cur.expire_at != 0,
         ))
     }
 

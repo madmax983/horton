@@ -63,6 +63,9 @@ pub enum Lie {
 pub struct Faults {
     /// A device call returns `Pending` before doing anything.
     pub pending: u32,
+    /// A block write that returns `Pending` has started: all or part of
+    /// it may be on the medium already, should its caller drop it.
+    pub pending_starts: bool,
     /// A block read fails.
     pub read_err: u32,
     /// A block write (or a NOR erase or program) fails, landing nothing,
@@ -80,6 +83,7 @@ pub struct Faults {
 impl Faults {
     pub const NONE: Self = Self {
         pending: 0,
+        pending_starts: false,
         read_err: 0,
         write_err: 0,
         flush_err: 0,
@@ -182,6 +186,29 @@ impl World {
             self.stats.pendings += 1;
         }
         hit
+    }
+
+    /// A write of `buf` to block `id` is about to report `Pending`: half
+    /// of them have landed something by then.
+    fn start_write(&mut self, id: u64, buf: &[u8]) {
+        if !self.faults.pending_starts || self.rng.below(2) == 0 {
+            return;
+        }
+        let cut = self.random_cut();
+        if matches!(self.medium, Medium::Nor) {
+            let a = self.range(id).expect("in range").start;
+            match cut {
+                Cut::Lost => self.partial_erase(a),
+                Cut::Landed => self.durable[a..a + self.block].copy_from_slice(buf),
+                Cut::Torn | Cut::TornInPlace => self.land(id, buf, Cut::Torn),
+            }
+        } else if matches!(self.medium, Medium::Block { volatile: true }) {
+            if matches!(cut, Cut::Landed) {
+                self.cache.push((id, buf.to_vec()));
+            }
+        } else {
+            self.land(id, buf, cut);
+        }
     }
 
     fn range(&self, id: u64) -> Option<core::ops::Range<usize>> {
@@ -307,6 +334,7 @@ impl World {
             return Poll::Ready(Err(SimError::PowerLost));
         }
         if self.pending() {
+            self.start_write(id, buf);
             return Poll::Pending;
         }
         assert!(
@@ -627,6 +655,7 @@ impl<const B: usize, const N: usize> BlockDevice for NorHandle<B, N> {
         buf: &[u8],
     ) -> Poll<Result<(), Self::Error>> {
         if self.pending() {
+            self.world.borrow_mut().start_write(id, buf);
             return Poll::Pending;
         }
         self.inner.poll_write_block(cx, id, buf)

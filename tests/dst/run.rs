@@ -3,10 +3,13 @@
 // `SimCompaction`, `SimTables`, `SimProbe`, `SimScratch`), its sizes
 // (`BLOCK`, `KEY_MAX`, `VAL_MAX`, `DEVICE_BLOCKS`) and its `config()`.
 
+use core::cell::Cell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::rc::Rc;
 
 use horton::{Detached, Error, OpenReport, Progress, WriteBatch};
 
@@ -22,12 +25,16 @@ type Task<T> = Pin<Box<dyn Future<Output = T>>>;
 /// The writer op in flight: it holds the `Db` and hands it back.
 type WriterTask<D> = Task<(DbBox<D>, Out<D>)>;
 /// A detached merge quantum: it holds the scratch and hands it back.
-type MergeTask<D> = Task<(Box<SimCompaction>, Res<Detached, D>)>;
+type MergeTask<D> = Task<(Box<SimCompaction>, Option<Res<Detached, D>>)>;
+/// Tells a task to drop the call it is driving.
+type DropFlag = Rc<Cell<bool>>;
 
 /// Keys the workload writes; reads also probe two it never writes.
 const KEYS: usize = 40;
 /// Snapshots the workload holds at most.
 const SNAPS: usize = 3;
+/// Dropped or failed mutations with an open fate the workload lets gather.
+const MAYBES: usize = 4;
 /// Polls one writer op may take before the run counts as hung.
 const POLL_LIMIT: u64 = 2_000_000;
 
@@ -78,30 +85,69 @@ enum Out<D: SimDevice> {
     Unit(Res<(), D>),
     Compact(Box<SimCompaction>, Res<Progress, D>),
     Get(Res<Option<Vec<u8>>, D>),
+    /// The call was dropped at a device wait; a `compact_step` hands its
+    /// scratch back.
+    Dropped(Option<Box<SimCompaction>>),
 }
 
-fn writer<D: SimDevice + 'static>(mut db: DbBox<D>, op: Op) -> WriterTask<D> {
+/// Drives `f` until it finishes, or until `dropped` is set between two
+/// polls: then drops it, as a timeout would, and returns `None`.
+#[allow(clippy::future_not_send)] // the harness runs on one thread
+async fn unless_dropped<F: Future>(f: F, dropped: DropFlag) -> Option<F::Output> {
+    let mut f = Some(Box::pin(f));
+    core::future::poll_fn(move |cx| {
+        if dropped.get() {
+            f = None;
+        }
+        f.as_mut()
+            .map_or(Poll::Ready(None), |f| f.as_mut().poll(cx).map(Some))
+    })
+    .await
+}
+
+fn writer<D: SimDevice + 'static>(mut db: DbBox<D>, op: Op, dropped: DropFlag) -> WriterTask<D> {
     Box::pin(async move {
-        let out = match op {
-            Op::Open => Out::Open(db.open().await),
-            Op::Put(k, v) => Out::Seq(db.put(&k, &v).await),
-            Op::PutTtl(k, v, e) => Out::Seq(db.put_with_ttl(&k, &v, e).await),
-            Op::Delete(k) => Out::Seq(db.delete(&k).await),
-            Op::DeleteRange(a, b) => Out::Seq(db.delete_range(&a, &b).await),
-            Op::Batch(b) => Out::Seq(db.write(&b).await),
-            Op::Flush => Out::Unit(db.flush().await),
-            Op::Compact(mut c) => {
-                let r = db.compact_step(&mut c).await;
-                Out::Compact(c, r)
-            }
-            Op::Get { key, max_seq, now } => {
-                let mut buf = vec![0u8; VAL_MAX];
-                let r = db.get_at_with_time(&key, &mut buf, max_seq, now).await;
-                Out::Get(r.map(|n| n.map(|n| buf[..n].to_vec())))
-            }
+        // The scratch stays out here, so a dropped step leaves it behind.
+        let mut op = op;
+        let out = unless_dropped(call(&mut db, &mut op), dropped).await;
+        let scratch = match op {
+            Op::Compact(c) => Some(c),
+            _ => None,
+        };
+        let out = match (out, scratch) {
+            (None, c) => Out::Dropped(c),
+            (Some(Called::Step(r)), Some(c)) => Out::Compact(c, r),
+            (Some(Called::Out(out)), _) => out,
+            (Some(Called::Step(_)), None) => unreachable!("a step has a scratch"),
         };
         (db, out)
     })
+}
+
+/// What [`call`] returned: a step's result still lacks its scratch.
+enum Called<D: SimDevice> {
+    Out(Out<D>),
+    Step(Res<Progress, D>),
+}
+
+/// The one `Db` call of `op`.
+#[allow(clippy::future_not_send)] // the harness runs on one thread
+async fn call<D: SimDevice>(db: &mut SimDb<D>, op: &mut Op) -> Called<D> {
+        Called::Out(match op {
+            Op::Open => Out::Open(db.open().await),
+            Op::Put(k, v) => Out::Seq(db.put(k, v).await),
+            Op::PutTtl(k, v, e) => Out::Seq(db.put_with_ttl(k, v, *e).await),
+            Op::Delete(k) => Out::Seq(db.delete(k).await),
+            Op::DeleteRange(a, b) => Out::Seq(db.delete_range(a, b).await),
+            Op::Batch(b) => Out::Seq(db.write(b).await),
+            Op::Flush => Out::Unit(db.flush().await),
+            Op::Compact(c) => return Called::Step(db.compact_step(c).await),
+            Op::Get { key, max_seq, now } => {
+                let mut buf = vec![0u8; VAL_MAX];
+                let r = db.get_at_with_time(key, &mut buf, *max_seq, *now).await;
+                Out::Get(r.map(|n| n.map(|n| buf[..n].to_vec())))
+            }
+        })
 }
 
 /// A detached point read (ADR-0018): the probe was taken from the `Db`;
@@ -136,11 +182,12 @@ fn merger<D: SimDevice + 'static>(
     world: &Shared,
     db: &SimDb<D>,
     mut c: Box<SimCompaction>,
+    dropped: DropFlag,
 ) -> MergeTask<D> {
     let manifest = Box::new(*db.manifest());
     let mut dev = D::open(world);
     Box::pin(async move {
-        let r = c.merge_detached(&mut dev, &manifest).await;
+        let r = unless_dropped(c.merge_detached(&mut dev, &manifest), dropped).await;
         (c, r)
     })
 }
@@ -161,8 +208,9 @@ struct Sim<D: SimDevice> {
     model: Model,
     now: u64,
     tag: u32,
-    /// A mutation whose fate is open.
-    maybe: Option<Maybe>,
+    /// Mutations whose fate is open, oldest first: at most
+    /// [`MAYBES`] before the workload must flush.
+    maybe: Vec<Maybe>,
     /// The writer op in flight, as a mutation, until it returns.
     inflight: Option<Maybe>,
     /// Writes are held back until a flush succeeds.
@@ -177,6 +225,9 @@ struct Sim<D: SimDevice> {
     writer: Option<WriterTask<D>>,
     readers: Vec<Reader<D>>,
     merge: Option<MergeTask<D>>,
+    /// Set to drop the writer op, or the merge quantum, in flight.
+    drop_writer: DropFlag,
+    drop_merge: DropFlag,
     /// The attached read in flight: its key and what it must return.
     get_want: Option<(Vec<u8>, Option<Vec<u8>>)>,
     ops: u64,
@@ -205,7 +256,7 @@ impl<D: SimDevice + 'static> Sim<D> {
             model: Model::default(),
             now: 1,
             tag: 0,
-            maybe: None,
+            maybe: Vec::new(),
             inflight: None,
             must_flush: false,
             must_compact: false,
@@ -216,6 +267,8 @@ impl<D: SimDevice + 'static> Sim<D> {
             writer: None,
             readers: Vec::new(),
             merge: None,
+            drop_writer: DropFlag::default(),
+            drop_merge: DropFlag::default(),
             get_want: None,
             ops: 0,
             no_room: 0,
@@ -408,7 +461,7 @@ impl<D: SimDevice + 'static> Sim<D> {
         }
         if let Some(m) = self.inflight.take() {
             trace::note(format!("{} was in flight: its fate is open", m.what));
-            self.maybe = Some(m);
+            self.maybe.push(m);
         }
         self.writer = None;
         self.readers.clear();
@@ -433,7 +486,7 @@ impl<D: SimDevice + 'static> Sim<D> {
             // Read flips strike during open too: recovery reads a block
             // that fails its check again before it believes it (ADR-0061,
             // issue #112).
-            let (db, out) = Self::drive_alone(writer(db, Op::Open));
+            let (db, out) = Self::drive_alone(writer(db, Op::Open, DropFlag::default()));
             if !self.powered() {
                 trace::note("power died during open".into());
                 self.crash();
@@ -467,36 +520,43 @@ impl<D: SimDevice + 'static> Sim<D> {
         true
     }
 
-    /// Decides a mutation's fate from what the reopened store holds:
-    /// all of it or none of it, never part.
+    /// Decides the open mutations' fates from what the reopened store
+    /// holds: each landed whole or not at all, never in part.
     fn resolve_maybe(&mut self) {
-        let Some(m) = self.maybe.take() else {
+        let open = core::mem::take(&mut self.maybe);
+        if open.is_empty() {
             return;
-        };
-        let seen = self.observe();
-        let without = Self::matches(&self.model, &seen, self.now);
-        let mut with_model = self.model.clone();
-        with_model.apply(m.base, &m.effects);
-        let with = Self::matches(&with_model, &seen, self.now);
-        match (without, with) {
-            (None, _) => {
-                self.cov("open fate: did not land");
-                trace::note(format!("{} did not land", m.what));
-            }
-            (Some(_), None) => {
-                self.cov("open fate: landed");
-                trace::note(format!("{} landed", m.what));
-                self.model = with_model;
-            }
-            (Some(a), Some(b)) => fail(
-                "reopen",
-                &format!(
-                    "{} landed in part, or acknowledged data is gone\n  \
-                     against the model without it: {a}\n  with it: {b}",
-                    m.what
-                ),
-            ),
         }
+        let seen = self.observe();
+        let mut why = String::new();
+        // Every subset of them, the one where none landed first.
+        for landed in 0u32..1 << open.len() {
+            let mut model = self.model.clone();
+            for (i, m) in open.iter().enumerate() {
+                if landed & (1 << i) != 0 {
+                    model.apply(m.base, &m.effects);
+                }
+            }
+            let Some(diff) = Self::matches(&model, &seen, self.now) else {
+                for (i, m) in open.iter().enumerate() {
+                    if landed & (1 << i) == 0 {
+                        self.cov("open fate: did not land");
+                        trace::note(format!("{} did not land", m.what));
+                    } else {
+                        self.cov("open fate: landed");
+                        trace::note(format!("{} landed", m.what));
+                    }
+                }
+                self.model = model;
+                return;
+            };
+            let _ = write!(why, "\n  with fates {landed:#b}: {diff}");
+        }
+        let what: Vec<&str> = open.iter().map(|m| m.what.as_str()).collect();
+        fail(
+            "reopen",
+            &format!("{what:?} landed in part, or acknowledged data is gone{why}"),
+        );
     }
 
     /// Polls one task, chosen by the seed, to completion of the poll.
@@ -515,6 +575,8 @@ impl<D: SimDevice + 'static> Sim<D> {
                     self.writer = None;
                     self.db = Some(db);
                     self.writer_done(out);
+                } else if self.drops() {
+                    self.drop_writer.set(true);
                 }
                 return;
             }
@@ -532,7 +594,15 @@ impl<D: SimDevice + 'static> Sim<D> {
         if let Poll::Ready((c, r)) = self.merge.as_mut().expect("some").as_mut().poll(&mut cx) {
             self.merge = None;
             self.merge_done(c, r);
+        } else if self.drops() {
+            self.drop_merge.set(true);
         }
+    }
+
+    /// Whether the caller drops the call that just returned `Pending`.
+    /// Draws nothing in a seed that drops none, so those replay as before.
+    const fn drops(&mut self) -> bool {
+        self.plan.drop_call > 0 && self.rng.below(1000) < self.plan.drop_call as u64
     }
 
     /// Runs one future alone to completion (or until the power dies).
@@ -578,7 +648,8 @@ impl<D: SimDevice + 'static> Sim<D> {
             what: name,
         });
         let db = self.db.take().expect("the Db is home");
-        self.writer = Some(writer(db, op));
+        self.drop_writer = DropFlag::default();
+        self.writer = Some(writer(db, op, self.drop_writer.clone()));
     }
 
     /// Starts a writer op, a detached read or a detached merge.
@@ -604,7 +675,8 @@ impl<D: SimDevice + 'static> Sim<D> {
             // The job's merge leaves the `Db` (ADR-0024).
             let c = self.scratch.take().expect("home");
             trace::note("detached merge quantum".into());
-            self.merge = Some(merger(&self.world, self.db(), c));
+            self.drop_merge = DropFlag::default();
+            self.merge = Some(merger(&self.world, self.db(), c, self.drop_merge.clone()));
             return;
         }
         let base = self.db().next_seq() + 1;
@@ -759,7 +831,7 @@ impl<D: SimDevice + 'static> Sim<D> {
                     Err(e) if is_sim::<D>(&e, SimError::Transient) => {
                         self.cov("mutation failed: device error");
                         trace::note(format!("< {}: {e:?}; fate open until a flush", m.what));
-                        self.maybe = Some(m);
+                        self.maybe.push(m);
                         self.must_flush = true;
                     }
                     Err(e) => fail(&m.what, &format!("{e:?}")),
@@ -771,7 +843,7 @@ impl<D: SimDevice + 'static> Sim<D> {
                     trace::note("< flush: ok".into());
                     self.must_flush = false;
                     self.no_room = 0;
-                    if let Some(m) = self.maybe.take() {
+                    for m in core::mem::take(&mut self.maybe) {
                         self.cov("open fate: retired by a flush");
                         trace::note(format!("{} is past the WAL head: it did not land", m.what));
                     }
@@ -800,7 +872,7 @@ impl<D: SimDevice + 'static> Sim<D> {
                 }
                 Err(e) if self.tolerable(&e) => {
                     trace::note(format!("< flush: {e:?}"));
-                    self.must_flush = self.must_flush || self.maybe.is_some();
+                    self.must_flush = self.must_flush || !self.maybe.is_empty();
                 }
                 Err(e) => fail("flush", &format!("{e:?}")),
             },
@@ -820,6 +892,25 @@ impl<D: SimDevice + 'static> Sim<D> {
                         self.job_active = false;
                     }
                     Err(e) => fail("compact_step", &format!("{e:?}")),
+                }
+            }
+            Out::Dropped(c) => {
+                trace::note("< the call was dropped".into());
+                self.get_want = None;
+                if let Some(c) = c {
+                    self.cov("compact_step: dropped");
+                    self.scratch = Some(c);
+                    self.job_active = false;
+                } else if let Some(m) = inflight {
+                    // As after a device error: a reopen tells.
+                    self.cov("mutation dropped");
+                    // Its keys read as if it never ran.
+                    self.check_keys(&m.effects, &m.what);
+                    self.maybe.push(m);
+                    // Mostly the host writes on without a flush.
+                    self.must_flush = self.maybe.len() >= MAYBES || self.rng.below(4) == 0;
+                } else {
+                    self.cov("flush or get: dropped");
                 }
             }
             Out::Get(r) => {
@@ -885,11 +976,16 @@ impl<D: SimDevice + 'static> Sim<D> {
         }
     }
 
-    fn merge_done(&mut self, c: Box<SimCompaction>, r: Res<Detached, D>) {
+    fn merge_done(&mut self, c: Box<SimCompaction>, r: Option<Res<Detached, D>>) {
         self.scratch = Some(c);
         if !self.powered() {
             return;
         }
+        let Some(r) = r else {
+            self.cov("detached merge quantum: dropped");
+            trace::note("< the merge quantum was dropped".into());
+            return;
+        };
         match r {
             Ok(d) => {
                 self.cov("detached merge quantum");
