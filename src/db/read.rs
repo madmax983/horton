@@ -350,6 +350,11 @@ impl<
         now: u64,
         exclude: Option<u32>,
     ) -> Result<Option<PointHit>, Error<R::Error>> {
+        if self.manifest.several_nodes_over(key, exclude) {
+            self.merge_nodes(key, max_seq, acc, scratch, decomp, exclude)
+                .await?;
+            return Self::answer(acc, val_buf, now);
+        }
         // Level 0, newest table first: its tables overlap, and newer tables
         // hold higher sequence numbers. Deeper levels in order:
         // highest-version-wins keeps the result exact however tables are
@@ -365,6 +370,140 @@ impl<
                 }
             }
         }
+        Self::answer(acc, val_buf, now)
+    }
+
+    /// The table phase for a key that tables of several nodes cover: each
+    /// node's newest version first, by sequence and with its range
+    /// tombstones, then the newest of those by `(seal_wall, node_id)`. A
+    /// running winner over all the tables would depend on their order
+    /// (ADR-0094, issue #171). `acc` carries what the memtable held, and
+    /// leaves with the winner.
+    ///
+    /// The value is read once the winner is known, so the merge holds one
+    /// spare value buffer, as `consider_table` does.
+    async fn merge_nodes(
+        &self,
+        key: &[u8],
+        max_seq: u64,
+        acc: &mut ReadAcc<VAL_MAX>,
+        scratch: &mut [u8; BLOCK],
+        decomp: &mut [u8; BLOCK],
+        exclude: Option<u32>,
+    ) -> Result<(), Error<R::Error>> {
+        // The winner so far: its version, and the table that holds its
+        // value. The memtable's versions are its node's newest.
+        let mem = if version_gt(acc.cover_ver, acc.best_ver) {
+            acc.cover_ver
+        } else {
+            acc.best_ver
+        };
+        let mut winner = mem;
+        let mut value_in: Option<&TableRef<KEY_MAX>> = None;
+        let mut from_table = false;
+        let mut node = None;
+        while let Some((n, wall)) = self.manifest.next_node_over(key, node, exclude) {
+            node = Some(n);
+            // Not one version of this node can win.
+            if !version_gt(Version::table(n, wall, u64::MAX), winner) {
+                continue;
+            }
+            // The memtable holds its own node's newest versions, as a rule.
+            let mut newest = if n == mem.node { mem } else { Version::ZERO };
+            let mut holder = None;
+            for tref in self.manifest.tables() {
+                if tref.node_id != n
+                    || Some(tref.id) == exclude
+                    || tref.max_seq <= newest.seq
+                    || !tref.covers(key)
+                {
+                    continue;
+                }
+                let (point, cover) = self
+                    .versions_in(tref, key, max_seq, scratch, decomp)
+                    .await?;
+                if let Some((seq, is_value)) = point
+                    && seq > newest.seq
+                {
+                    newest = Version::table(n, tref.seal_wall, seq);
+                    holder = is_value.then_some(tref);
+                }
+                if let Some(seq) = cover
+                    && seq > newest.seq
+                {
+                    newest = Version::table(n, tref.seal_wall, seq);
+                    holder = None;
+                }
+            }
+            if version_gt(newest, winner) {
+                winner = newest;
+                value_in = holder;
+                from_table = true;
+            }
+        }
+        if !from_table {
+            return Ok(());
+        }
+        acc.clear();
+        acc.best_ver = winner;
+        acc.best = Best::Tombstone;
+        if let Some(tref) = value_in
+            && let sstable::Lookup::Value { len, expire_at, .. } = self
+                .reader(tref)?
+                .lookup_at(scratch, decomp, key, &mut acc.stage, max_seq)
+                .await?
+        {
+            acc.best = Best::Value(len);
+            acc.best_expire_at = expire_at;
+        }
+        Ok(())
+    }
+
+    /// What `tref` holds for `key` at/below `max_seq`: the sequence of its
+    /// newest point version and whether that is a value, and the sequence
+    /// of its newest covering range tombstone.
+    #[allow(clippy::type_complexity)] // two optional facts, read once by `merge_nodes`.
+    async fn versions_in(
+        &self,
+        tref: &TableRef<KEY_MAX>,
+        key: &[u8],
+        max_seq: u64,
+        scratch: &mut [u8; BLOCK],
+        decomp: &mut [u8; BLOCK],
+    ) -> Result<(Option<(u64, bool)>, Option<u64>), Error<R::Error>> {
+        let reader = self.reader(tref)?;
+        let mut spare = [0u8; VAL_MAX];
+        let point = match reader
+            .lookup_at(scratch, decomp, key, &mut spare, max_seq)
+            .await?
+        {
+            sstable::Lookup::Value { seq, .. } => Some((seq, true)),
+            sstable::Lookup::Tombstone { seq } => Some((seq, false)),
+            sstable::Lookup::Missing => None,
+        };
+        let cover = if reader.rdel_blocks() > 0 {
+            reader.covering_rdel_seq(scratch, key, max_seq).await?
+        } else {
+            None
+        };
+        Ok((point.filter(|&(seq, _)| seq <= max_seq), cover))
+    }
+
+    /// The reader of table `tref`, from the manifest record with no I/O:
+    /// the footer says nothing the record does not.
+    fn reader(
+        &self,
+        tref: &TableRef<KEY_MAX>,
+    ) -> Result<sstable::TableReader<'a, R, BLOCK, BLOOM_BYTES>, Error<R::Error>> {
+        sstable::TableReader::from_ref(self.device, self.cache, tref)
+    }
+
+    /// The read's answer once `acc` holds the winner.
+    fn answer(
+        acc: &ReadAcc<VAL_MAX>,
+        val_buf: &mut [u8],
+        now: u64,
+    ) -> Result<Option<PointHit>, Error<R::Error>> {
         match acc.best {
             Best::Missing | Best::Tombstone => Ok(None),
             Best::Value(len) => {
@@ -408,10 +547,7 @@ impl<
         if !tref.covers(key) || !version_gt(bound, acc.best_ver) {
             return Ok(());
         }
-        // From the manifest record, with no I/O: the footer says nothing
-        // the record does not.
-        let reader =
-            sstable::TableReader::<R, BLOCK, BLOOM_BYTES>::from_ref(self.device, self.cache, tref)?;
+        let reader = self.reader(tref)?;
         // A hit wins if it is visible at `max_seq` and newer than the
         // best so far.
         let wins = |seq: u64, best: Version| {

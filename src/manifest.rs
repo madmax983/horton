@@ -494,6 +494,52 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         &self.flat()[..self.live()]
     }
 
+    /// Whether tables of more than one node are live. Only then can a key
+    /// have versions of several nodes, which a read merges node by node
+    /// (ADR-0094).
+    pub(crate) fn has_several_nodes(&self) -> bool {
+        let mut tables = self.tables().iter();
+        tables
+            .next()
+            .is_some_and(|first| tables.any(|t| t.node_id != first.node_id))
+    }
+
+    /// The first node after `after`, in id order, with a table that
+    /// covers `key`, and the greatest wall of its tables there: nothing
+    /// the node holds for `key` in them ranks above it. The table
+    /// `exclude` is left out. Repeated from `None`, this visits every
+    /// such node once.
+    pub(crate) fn next_node_over(
+        &self,
+        key: &[u8],
+        after: Option<u32>,
+        exclude: Option<u32>,
+    ) -> Option<(u32, u64)> {
+        let mut next: Option<(u32, u64)> = None;
+        for t in self.tables() {
+            if after.is_some_and(|a| t.node_id <= a)
+                || next.is_some_and(|(n, _)| t.node_id > n)
+                || Some(t.id) == exclude
+                || !t.covers(key)
+            {
+                continue;
+            }
+            next = match next {
+                Some((n, wall)) if n == t.node_id => Some((n, wall.max(t.seal_wall))),
+                _ => Some((t.node_id, t.seal_wall)),
+            };
+        }
+        next
+    }
+
+    /// Whether tables of more than one node cover `key`.
+    pub(crate) fn several_nodes_over(&self, key: &[u8], exclude: Option<u32>) -> bool {
+        self.has_several_nodes()
+            && self
+                .next_node_over(key, None, exclude)
+                .is_some_and(|(n, _)| self.next_node_over(key, Some(n), exclude).is_some())
+    }
+
     /// Pool entries still free.
     #[must_use]
     pub fn free_refs(&self) -> usize {

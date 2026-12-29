@@ -455,12 +455,8 @@ impl Rig {
         }
 
         // Sometimes the table comes straight back, and so do the reads.
-        // (An ingest ends the jobs, so not every time.) Not with shared
-        // keys: the old table then merges with newer ones and takes their
-        // wall, and once a node's older version has the later wall, a get
-        // and a scan can pick different winners
-        // (issue #171, reached without an archive too).
-        if !self.mix.shared_keys && self.rng.next_bounded(4) == 0 {
+        // (An ingest ends the jobs, so not every time.)
+        if self.rng.next_bounded(4) == 0 {
             match block_on(self.db.ingest_table(&sealed, &remote, 0)) {
                 Ok(_) => {
                     for ((_, was), old) in self.views.iter_mut().zip(old) {

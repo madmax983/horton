@@ -48,6 +48,10 @@
 //! 6. **A dropped tombstone hides nothing in another node's table**
 //!    (ADR-0070). [`model_foreign_drop_ok`] is the rule: every foreign
 //!    table that holds a covered key is newer than the tombstone.
+//! 7. **One key has one winner across nodes** (ADR-0094). Each node's
+//!    highest sequence first, then the greatest `(seal_wall, node_id)`
+//!    among those. [`model_node_winner`] is the rule; it does not depend
+//!    on the order the versions are visited in.
 
 /// One key-version in the model: a mutation's sequence number and whether
 /// it was a deletion.
@@ -174,6 +178,46 @@ pub const fn model_may_drop_tombstone(
     oldest_snapshot: u64,
 ) -> bool {
     bottommost && tomb_seq < oldest_snapshot
+}
+
+/// One version of a key in a store that holds several nodes' tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeVersion {
+    /// The node that wrote it.
+    pub node: u32,
+    /// The seal wall of the table that holds it.
+    pub wall: u64,
+    /// The node's sequence number for it.
+    pub seq: u64,
+}
+
+/// Models the winner among one key's visible versions from several nodes.
+///
+/// The rule of ADR-0094: of each node only the version with the highest sequence
+/// counts, and of those the greatest `(wall, node)` wins. Point and range
+/// tombstones are versions like any other. Sequence 0 is reserved and
+/// never wins. Returns the winner's index.
+///
+/// Properties (see the tests): the winner does not depend on the order of
+/// `versions`; with one node it is the highest sequence; and where no
+/// node's walls run against its sequences, it is the version that beats
+/// every other under `version::version_gt`.
+#[must_use]
+pub fn model_node_winner(versions: &[NodeVersion]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, v) in versions.iter().enumerate() {
+        let newest_of_node =
+            v.seq != 0 && versions.iter().all(|u| u.node != v.node || u.seq <= v.seq);
+        if newest_of_node
+            && best.is_none_or(|b| {
+                let b = versions[b];
+                (v.wall, v.node) > (b.wall, b.node)
+            })
+        {
+            best = Some(i);
+        }
+    }
+    best
 }
 
 /// Another node's table, as one tombstone of a compaction job sees it.
@@ -634,6 +678,84 @@ mod tests {
                         assert_ne!(read(Some(tomb), &older), read(None, &older), "{f:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Exhaustive over three versions with distinct sequences, two nodes
+    /// and three walls, in every order.
+    #[test]
+    fn node_winner_is_independent_of_order() {
+        let beats = |a: NodeVersion, b: NodeVersion| {
+            let v = |x: NodeVersion| crate::version::Version::table(x.node, x.wall, x.seq);
+            crate::version::version_gt(v(a), v(b))
+        };
+        let origins = [(1, 5), (1, 7), (1, 9), (2, 5), (2, 7), (2, 9)];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut cycles = 0;
+        for a in origins {
+            for b in origins {
+                for c in origins {
+                    let v = [(a, 1), (b, 2), (c, 3)].map(|((node, wall), seq)| NodeVersion {
+                        node,
+                        wall,
+                        seq,
+                    });
+                    let winner = v[model_node_winner(&v).unwrap()];
+                    for o in orders {
+                        let w = o.map(|i| v[i]);
+                        assert_eq!(w[model_node_winner(&w).unwrap()], winner, "{v:?}");
+                    }
+                    // The pairwise rule has a greatest version unless it
+                    // runs in a cycle, and this is it unless that version
+                    // is not its node's newest.
+                    let top = v
+                        .iter()
+                        .find(|x| v.iter().all(|y| x == &y || beats(**x, *y)));
+                    match top {
+                        Some(top) => assert_eq!(*top, winner, "{v:?}"),
+                        None => cycles += 1,
+                    }
+                }
+            }
+        }
+        assert!(cycles > 0, "the case the rule exists for");
+        let reserved = [NodeVersion {
+            node: 1,
+            wall: 9,
+            seq: 0,
+        }];
+        assert_eq!(model_node_winner(&reserved), None);
+        assert_eq!(model_node_winner(&[]), None);
+    }
+
+    /// Dropping a tombstone that both halves of the drop rule clear (no
+    /// older version of its own node is left, and every version of
+    /// another node is newer) leaves the winner's answer as it was.
+    #[test]
+    fn a_droppable_tombstone_is_never_missed() {
+        let tomb = NodeVersion {
+            node: 1,
+            wall: 7,
+            seq: 2,
+        };
+        for origins in [[(2, 9), (2, 8)], [(2, 8), (3, 7)], [(3, 9), (2, 7)]] {
+            for seqs in [[1, 3], [3, 1]] {
+                let f = [0, 1].map(|i| NodeVersion {
+                    node: origins[i].0,
+                    wall: origins[i].1,
+                    seq: seqs[i],
+                });
+                let without = model_node_winner(&f).map(|i| f[i]);
+                let with = [tomb, f[0], f[1]];
+                assert_eq!(model_node_winner(&with).map(|i| with[i]), without);
             }
         }
     }

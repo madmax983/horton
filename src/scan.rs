@@ -52,6 +52,9 @@ struct Source<
     /// False for a `Db` that has not been opened: its memtable and
     /// manifest are not the database's yet.
     open: bool,
+    /// Tables of more than one node are live, so a key's versions are
+    /// merged node by node. Set by a seek.
+    several_nodes: bool,
 }
 
 // Hand-written: a derive would demand `D: Copy`, and the device is only
@@ -108,6 +111,7 @@ impl<
             cache: Some(db.cache_port()),
             node_id: db.node_id(),
             open: db.is_open(),
+            several_nodes: false,
         }
     }
 
@@ -177,6 +181,92 @@ impl<
             }
         }
         Ok(false)
+    }
+
+    /// The next node after `after` with something that may cover `key`,
+    /// and the greatest wall its versions there can have. The memtable
+    /// counts as a table of the store's own node, newer than any other.
+    fn next_node_over(&self, key: &[u8], after: Option<u32>) -> Option<(u32, u64)> {
+        let next = self.manifest.next_node_over(key, after, None);
+        let own = self.node_id;
+        if after.is_none_or(|a| a < own) && next.is_none_or(|(n, _)| own <= n) {
+            return Some((own, u64::MAX));
+        }
+        next
+    }
+
+    /// `node`'s newest range tombstone at/below `max_seq` that covers
+    /// `key`, if it is newer than sequence `above`.
+    async fn node_cover(
+        &self,
+        key: &[u8],
+        max_seq: u64,
+        node: u32,
+        above: u64,
+        scratch: &mut [u8; BLOCK],
+    ) -> Result<Option<Version>, Error<D::Error>> {
+        let mut newest = Version {
+            seq: above,
+            ..Version::ZERO
+        };
+        if node == self.node_id
+            && let Some(q) = self.memtable.max_covering_rdel(key, max_seq)
+            && q > newest.seq
+        {
+            newest = Version::memtable(node, q);
+        }
+        for tref in self.manifest.tables() {
+            if tref.node_id != node
+                || tref.rdel_blocks == 0
+                || tref.max_seq <= newest.seq
+                || !tref.covers(key)
+            {
+                continue;
+            }
+            let found = sstable::covering_rdel_seq_in(
+                self.device,
+                self.cache,
+                tref.id,
+                scratch,
+                tref.rdel_first().ok_or(Error::CorruptManifest)?,
+                tref.rdel_blocks,
+                key,
+                max_seq,
+            )
+            .await?;
+            if let Some(q) = found
+                && q > newest.seq
+            {
+                newest = Version::table(node, tref.seal_wall, q);
+            }
+        }
+        Ok((newest.seq > above).then_some(newest))
+    }
+}
+
+/// The newest of a scan's heads on one key: all of them, or one node's.
+#[derive(Clone, Copy)]
+struct Newest {
+    /// The head's source: 0 is the memtable, others a table cursor.
+    src: usize,
+    /// [`Version::ZERO`] when no head has a version that can win.
+    ver: Version,
+    /// The version hides the key: a point tombstone, or a range tombstone
+    /// that covers it.
+    hides: bool,
+    val_len: usize,
+    expire_at: u64,
+}
+
+impl Newest {
+    const fn none(src: usize) -> Self {
+        Self {
+            src,
+            ver: Version::ZERO,
+            hides: false,
+            val_len: 0,
+            expire_at: 0,
+        }
     }
 }
 
@@ -2773,6 +2863,7 @@ impl<
                 cache,
                 node_id,
                 open: true,
+                several_nodes: false,
             },
             Held::Lent(blocks),
             Held::Lent(keys),
@@ -2813,6 +2904,7 @@ impl<
             cache,
             node_id,
             open: true,
+            several_nodes: false,
         })
     }
 
@@ -2907,6 +2999,7 @@ impl<
         self.max_seq = max_seq;
         self.now = now;
         self.leaving = None;
+        self.src.several_nodes = self.src.manifest.has_several_nodes();
         self.blocks.forget();
 
         // Copy the shared ref: everything derived from it lives
@@ -3034,72 +3127,66 @@ impl<
                 self.position_pending(src).await?;
                 continue;
             }
-            // Pass 2: among heads on the minimum key, the highest version
-            // wins (see [`crate::version`]). `min_key` is invariant for
-            // this whole pass (computed once by `min_src` above), so it is
-            // compared directly instead of re-fetched through `cursor_pos`
-            // on every iteration.
-            let mut winner_src = min_src;
-            let mut winner_ver = Version::ZERO;
-            let mut winner_tombstone = false;
-            // Seeded from the leader's key, so a key whose only versions
-            // carry the reserved sequence 0 still has its bytes (and is
-            // skipped below) instead of yielding an empty key forever.
-            let mut winner_key_len = min_key.len();
-            let mut winner_val_len = 0usize;
-            let mut winner_expire_at = 0u64;
-            let keys = &*self.k;
-            for src in 0..=total {
-                let Some((k, _seq, tomb, vlen, exp)) = self.head(keys, src) else {
-                    continue;
-                };
-                if k != min_key {
-                    continue;
-                }
-                let ver = self.head_version(keys, src);
-                if version_gt(ver, winner_ver) {
-                    winner_ver = ver;
-                    winner_src = src;
-                    winner_tombstone = tomb;
-                    winner_key_len = k.len();
-                    winner_val_len = vlen;
-                    winner_expire_at = exp;
-                }
-            }
-            // The winner's slot in the cursor pool, if it is a cursor.
-            let cursor = (winner_src != 0).then(|| {
-                let (li, ti) = self.cursor_pos(winner_src);
-                self.level_base[li] + ti
-            });
-            let (winner_table, winner_bid, winner_off, winner_end) =
-                cursor.map_or((0u32, 0u64, 0usize, 0usize), |at| {
-                    let c = &self.k.cursors.as_flattened()[at];
-                    (c.table_id, c.block_id, c.off, c.end)
-                });
-            // The winner key is copied into the scan's own buffer first, so a
+            // Pass 2: among heads on the minimum key, the newest version
+            // wins (see [`crate::version`]).
+            let mut newest = self.newest_head(total, min_src, min_key, None);
+            let winner_key_len = min_key.len();
+            // The key is copied into the scan's own buffer first, so a
             // hidden winner (tombstone, range-covered, or expired) never
             // touches the caller's buffers: a hidden key must not fail
             // the scan with `BufferTooSmall`, and its bytes are still
             // needed to advance past it below.
+            let leader = (min_src != 0).then(|| {
+                let (li, ti) = self.cursor_pos(min_src);
+                self.level_base[li] + ti
+            });
             let k = &mut *self.k;
-            let wk = cursor.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
+            let wk = leader.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
             k.leave[..winner_key_len].copy_from_slice(&wk[..winner_key_len]);
             let wkey = &self.k.leave[..winner_key_len];
             // Range tombstones and TTL expiry shadow the point winner: a
             // covering range tombstone newer than the winning version, or a
             // winning value with `expire_at <= now`, hides the key. An
             // expired winner never falls through to an older version.
-            let covered = self
-                .src
-                .rdel_hides(wkey, self.max_seq, winner_ver, &mut self.blocks.bufs.raw)
-                .await?;
-            let expired =
-                !winner_tombstone && winner_expire_at != 0 && winner_expire_at <= self.now;
+            let covered = if self.src.several_nodes {
+                // Node by node: each node's newest version, its range
+                // tombstones included, and then the newest of those. A
+                // running winner over all heads would depend on their
+                // order (ADR-0094).
+                newest = Newest::none(min_src);
+                let mut node = None;
+                while let Some((n, wall)) = self.src.next_node_over(wkey, node) {
+                    node = Some(n);
+                    // Not one version of this node can win.
+                    if !version_gt(Version::table(n, wall, u64::MAX), newest.ver) {
+                        continue;
+                    }
+                    let mut of_node = self.newest_head(total, min_src, wkey, node);
+                    let above = of_node.ver.seq;
+                    if let Some(ver) = self
+                        .src
+                        .node_cover(wkey, self.max_seq, n, above, &mut self.blocks.bufs.raw)
+                        .await?
+                    {
+                        of_node.ver = ver;
+                        of_node.hides = true;
+                    }
+                    if version_gt(of_node.ver, newest.ver) {
+                        newest = of_node;
+                    }
+                }
+                false
+            } else {
+                self.src
+                    .rdel_hides(wkey, self.max_seq, newest.ver, &mut self.blocks.bufs.raw)
+                    .await?
+            };
+            let expired = newest.expire_at != 0 && newest.expire_at <= self.now;
             // Sequence 0 is reserved (the counter issues 1 and up): a
             // version carrying it — only possible in an externally built,
             // ingested table — is invisible, exactly as on the point-read
             // path.
-            if winner_ver.seq == 0 || winner_tombstone || covered || expired {
+            if newest.ver.seq == 0 || newest.hides || covered || expired {
                 // Hidden: advance past the key without yielding it and
                 // without demanding caller buffer space for it.
                 self.leaving = Some(winner_key_len);
@@ -3113,6 +3200,7 @@ impl<
                 });
             }
             key_buf[..winner_key_len].copy_from_slice(wkey);
+            let winner_val_len = newest.val_len;
             if winner_val_len > val_buf.len() {
                 return Err(Error::BufferTooSmall {
                     need: winner_val_len,
@@ -3120,11 +3208,13 @@ impl<
             }
             // Copy the winner's value while its cursor is still parked.
             // (A tombstone winner continued above, so this always copies.)
-            if winner_src == 0 {
+            if newest.src == 0 {
                 val_buf[..winner_val_len].copy_from_slice(&self.k.mem_val[..winner_val_len]);
             } else {
                 let db = self.src;
-                let at = (winner_table, winner_bid, winner_off, winner_end);
+                let (li, ti) = self.cursor_pos(newest.src);
+                let c = &self.k.cursors.as_flattened()[self.level_base[li] + ti];
+                let at = (c.table_id, c.block_id, c.off, c.end);
                 let copied = match self.blocks.value_held(at, val_buf) {
                     Some(copied) => copied?,
                     None => {
@@ -3530,6 +3620,36 @@ impl<
         }
     }
 
+    /// The newest head on `key`: of `node`, or of any. `leader` is the
+    /// source reported when no head has a version that can win. Over any
+    /// node the answer is exact only while one node's tables are live;
+    /// see `several_nodes`.
+    #[inline]
+    fn newest_head(&self, total: usize, leader: usize, key: &[u8], node: Option<u32>) -> Newest {
+        let mut newest = Newest::none(leader);
+        // Through the keys once, not once a source.
+        let keys = &*self.k;
+        for src in 0..=total {
+            let Some((k, _seq, hides, val_len, expire_at)) = self.head(keys, src) else {
+                continue;
+            };
+            if k != key {
+                continue;
+            }
+            let ver = self.head_version(keys, src);
+            if node.is_none_or(|n| n == ver.node) && version_gt(ver, newest.ver) {
+                newest = Newest {
+                    src,
+                    ver,
+                    hides,
+                    val_len,
+                    expire_at,
+                };
+            }
+        }
+        newest
+    }
+
     /// The head entry's version under the replica LWW merge rule: the
     /// memtable's versions are the node's own newest; table heads carry
     /// their table's origin.
@@ -3749,6 +3869,7 @@ impl<
             cache,
             node_id,
             open: true,
+            several_nodes: false,
         })
     }
 
@@ -3818,6 +3939,7 @@ impl<
                 cache,
                 node_id,
                 open: true,
+                several_nodes: false,
             },
             Held::Lent(blocks),
             Held::Lent(keys),
@@ -3902,6 +4024,7 @@ impl<
         self.max_seq = max_seq;
         self.now = now;
         self.leaving = None;
+        self.src.several_nodes = self.src.manifest.has_several_nodes();
         // A seek starts with no decoded block, as a forward one does.
         self.blocks.forget();
         let db = self.src;
@@ -3993,72 +4116,66 @@ impl<
             if self.has_lower && max_key <= &self.k.lower[..self.lower_len] {
                 return Ok(None);
             }
-            // Pass 2: among heads on the maximum key, the highest
-            // version wins (see [`crate::version`]). `max_key` is invariant
-            // for this whole pass (computed once by `max_src` above), so it
-            // is compared directly instead of re-fetched through
-            // `cursor_pos` on every iteration.
-            let mut winner_src = max_src;
-            let mut winner_ver = Version::ZERO;
-            let mut winner_tombstone = false;
-            // Seeded from the leader's key, so a key whose only versions
-            // carry the reserved sequence 0 still has its bytes (and is
-            // skipped below) instead of yielding an empty key forever.
-            let mut winner_key_len = max_key.len();
-            let mut winner_val_len = 0usize;
-            let mut winner_expire_at = 0u64;
-            let keys = &*self.k;
-            for src in 0..=total {
-                let Some((k, _seq, tomb, vlen, exp)) = self.head(keys, src) else {
-                    continue;
-                };
-                if k != max_key {
-                    continue;
-                }
-                let ver = self.head_version(keys, src);
-                if version_gt(ver, winner_ver) {
-                    winner_ver = ver;
-                    winner_src = src;
-                    winner_tombstone = tomb;
-                    winner_key_len = k.len();
-                    winner_val_len = vlen;
-                    winner_expire_at = exp;
-                }
-            }
-            // The winner's slot in the cursor pool, if it is a cursor.
-            let cursor = (winner_src != 0).then(|| {
-                let (li, ti) = self.cursor_pos(winner_src);
-                self.level_base[li] + ti
-            });
-            let (winner_table, winner_bid, winner_off, winner_end) =
-                cursor.map_or((0u32, 0u64, 0usize, 0usize), |at| {
-                    let c = &self.k.cursors.as_flattened()[at];
-                    (c.table_id, c.block_id, c.off, c.end)
-                });
-            // The winner key is copied into the scan's own buffer first, so a
+            // Pass 2: among heads on the maximum key, the newest version
+            // wins (see [`crate::version`]).
+            let mut newest = self.newest_head(total, max_src, max_key, None);
+            let winner_key_len = max_key.len();
+            // The key is copied into the scan's own buffer first, so a
             // hidden winner (tombstone, range-covered, or expired) never
             // touches the caller's buffers: a hidden key must not fail
             // the scan with `BufferTooSmall`, and its bytes are still
             // needed to advance past it below.
+            let leader = (max_src != 0).then(|| {
+                let (li, ti) = self.cursor_pos(max_src);
+                self.level_base[li] + ti
+            });
             let k = &mut *self.k;
-            let wk = cursor.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
+            let wk = leader.map_or(&k.mem_key, |at| &k.cursors.as_flattened()[at].key);
             k.leave[..winner_key_len].copy_from_slice(&wk[..winner_key_len]);
             let wkey = &self.k.leave[..winner_key_len];
             // Range tombstones and TTL expiry shadow the point winner: a
             // covering range tombstone newer than the winning version, or a
             // winning value with `expire_at <= now`, hides the key. An
             // expired winner never falls through to an older version.
-            let covered = self
-                .src
-                .rdel_hides(wkey, self.max_seq, winner_ver, &mut self.blocks.bufs.raw)
-                .await?;
-            let expired =
-                !winner_tombstone && winner_expire_at != 0 && winner_expire_at <= self.now;
+            let covered = if self.src.several_nodes {
+                // Node by node: each node's newest version, its range
+                // tombstones included, and then the newest of those. A
+                // running winner over all heads would depend on their
+                // order (ADR-0094).
+                newest = Newest::none(max_src);
+                let mut node = None;
+                while let Some((n, wall)) = self.src.next_node_over(wkey, node) {
+                    node = Some(n);
+                    // Not one version of this node can win.
+                    if !version_gt(Version::table(n, wall, u64::MAX), newest.ver) {
+                        continue;
+                    }
+                    let mut of_node = self.newest_head(total, max_src, wkey, node);
+                    let above = of_node.ver.seq;
+                    if let Some(ver) = self
+                        .src
+                        .node_cover(wkey, self.max_seq, n, above, &mut self.blocks.bufs.raw)
+                        .await?
+                    {
+                        of_node.ver = ver;
+                        of_node.hides = true;
+                    }
+                    if version_gt(of_node.ver, newest.ver) {
+                        newest = of_node;
+                    }
+                }
+                false
+            } else {
+                self.src
+                    .rdel_hides(wkey, self.max_seq, newest.ver, &mut self.blocks.bufs.raw)
+                    .await?
+            };
+            let expired = newest.expire_at != 0 && newest.expire_at <= self.now;
             // Sequence 0 is reserved (the counter issues 1 and up): a
             // version carrying it — only possible in an externally built,
             // ingested table — is invisible, exactly as on the point-read
             // path.
-            if winner_ver.seq == 0 || winner_tombstone || covered || expired {
+            if newest.ver.seq == 0 || newest.hides || covered || expired {
                 // Hidden: advance past the key without yielding it and
                 // without demanding caller buffer space for it.
                 self.leaving = Some(winner_key_len);
@@ -4072,6 +4189,7 @@ impl<
                 });
             }
             key_buf[..winner_key_len].copy_from_slice(wkey);
+            let winner_val_len = newest.val_len;
             if winner_val_len > val_buf.len() {
                 return Err(Error::BufferTooSmall {
                     need: winner_val_len,
@@ -4079,11 +4197,13 @@ impl<
             }
             // Copy the winner's value while its cursor is still parked.
             // (A tombstone winner continued above, so this always copies.)
-            if winner_src == 0 {
+            if newest.src == 0 {
                 val_buf[..winner_val_len].copy_from_slice(&self.k.mem_val[..winner_val_len]);
             } else {
                 let db = self.src;
-                let at = (winner_table, winner_bid, winner_off, winner_end);
+                let (li, ti) = self.cursor_pos(newest.src);
+                let c = &self.k.cursors.as_flattened()[self.level_base[li] + ti];
+                let at = (c.table_id, c.block_id, c.off, c.end);
                 let copied = match self.blocks.value_held(at, val_buf) {
                     Some(copied) => copied?,
                     None => {
@@ -4599,6 +4719,36 @@ impl<
                 c.expire_at,
             ))
         }
+    }
+
+    /// The newest head on `key`: of `node`, or of any. `leader` is the
+    /// source reported when no head has a version that can win. Over any
+    /// node the answer is exact only while one node's tables are live;
+    /// see `several_nodes`.
+    #[inline]
+    fn newest_head(&self, total: usize, leader: usize, key: &[u8], node: Option<u32>) -> Newest {
+        let mut newest = Newest::none(leader);
+        // Through the keys once, not once a source.
+        let keys = &*self.k;
+        for src in 0..=total {
+            let Some((k, _seq, hides, val_len, expire_at)) = self.head(keys, src) else {
+                continue;
+            };
+            if k != key {
+                continue;
+            }
+            let ver = self.head_version(keys, src);
+            if node.is_none_or(|n| n == ver.node) && version_gt(ver, newest.ver) {
+                newest = Newest {
+                    src,
+                    ver,
+                    hides,
+                    val_len,
+                    expire_at,
+                };
+            }
+        }
+        newest
     }
 
     /// The head entry's version under the replica LWW merge rule: the

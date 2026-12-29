@@ -189,6 +189,10 @@ identically inside the read path.
   legacy single-node); the memtable seeds `(own_node, u64::MAX, seq)`, so
   read-your-writes is exact. Zero behavior change when nothing is
   stamped: all `(0, 0)` → every comparison is same-node.
+  Revised 2026-12-29 (ADR-0094, issue #171): the two comparisons are not
+  transitive together, so a read finds each node's newest version first
+  and compares only those across nodes. Before, `get` and a scan could
+  disagree on a key two nodes wrote.
 - **Pure-node compaction jobs.** Job selection partitions inputs by exact
   `node_id` (L0 tries node groups oldest-first). Outputs inherit
   `(job_node, max input/target seal_wall)` — grouping-independent.
