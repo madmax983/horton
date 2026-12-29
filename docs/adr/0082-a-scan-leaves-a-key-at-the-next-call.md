@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: A scan moves its sources off a key at the start of the next call, so a failed read or a dropped future never exposes an older version
+
 ## Context
 
 A scan merges the memtable and one cursor a table. When `Scan::next` or
