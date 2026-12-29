@@ -9,9 +9,10 @@
 //! wall-clock (seconds) the host observed at the seal — and a key's
 //! version is `(node, wall, seq)`.
 //!
-//! [`version_gt`] is the merge rule, used identically by point reads,
-//! scans, and the compaction tombstone-drop gate so every replica with
-//! the same table set converges on the same winners:
+//! The merge rule (ADR-0094), used identically by point reads and scans
+//! so every replica with the same table set converges on the same winners:
+//! of each node, only its newest version of the key counts, and the
+//! newest of those wins. [`version_gt`] compares two versions:
 //!
 //! - same node: the higher sequence wins — bit-identical to the
 //!   single-node rule, so an unstamped database (`node_id` 0 everywhere)
@@ -68,9 +69,16 @@ impl Version {
     }
 }
 
-/// Strictly-greater under the replica LWW merge rule (see the module
-/// docs). A total order: ties are impossible — same-node sequences are
-/// unique per writer, and cross-node tuples differ in `node`.
+/// Strictly-greater between two versions (see the module docs). Ties are
+/// impossible: same-node sequences are unique per writer, and cross-node
+/// tuples differ in `node`.
+///
+/// It is a total order over the versions of one node, and over one
+/// version of each node. It is **not** transitive over any others: when a
+/// node's older version has the later wall, that version beats another
+/// node's, which beats this node's newer one, which beats the older. So a
+/// key's winner is found node by node, never as a running best over
+/// tables of several nodes (ADR-0094).
 #[must_use]
 pub const fn version_gt(a: Version, b: Version) -> bool {
     // Sequence 0 is reserved and never wins, whatever the origin.

@@ -734,7 +734,10 @@ impl<
         while let Some((k, seq, can_hide)) = stream.head() {
             let klen = k.len();
             key[..klen].copy_from_slice(k);
-            if can_hide {
+            // Where other nodes' tables cover the key, any version can
+            // hide one: it holds back its own node's older version, which
+            // may outrank the tombstone of another node (ADR-0094).
+            if can_hide || self.manifest.several_nodes_over(&key[..klen], None) {
                 // The live view plus every registered snapshot watermark.
                 // Both probes use the same view watermark: a view whose
                 // watermark predates the entry cannot see it and is
