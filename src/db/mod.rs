@@ -299,6 +299,10 @@ pub(crate) struct Job {
     /// job may take one of them, and archiving one aborts the job (its
     /// merge still reads the table).
     pub(crate) inputs: u64,
+    /// Slots of the other nodes' tables the job's merge looks in before it
+    /// drops a tombstone (ADR-0070). Like an input, none may be retired
+    /// while the job runs; unlike one, two jobs may share it.
+    pub(crate) foreign: u64,
 }
 
 impl Job {
@@ -312,6 +316,7 @@ impl Job {
         reserved: Self::NO_SLOT,
         need: 0,
         inputs: 0,
+        foreign: 0,
     };
 }
 
@@ -933,13 +938,13 @@ impl<
         false
     }
 
-    /// Slots of every in-flight job's input tables, one bit per slot.
+    /// Slots of every table an in-flight job reads, one bit per slot.
     const fn job_inputs(&self) -> u64 {
         let mut inputs = 0;
         let mut lane = 0;
         while lane < COMPACTION_LANES {
             if self.jobs[lane].active {
-                inputs |= self.jobs[lane].inputs;
+                inputs |= self.jobs[lane].inputs | self.jobs[lane].foreign;
             }
             lane += 1;
         }
