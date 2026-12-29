@@ -345,6 +345,7 @@ and its table refs.
   so the `Db` commits the manifest in RAM over that copy before its
   next write of any kind. It uses `seq + copies`, so a torn rewrite
   never passes as one copy with the failed commit's blocks (ADR-0058).
+  A commit whose future was dropped counts as failed (§6).
 - **Recovery:** a copy is intact only when every block's CRC holds and all
   agree on `seq` and `count`; the newest intact copy wins. A commit torn
   anywhere falls back to the previous copy. No intact copy but a blank
@@ -624,6 +625,25 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 `NeedsCompaction` is returned only while `compaction_pending()` is true,
 so a compact-then-retry loop always makes progress.
 
+### Dropped calls
+
+Any `Db` future may be dropped at a device wait. It then leaves what a
+call that failed with `Error::Device` at that wait leaves, and the next
+call cleans up (ADR-0088):
+
+- A write consumes its sequence numbers and counts against the memtable
+  until the next flush. It is not visible; until that flush a reopen may
+  replay it, whole or not at all.
+- A manifest commit is written over before the next write of any kind.
+- A `compact_step` or `merge_detached` gives up the job's uncommitted
+  output. The next `compact_step` selects afresh, and an open request
+  keeps the job's tables due.
+- A dropped `open` leaves the handle closed.
+
+The device's half: an operation whose caller stopped polling may take
+effect or not, but not after a later operation on the same storage has
+started.
+
 ## 7. Region layout (`Config`)
 
 `Config::whole_device(n)` gives the database blocks `0..n`; `Db::new`
@@ -672,7 +692,8 @@ the WAL region bounds the commits between flushes.
   deletes; bottom-level rewrites; every crash point of a rewrite.
 - **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
   fixes the shape, the medium (block, volatile cache, NOR), the faults
-  (transient errors, `Pending`, torn power cuts, read flips), the
+  (transient errors, `Pending`, dropped calls, torn power cuts, read
+  flips), the
   workload and the interleaving of writer ops, detached reads and
   detached merges; every read is checked against the model, and every
   reopen against it with the in-flight write landed whole or not at

@@ -317,6 +317,11 @@ impl<
     /// (another scratch started one, or an archive or ingest aborted it)
     /// resets itself on its next step.
     ///
+    /// The future may be dropped at a device wait (a timeout). The job's
+    /// uncommitted output is then given up, and the next step selects
+    /// afresh; a request keeps the job's tables due (ADR-0088). A timeout
+    /// always shorter than one step therefore makes no progress.
+    ///
     /// # Errors
     ///
     /// [`Error::RegionFull`] when a level wants a job but no job can free
@@ -435,6 +440,14 @@ impl<
         {
             scratch.reset();
         }
+        // The last step or detached quantum was dropped at a device wait:
+        // the job ends, as when a step fails, but nothing says it would
+        // fail again, so a request keeps its tables due. This step selects
+        // afresh (ADR-0088).
+        if scratch.state == State::InStep {
+            self.abort_lane(lane);
+            scratch.reset();
+        }
         if scratch.state == State::Failed {
             // A detached merge quantum failed, and its caller has the
             // error. The job ends as it does when a step fails here.
@@ -513,17 +526,19 @@ impl<
     ) -> Result<Progress, Error<D::Error>> {
         // A detached quantum (`Compaction::merge_detached`) may have run
         // the merge up to an outcome only the `Db` can act on: take that
-        // outcome, and do not merge again. (Should this step be dropped
-        // at a device wait below and run again, the merge returns the
-        // same outcome: a split consumes nothing of the next key, and
-        // exhausted inputs stay exhausted.)
-        let outcome = match core::mem::replace(&mut c.state, State::Merging) {
+        // outcome, and do not merge again. The job is `InStep` until this
+        // step returns, so one dropped at a device wait below is told from
+        // one that finished.
+        let outcome = match core::mem::replace(&mut c.state, State::InStep) {
             State::Split => MergeOutcome::Split,
             State::Exhausted => MergeOutcome::Exhausted,
             _ => c.merge_step(self.wal.device_mut(), &self.manifest).await?,
         };
         match outcome {
-            MergeOutcome::More => Ok(Progress::More),
+            MergeOutcome::More => {
+                c.state = State::Merging;
+                Ok(Progress::More)
+            }
             MergeOutcome::Split => {
                 let out = self.compact_seal_output(c, false, lane).await?;
                 if !self.commit_ok(c, out.as_ref(), false) {
@@ -538,6 +553,7 @@ impl<
                     c.reset();
                     return Ok(Progress::Done);
                 }
+                c.state = State::Merging;
                 Ok(Progress::More)
             }
             MergeOutcome::Exhausted => {

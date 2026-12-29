@@ -73,9 +73,12 @@ impl<
         self.unapplied = Unapplied::NONE;
     }
 
-    /// Writes out what is staged and flushes the device, which also makes
-    /// durable any blocks a failed commit left unflushed.
+    /// Flushes the device, which makes durable any blocks a failed commit
+    /// left unflushed. Every commit that returns leaves the stage empty, so
+    /// records in it are a dropped commit's: they are discarded, not
+    /// written (ADR-0088).
     pub(super) async fn sync_wal(&mut self) -> Result<(), Error<D::Error>> {
+        self.wal.truncate_stage(0);
         self.wal.commit().await?;
         self.unapplied.unsynced = false;
         Ok(())
