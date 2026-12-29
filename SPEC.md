@@ -575,6 +575,12 @@ from several primaries collide on their ids. A live table matching
 every descriptor field but the id is a retry, and nothing is attached
 (ADR-0067). The sequence counter resumes above the table.
 
+Compaction drops a tombstone with the versions it hid, so a table
+attached after a later delete was compacted brings the deleted key back.
+One primary's flushed tables must be delivered in flush order, without
+its compaction outputs, and a redelivery of one table replays every
+later one after it (ADR-0077).
+
 ## 5. Public API
 
 ```rust

@@ -81,7 +81,9 @@ pub struct Ingested {
     pub id: u32,
     /// `true` when the table was attached now, `false` when a table with
     /// the same descriptor (every field but the id) is already attached
-    /// (an idempotent retry).
+    /// (an idempotent retry). `true` does not mean a first delivery: a
+    /// retry whose copy was compacted away attaches again, and the later
+    /// tables must follow it (see [`Db::ingest_table`]).
     pub attached: bool,
 }
 
@@ -191,10 +193,39 @@ impl<
     /// `attached: true`, or, when a live table already matches every
     /// descriptor field but the id (an idempotent retry), with its id and
     /// `attached: false`. A retry after the attached copy was compacted
-    /// away attaches the table again; its versions are already present,
-    /// so reads do not change. The re-attached table joins L0, not its
-    /// former level: L0 tolerates overlap and highest-version-wins stays
-    /// exact.
+    /// away attaches the table again. The re-attached table joins L0, not
+    /// its former level: L0 tolerates overlap and highest-version-wins
+    /// stays exact.
+    ///
+    /// # Delivery order
+    ///
+    /// Attaching a table brings back its versions, and only a newer
+    /// version still in this database hides them. Compaction drops a
+    /// tombstone once it has merged away everything the tombstone hid, so
+    /// **a table attached after a later delete was compacted undoes that
+    /// delete**, with `attached: true` and no error (ADR-0077). Hence:
+    ///
+    /// - Deliver the tables one primary flushed in the order it flushed
+    ///   them, each after the one before it returned `Ok`. Do not add the
+    ///   outputs of its compactions: a job that began before a delete was
+    ///   flushed seals the deleted version into a later table.
+    /// - To start an empty replica from a primary's live tables
+    ///   ([`tables`](Db::tables)), deliver the deepest level first and
+    ///   level 0 last, oldest first; then go on with its later flushes.
+    ///   Do the same if compaction took a flushed table before it was
+    ///   shipped.
+    /// - To deliver a table again when a later one from that primary has
+    ///   already been ingested, deliver every later one again too, in
+    ///   order. Keys deleted since can read as present until the last
+    ///   of them lands; then reads are as before.
+    /// - After re-attaching an archived table, delete again any of its
+    ///   keys that were deleted since it was archived.
+    ///
+    /// With this order, reads of a key that one node writes match that
+    /// primary. A key that several nodes write and delete can
+    /// still differ between replicas: a merged delete no longer hides an
+    /// older version that another node's table brings later
+    /// (`docs/tiered-sweeper.md` §7).
     ///
     /// Crash safety: the slot is claimed only once the manifest commit
     /// lands, so a crash before the commit leaves only unreferenced blocks

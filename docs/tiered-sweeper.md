@@ -38,14 +38,15 @@ to `horton-pg-sink`, not code inside horton. Rationale:
     `Error::WouldResurrect` when the table's tombstones still shadow live
     data, or its expiring values sit over older values that outlive them
     (so: prefer insert-only tables, or compact first; ADR-0079).
-  - `Db::ingest_table(&SealedTable, remote: &R, src_base)` → idempotent
+  - `Db::ingest_table(&SealedTable, remote: &R, src_base)` → crash-safe
     re-attach of a sealed table from *any* `BlockDevice` — including a
     network-backed one. The copy gets a fresh table id of the receiving
     database's own (`Ingested::id`), so tables from several primaries,
     which all number from 0, never collide (decided 2026-12-14, Mark;
     ADR-0067). A descriptor matching a live table in every field but
-    the id is a retry and attaches nothing. Needs L0 room
-    (`NeedsCompaction` when full).
+    the id is a retry and attaches nothing; once compaction has merged
+    the copy away, a retry attaches again (§7, "Delivery order"). Needs
+    L0 room (`NeedsCompaction` when full).
 - `horton-pg-sink` is the reference cold path to Postgres (watermarked
   drain); the sweeper reuses its upload-then-commit discipline.
 - **Sink contract (decided 2026-10-01, Mark): the cold target is
@@ -130,9 +131,22 @@ resolution on the write path.
 
 - The primary exposes sealed tables (inventory from §3 + byte stream,
   same shape as the archive path). The replica fetches
-  `(SealedTable, bytes)` and calls `ingest_table` — **idempotent**, so
-  at-least-once delivery is safe and a crashed mid-copy transfer retries
-  cleanly.
+  `(SealedTable, bytes)` and calls `ingest_table`. A crashed mid-copy
+  transfer retries cleanly, and at-least-once delivery is safe **in
+  order** (next point).
+- **Delivery order (ADR-0077, issue #137).** Deliver one primary's
+  flushed tables in flush order, each after the one before it was
+  acknowledged, and none of its compaction outputs: a job that began
+  before a delete was flushed seals the deleted version into a later
+  table. An empty replica may start from the primary's live tables,
+  deepest level first and level 0 last, oldest first; do that too when
+  the primary compacted a flushed table before it was shipped.
+  To redeliver a table after a later one was ingested, replay every
+  later one too, in order. The reason: compaction on the replica drops a
+  tombstone together with the versions it hid, so an older table attached
+  afterwards brings the deleted key back, with no error, until the table
+  holding the delete lands again. Do not ship one primary's tables
+  concurrently. Streams of different primaries are independent.
 - The `remote: &R: BlockDevice` parameter means the replica can read the
   primary's table bytes through a network-backed device impl, or through
   the cold store (S3) — the primary doesn't even need to stay up for a
@@ -236,6 +250,12 @@ identically inside the read path.
   tombstone carries 1060 and `get(k)` reads `None`. Keys that no two
   nodes write (the conflict-free path) are never affected. The exact
   fix is a per-entry origin in the table format; not taken (ADR-0067).
+- **Known limitation: a merged delete and another node's late table**
+  (ADR-0077). Node 2 deletes `k` at wall 200, and a replica merges the
+  tombstone away. Node 3's older table with `k` at wall 50 then lands for
+  the first time, and `get(k)` reads node 3's value; a replica that still
+  held the tombstone reads `None`. Unlike the conflation gap, this does
+  not heal by compacting. It also needs a key that two nodes write.
 
 ## 8. Tiered reads
 
@@ -245,7 +265,9 @@ identically inside the read path.
   router which ranges are cold.
 - Heat re-attach: if a cold range gets hot, `ingest_table` grafts it back
   (needs L0 room — the sweeper compacts or ages something else out first).
-  No data movement the DB didn't already know how to do.
+  No data movement the DB didn't already know how to do. Local deletes
+  made since the archival may be merged away and do not hide the
+  re-attached versions: the host deletes those keys again (ADR-0077).
 
 ## 9. The seq→wall-clock index: tradeoff analysis
 

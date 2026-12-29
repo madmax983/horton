@@ -107,7 +107,8 @@ case.
 - `ingest_table`'s return type changed (API break, pre-1.0), and a
   retry after the attached copy was compacted away attaches the table
   again, as it did before: its versions are already there, so reads do
-  not change.
+  not change. (Corrected by ADR-0077: this fails when a later delete was
+  merged away in between; issue #137.)
 - `stamp_table` claims a legacy `(0, 0)` table in place, so below
   level 0 it now refuses (`StampConflict`) a claim that would make the
   table overlap the claiming node's tables in its level, or sit out of
