@@ -26,7 +26,7 @@ fn display_names_the_reason_and_the_remedy() {
 
 #[test]
 fn every_variant_has_a_message() {
-    let all: [Error<Dev>; 30] = [
+    let all: [Error<Dev>; 31] = [
         Error::KeyTooLarge { len: 1, max: 0 },
         Error::ValueTooLarge { len: 1, max: 0 },
         Error::EmptyKey,
@@ -50,6 +50,7 @@ fn every_variant_has_a_message() {
         Error::WouldResurrect { table: 1 },
         Error::StampConflict { id: 1 },
         Error::BadConfig,
+        Error::LayoutChanged,
         Error::Busy,
         Error::NotOpen,
         Error::NotPositioned,

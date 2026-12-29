@@ -339,11 +339,19 @@ blocks (664 KiB) for the quick start. Below it `open()` returns
 `BadConfig`. `db.config()` shows where everything went. The layout
 depends only on `n`, `block`, `key_max`, `levels`, `tables_per_level`
 and the number of manifest copies, so a reopen with the same values finds
-the data where it left it. Changing the memtable sizes moves nothing.
-Raise or lower them in a firmware update as you like: writes still in the
-log that outgrow the new memtable go into a table when `open()` recovers
-them. That table needs a free slot, so such an `open()` can return
-`NeedsCompaction`; `compact_step` then runs on the closed handle:
+the data where it left it. `open()` refuses a store written under other
+values with `LayoutChanged` and leaves it as it was.
+
+`val_max` moves nothing either and may grow, but must not shrink below a
+value the store still holds: a `get` or a compaction that meets one fails
+with `ValueTooLarge`, and `open()` fails if the value is still in the WAL,
+until `val_max` is back.
+
+Changing the memtable sizes moves nothing. Raise or lower them in a
+firmware update as you like: writes still in the log that outgrow the new
+memtable go into a table when `open()` recovers them. That table needs a
+free slot, so such an `open()` can return `NeedsCompaction`;
+`compact_step` then runs on the closed handle:
 
 ```rust,ignore
 while let Err(e) = db.open().await {
@@ -439,13 +447,14 @@ real-time deadlines around a write that triggers a flush.
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
 | `TableTooLarge` | an entry, the index or the range tombstones do not fit a table | smaller entries, fewer range tombstones, bigger blocks or slots |
-| `KeyTooLarge { len, max }`, `ValueTooLarge { len, max }` | a key or value longer than `key_max` / `val_max`. From `open()`: a build with a larger limit left it in the log | a shorter key or value. From `open()`: restore the larger limit; the data is intact |
+| `KeyTooLarge { len, max }`, `ValueTooLarge { len, max }` | a key or value longer than `key_max` / `val_max` | a shorter key or value. From `open()`, a read or a compaction: it was stored under a larger limit, so put that back; the data is intact |
 | `EmptyKey` | the key is empty | a non-empty key |
 | `BufferTooSmall { need }` | your read buffer is short; nothing was truncated | a buffer of `need` bytes |
 | `Busy` | two `get` futures were polled at once on one `Db` | finish the other, or read through a `Scan` |
 | `NotOpen` | a call came before `open()` succeeded | `open()` first |
 | `NotPositioned` | a scan was stepped before a seek succeeded on it (none was made, or the last one failed) | `seek` (or `seek_prev`), then step |
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
+| `LayoutChanged` | from `open()`: the store was written under another `block`, `key_max`, `levels`, `tables_per_level`, manifest copy count, device size or region placement. Nothing is damaged and nothing was written | open it with the old settings. Do not erase it. To change the layout, see [Format changes](#format-changes) |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail (a log larger than the memtable is not damage, `open()` recovers it), no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
 | `WouldResurrect { table }` | an archive was refused: a deleted or expiring key could read as an older value without the table; nothing changed | `request_compaction(0)` and compact, then archive |
@@ -500,14 +509,17 @@ key), a bigger region does not help: add tables or use larger blocks.
 ### Format changes
 
 v0.22 and v0.21 keep v0.20's format: the three open each other's
-images and archives. Otherwise a new horton minor version rejects the old image as a whole
+images and archives. v0.23 opens their images too, but they refuse one
+that v0.23 has written to. Otherwise a new horton minor version rejects the old image as a whole
 (`CorruptManifest` from `open()`), and archived tables carry the old
 format too, so they do not ingest into the new version either. To keep
 the data across such an update, read it out with a `Scan` under the old
 build, then erase the regions and write it back under the new one.
 Within a version, changing `block`, `key_max`, `levels`,
-`tables_per_level` or the number of manifest copies moves the layout;
-the memtable sizes do not.
+`tables_per_level`, the device size or the number of manifest copies moves
+the layout, and `open()` returns `LayoutChanged`: move the data the same
+way, out under the old settings and back under the new ones. The memtable
+sizes and `val_max` do not move it.
 
 ## Platforms
 

@@ -209,17 +209,18 @@ fn live_map(db: &TestDb<MemDevice<BLOCK>>) -> BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 /// Torn manifest slot during flush: the commit is the script's last write
-/// (#6). A tear inside the logical content reads as a corrupt slot and
-/// loses to the healthy one — the torn *first* commit, so recovery treats
-/// the device as fresh and replays both WAL records (pre-flush state). A
+/// (#7). A tear inside the logical content reads as a corrupt slot and
+/// loses to the healthy one, the empty manifest the first `open()` wrote
+/// (ADR-0086), so both WAL records replay (pre-flush state). A
 /// tear past the CRC is a landed commit (post-flush state). Either way
 /// both puts survive and no torn metadata remains: the next commit
 /// overwrites the torn slot in full.
 #[test]
 fn torn_manifest_slot_during_flush() {
     let w = count_flush_writes();
-    // Sanity on the assumed layout: 2 WAL writes + 4 table blocks + 1 manifest.
-    assert_eq!(w, 7, "write count changed; oracle below needs updating");
+    // Sanity on the assumed layout: open's manifest + 2 WAL writes + 4 table
+    // blocks + 1 manifest.
+    assert_eq!(w, 8, "write count changed; oracle below needs updating");
 
     for torn_len in [0usize, 1, 8, 2048, 4095] {
         let dev = run_torn_flush(w - 1, torn_len);
@@ -268,7 +269,8 @@ fn torn_manifest_slot_during_flush() {
         let mut scratch = [0u8; BLOCK];
         let (m, fresh) = block_on(TestManifest::recover(&mut dev, &mut scratch, 0, 4)).unwrap();
         assert!(!fresh, "torn_len={torn_len}");
-        assert_eq!(m.seq(), if landed { 2 } else { 1 }, "torn_len={torn_len}");
+        // `open()` committed seq 2, so the flushes are 3 and 4.
+        assert_eq!(m.seq(), if landed { 4 } else { 3 }, "torn_len={torn_len}");
         assert_eq!(
             m.l0().len(),
             if landed { 2 } else { 1 },
@@ -282,8 +284,8 @@ fn torn_manifest_slot_during_flush() {
 /// it are lost, but every fully-landed record before it replays.
 #[test]
 fn torn_wal_write_during_flush_stops_at_torn_tail() {
-    // Tear WAL(a) (#0) to a single byte: the record header is destroyed.
-    let dev = run_torn_flush(0, 1);
+    // Tear WAL(a) (#1, after open's manifest) to a single byte: the record header is destroyed.
+    let dev = run_torn_flush(1, 1);
     let mut db = TestDb::new(dev, test_config());
     let rep = block_on(db.open()).unwrap();
     assert_eq!(rep.recovered_records, 0, "torn WAL(a)");
@@ -291,8 +293,8 @@ fn torn_wal_write_during_flush_stops_at_torn_tail() {
     assert_eq!(get(&db, b"a"), None, "torn WAL(a)");
     assert_eq!(get(&db, b"b"), None, "torn WAL(a)");
 
-    // Tear WAL(b) (#1): WAL(a) landed whole, so it replays alone.
-    let dev = run_torn_flush(1, 1);
+    // Tear WAL(b) (#2): WAL(a) landed whole, so it replays alone.
+    let dev = run_torn_flush(2, 1);
     let mut db = TestDb::new(dev, test_config());
     let rep = block_on(db.open()).unwrap();
     assert_eq!(rep.recovered_records, 1, "torn WAL(b)");
@@ -301,7 +303,7 @@ fn torn_wal_write_during_flush_stops_at_torn_tail() {
 }
 
 /// Torn manifest slot during compaction: the four flushes committed
-/// manifest seq 4 to slot A; the compaction commit (seq 5) tears slot B.
+/// manifest seq 6 to slot A; the compaction commit (seq 7) tears slot B.
 /// A tear inside the logical content loses to the healthy slot
 /// (pre-compaction: L0 intact, all four keys present); a tear past the
 /// CRC is a landed commit (post-compaction). The rerun job converges

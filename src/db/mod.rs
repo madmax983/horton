@@ -127,7 +127,8 @@ impl Config {
     /// (`block`, `key_max`, `levels`, `tables_per_level`, and the number
     /// of copies from [`with_manifest_ring`](Config::with_manifest_ring)),
     /// so reopening with the same values always finds the data where it
-    /// was. Changing the memtable size does not move anything.
+    /// was, and reopening with others is [`Error::LayoutChanged`].
+    /// Changing the memtable size does not move anything.
     ///
     /// `device_blocks` is the device's size divided by its block size: for
     /// a 1 MiB flash partition of 4096-byte sectors, 256. It must be at
@@ -1107,13 +1108,41 @@ impl<
         Ok(())
     }
 
-    /// Where the manifest's copies live.
-    const fn manifest_layout(&self) -> ManifestLayout {
-        if self.cfg.manifest_ring == 0 {
+    /// Where the manifest's copies live, and the digest they carry.
+    fn manifest_layout(&self) -> ManifestLayout {
+        let layout = if self.cfg.manifest_ring == 0 {
             ManifestLayout::pair(self.cfg.manifest_a, self.cfg.manifest_b)
         } else {
             ManifestLayout::ring(self.cfg.manifest_a, self.cfg.manifest_ring)
-        }
+        };
+        layout.with_digest(self.layout_digest(&layout))
+    }
+
+    /// CRC-32 over everything that decides where the data is and how the
+    /// manifest names it: the block size, `KEY_MAX`, `LEVELS`, `TABLES`,
+    /// the manifest copies and the region bounds. Every manifest commit
+    /// stores it, so [`open`](Db::open) can refuse a store written under
+    /// another layout (ADR-0086). The memtable sizes, `VAL_MAX`, the bloom
+    /// filter, the cache, the node id and the compression level are not
+    /// part of it: they may change between opens.
+    fn layout_digest(&self, manifest: &ManifestLayout) -> u32 {
+        let c = &self.cfg;
+        let stride = Manifest::<LEVELS, TABLES, KEY_MAX>::max_blocks::<BLOCK>();
+        // `usize` is at most 64 bits: the widenings are exact.
+        let fields: [u64; 11] = [
+            BLOCK as u64,
+            KEY_MAX as u64,
+            LEVELS as u64,
+            TABLES as u64,
+            u64::from(manifest.copies()),
+            manifest.copy_start(0, stride),
+            manifest.copy_start(1, stride),
+            c.wal_start,
+            c.wal_end,
+            c.tbl_start,
+            c.tbl_end,
+        ];
+        crate::crc::crc32(fields.map(u64::to_le_bytes).as_flattened())
     }
 
     /// Refuses a configuration whose regions are empty or overlap: the
@@ -1276,6 +1305,11 @@ impl<
     /// fresh memtable, and resumes the sequence counter and the WAL append
     /// position. Idempotent.
     ///
+    /// A device that holds no manifest yet is searched for one of another
+    /// layout (its manifest copies and WAL region are read once) and gets
+    /// its first one here (one block written and a device flush), so that the layout is on record
+    /// before the first write is acknowledged (ADR-0086).
+    ///
     /// The table region is laid out as `LEVELS * TABLES` equal slots (see
     /// [`SlotMap`]); a slot is used exactly when a manifest table lives in
     /// it. Blocks left behind by a torn flush or an abandoned compaction
@@ -1307,6 +1341,8 @@ impl<
     /// [`Error::BadConfig`] when the regions overlap or are empty, or the
     /// table region is too small for the slot layout (each slot must hold
     /// a full memtable's table),
+    /// [`Error::LayoutChanged`] when the store was written under another
+    /// layout (nothing is written: reopen it with the old settings),
     /// [`Error::CorruptManifest`] (also when a live table does not sit
     /// wholly inside its own slot), [`Error::CorruptWal`], or
     /// [`Error::Device`].
@@ -1330,14 +1366,41 @@ impl<
         // Recovery reads through the read scratch: nothing else can use
         // it during a `&mut self` call (ADR-0054).
         let layout = self.manifest_layout();
-        let (manifest, fresh) =
-            Manifest::recover_from(self.wal.device_mut(), self.get_scratch.get_mut(), layout)
-                .await?;
-        self.manifest = manifest;
+        // The manifest goes straight into the `Db`: held across an await,
+        // it would grow the future by its size.
+        let recovered =
+            match Manifest::recover_from(self.wal.device_mut(), self.get_scratch.get_mut(), layout)
+                .await
+            {
+                Ok((manifest, fresh)) => {
+                    self.manifest = manifest;
+                    Some(fresh)
+                }
+                Err(Error::CorruptManifest) => None,
+                Err(e) => return Err(e),
+            };
+        // No manifest of this layout: before the store is taken for empty
+        // or damaged, look for one of another.
+        if recovered != Some(false)
+            && Manifest::<LEVELS, TABLES, KEY_MAX>::finds_other_layout(
+                self.wal.device(),
+                self.get_scratch.get_mut(),
+                layout,
+                self.cfg.wal_start..self.cfg.wal_end,
+            )
+            .await?
+        {
+            return Err(Error::LayoutChanged);
+        }
+        let fresh = recovered.ok_or(Error::CorruptManifest)?;
         if fresh {
             // Nothing was ever committed: the whole WAL region is live.
             self.manifest.set_wal_head(self.cfg.wal_start);
+            self.manifest
+                .begin_at_copy_0(self.wal.device(), self.get_scratch.get_mut(), layout)
+                .await?;
         }
+        let recovered_seq = self.manifest.seq();
         // Rebuild the used set: every live table must sit wholly inside its
         // own slot. A table straddling a slot boundary, or two tables in
         // one slot, cannot have been written under this layout — the
@@ -1405,6 +1468,14 @@ impl<
         if let Some(log) = overflow {
             // A build with a larger memtable wrote this log.
             self.flush_log(&log, &state).await?;
+        }
+        if fresh && self.manifest.seq() == recovered_seq {
+            // Nothing above committed it. Last, so that a crash before it
+            // finds the log as it was. A torn one leaves no other copy,
+            // which is a fresh device still.
+            self.manifest
+                .commit_to(self.wal.device_mut(), self.get_scratch.get_mut(), layout)
+                .await?;
         }
         self.opened = true;
         Ok(OpenReport {
