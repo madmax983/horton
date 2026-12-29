@@ -108,6 +108,10 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    // Checked here, before `--fresh` erases anything.
+    if args.mode == "record" && args.count == Some(0) {
+        return Err("--ticks: record at least 1 tick".into());
+    }
     Ok(args)
 }
 

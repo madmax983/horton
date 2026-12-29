@@ -114,9 +114,12 @@ async function status() {
 const handlers = {
   async start() {
     const wasm = await (await fetch('live.wasm')).arrayBuffer();
-    idb = await openArchive();
     logger = await LiveLogger.load(wasm, { device, archive, log: (msg) => post({ type: 'log', msg }) });
+    // Flash first: its handle is exclusive, so only the logger that has the
+    // flash opens the archive. A second tab stops here, and holds nothing
+    // that could block this one's reset.
     await openFlash(logger.flashLen);
+    idb = await openArchive();
     const replayed = await logger.open();
     const sum = logger.x.lv_summary();
     const boots = new Float64Array(logger.x.memory.buffer, logger.x.lv_out_ptr(), sum)[2];
@@ -157,17 +160,20 @@ const handlers = {
   },
 
   async reset() {
-    handle?.close();
-    handle = null;
-    idb?.close();
-    const root = await navigator.storage.getDirectory();
-    await root.removeEntry(FLASH).catch(() => {});
+    // Keep the flash handle until both are erased, so no other tab's logger
+    // can start in between.
+    idb.close();
     await new Promise((resolve, reject) => {
       const req = indexedDB.deleteDatabase(DB);
       req.onsuccess = resolve;
       req.onerror = () => reject(req.error);
-      req.onblocked = resolve;
+      // Not a failure: the delete goes ahead once the other connection closes.
+      req.onblocked = () => post({ type: 'log', msg: 'waiting for another tab to close the archive before erasing it' });
     });
+    handle.truncate(0); // openFlash fills an empty file with erased flash
+    handle.flush();
+    handle.close();
+    handle = null;
     post({ type: 'reset' });
   },
 };

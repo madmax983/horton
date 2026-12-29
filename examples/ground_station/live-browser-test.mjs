@@ -10,8 +10,11 @@
 //    frame acknowledged before the crash survived, and the whole history
 //    is on flash or in IndexedDB;
 // 4. download flash.img and open it with the dump viewer's module;
-// 5. erase everything, and check the logger starts fresh;
-// 6. run the browser out of storage mid-stream, so frames fail while the
+// 5. erase everything while a second (refused) tab is open, and check the
+//    logger starts fresh;
+// 6. erase while another page holds the archive open, and check the page
+//    waits, says so, and finishes once it is released;
+// 7. run the browser out of storage mid-stream, so frames fail while the
 //    logger stays alive, and prove the device resends them (issue #144).
 //
 //   cargo xtask wasm-build   # from the repository root, then here:
@@ -155,14 +158,41 @@ try {
     .then(() => true, () => false);
   ok(fits, 'the live page fits a phone');
 
-  // 5. Erase everything.
+  // 5. Erase everything, with a second tab open. The logger that has the
+  // flash refuses the second tab, which must not hold up the erase.
+  const second = await context.newPage();
+  await second.goto(`${server.url}live.html`);
+  await second.waitForFunction(() => document.getElementById('error').textContent, null, { timeout: 30_000 });
+  ok(await second.evaluate(() => !window.liveStation.ready), 'a second tab is refused while the first has the flash');
   page.once('dialog', (d) => d.accept());
   await page.click('#reset');
   await page.waitForFunction(() => window.liveStation.ready && window.liveStation.status?.newestTick === null, null, { timeout: 30_000 });
   s = await station(page);
   ok(s.status.archiveTables === 0, 'the archive is empty after a reset');
+  await second.close();
 
-  // 6. Storage runs out mid-stream, at both kinds of rate.
+  // 6. Something that does hold the archive open delays the erase, and the
+  // page says so instead of reporting it done.
+  const holder = await context.newPage();
+  await holder.goto(server.url);
+  await holder.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open('horton-live');
+    req.onsuccess = () => { window.held = req.result; resolve(); };
+    req.onerror = () => reject(req.error);
+  }));
+  const logText = () => page.$$eval('#log li', (ls) => ls.map((l) => l.textContent).join('\n'));
+  const erased = async () => (await logText()).split('erased the flash and the archive').length - 1;
+  const before = await erased();
+  page.once('dialog', (d) => d.accept());
+  await page.click('#reset');
+  await page.waitForFunction(() => /waiting for another tab/.test(document.getElementById('log').textContent), null, { timeout: 10_000 });
+  ok((await erased()) === before, 'the page does not claim an erase that is still blocked');
+  await holder.evaluate(() => window.held.close());
+  await page.waitForFunction(() => window.liveStation.ready, null, { timeout: 30_000 });
+  ok((await erased()) === before + 1, 'the erase finishes once the archive is released');
+  ok(errors.length === 0, `no console errors: ${errors.join('; ')}`);
+
+  // 7. Storage runs out mid-stream, at both kinds of rate.
   await context.close();
   for (const rate of ['500', '0']) await storageRunsOut(rate);
 } finally {
