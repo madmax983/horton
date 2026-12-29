@@ -25,6 +25,17 @@ pub const RECOVERY_READS: usize = 3;
 /// Implementors must guarantee that `buf.len() == Self::BLOCK` on every call
 /// (the crate upholds this with a compile-time assertion); anything else is
 /// a caller bug.
+///
+/// # Dropped operations
+///
+/// A `Db` future may be dropped while an operation here is `Pending`
+/// (a timeout), so its caller stops polling it. That operation may take
+/// effect or not, in full or, for a write, in part; the `Db` allows for
+/// all of them (ADR-0088). But it must not take effect after a later
+/// operation on the same storage, through any handle, has started: a call
+/// that finds an abandoned transfer running finishes or aborts it first.
+/// And `poll_flush` covers an abandoned write that did take effect.
+/// A device must not answer the new call with the old one's result.
 pub trait BlockDevice {
     /// The device's own error type, passed through as [`crate::Error::Device`].
     type Error;

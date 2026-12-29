@@ -310,12 +310,20 @@ impl<
     /// to the device, and the next `compact_step` picks up where they
     /// stopped. A host runs them outside the lock that guards its `Db`.
     ///
+    /// It also runs on a handle whose [`open`](Db::open) returned
+    /// [`Error::NeedsCompaction`], to make the room `open` needs.
+    ///
     /// The scratch is reusable across jobs and droppable mid-job: output
     /// not yet committed is invisible, and its reserved slots are released
     /// when the next `compact_step` (with any scratch) abandons the stale
     /// job. One job runs at a time; a scratch whose job was abandoned
-    /// (another scratch started one, or an archive or ingest aborted it)
+    /// (another scratch started one, or an archive, ingest or claim did)
     /// resets itself on its next step.
+    ///
+    /// The future may be dropped at a device wait (a timeout). The job's
+    /// uncommitted output is then given up, and the next step selects
+    /// afresh; a request keeps the job's tables due (ADR-0088). A timeout
+    /// always shorter than one step therefore makes no progress.
     ///
     /// # Errors
     ///
@@ -418,7 +426,9 @@ impl<
                  an L0 job reads every L0 table plus the level below"
             );
         }
-        self.ensure_open()?;
+        if !self.awaits_room {
+            self.ensure_open()?;
+        }
         // A manifest a failed commit may have left names slots this step
         // may write: settle it first (ADR-0058).
         self.settle_manifest().await?;
@@ -429,11 +439,20 @@ impl<
             self.lanes_driven |= 1 << lane;
         }
         // A scratch whose job is no longer its lane's (another scratch
-        // selected a job there, or the job was aborted) must not touch
-        // the device: its reservation is gone.
+        // selected a job there, or the job was abandoned) must not touch
+        // the device: its reservation is gone, or goes in this step (a
+        // job a claim or an ingest disowned, ADR-0069).
         if scratch.state != State::Idle
             && (!self.jobs[lane].active || scratch.job_gen != self.jobs[lane].generation)
         {
+            scratch.reset();
+        }
+        // The last step or detached quantum was dropped at a device wait:
+        // the job ends, as when a step fails, but nothing says it would
+        // fail again, so a request keeps its tables due. This step selects
+        // afresh (ADR-0088).
+        if scratch.state == State::InStep {
+            self.abort_lane(lane);
             scratch.reset();
         }
         if scratch.state == State::Failed {
@@ -514,17 +533,19 @@ impl<
     ) -> Result<Progress, Error<D::Error>> {
         // A detached quantum (`Compaction::merge_detached`) may have run
         // the merge up to an outcome only the `Db` can act on: take that
-        // outcome, and do not merge again. (Should this step be dropped
-        // at a device wait below and run again, the merge returns the
-        // same outcome: a split consumes nothing of the next key, and
-        // exhausted inputs stay exhausted.)
-        let outcome = match core::mem::replace(&mut c.state, State::Merging) {
+        // outcome, and do not merge again. The job is `InStep` until this
+        // step returns, so one dropped at a device wait below is told from
+        // one that finished.
+        let outcome = match core::mem::replace(&mut c.state, State::InStep) {
             State::Split => MergeOutcome::Split,
             State::Exhausted => MergeOutcome::Exhausted,
             _ => c.merge_step(self.wal.device_mut(), &self.manifest).await?,
         };
         match outcome {
-            MergeOutcome::More => Ok(Progress::More),
+            MergeOutcome::More => {
+                c.state = State::Merging;
+                Ok(Progress::More)
+            }
             MergeOutcome::Split => {
                 let out = self.compact_seal_output(c, false, lane).await?;
                 if !self.commit_ok(c, out.as_ref(), false) {
@@ -539,6 +560,7 @@ impl<
                     c.reset();
                     return Ok(Progress::Done);
                 }
+                c.state = State::Merging;
                 Ok(Progress::More)
             }
             MergeOutcome::Exhausted => {
@@ -699,16 +721,17 @@ impl<
         true
     }
 
-    /// The greatest `seal_wall` over the inputs of the job in `c`.
-    fn job_wall<const CURSORS: usize>(
+    /// The wall the drop gates give every tombstone of the job in `c`
+    /// (see `Compaction::job_drop_wall`).
+    fn drop_wall<const CURSORS: usize>(
         &self,
         c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> u64 {
-        let sources = c.inputs[..c.n_src].iter().map(|i| i.tref.seal_wall);
-        let targets = c.tgt[..c.n_tgt]
-            .iter()
-            .filter_map(|&id| self.manifest.find_table(id).map(|t| t.seal_wall));
-        sources.chain(targets).max().unwrap_or(0)
+        if self.wall_may_rise(c) {
+            u64::MAX
+        } else {
+            self.live_inputs_wall(c)
+        }
     }
 
     /// Whether the job in `c` reads every cursor, yet must look in an
@@ -728,7 +751,7 @@ impl<
             return false;
         }
         let node = c.inputs[0].tref.node_id;
-        let job = (self.job_wall(c), node);
+        let job = (self.drop_wall(c), node);
         self.manifest.tables().iter().any(|t| {
             t.node_id != node
                 && (t.seal_wall, t.node_id) < job
@@ -763,14 +786,20 @@ impl<
         let held = (0..COMPACTION_LANES)
             .filter(|&i| i != lane && self.jobs[i].active)
             .fold(0u64, |held, i| held | self.jobs[i].inputs);
-        let job = (c.job_max_wall, c.job_node);
+        let job = (c.job_drop_wall, c.job_node);
         let (mut n, mut slots, mut look) = (0usize, 0u64, true);
         let mut same_min = u64::MAX;
         let mut foreign_min = (u64::MAX, u32::MAX);
         // The memtable: same-node folds into `same_min`; a foreign one is
         // newer than any table, so no tombstone hides anything in it.
         if self.cfg.node_id == c.job_node {
-            same_min = self.table.min_seq();
+            same_min = if self.awaits_room {
+                // The memtable does not hold the log yet: every record in
+                // it is above the flush floor.
+                self.manifest.flushed_seq().saturating_add(1)
+            } else {
+                self.table.min_seq()
+            };
         }
         for t in self.manifest.tables() {
             let in_job = c.inputs[..c.n_src].iter().any(|i| i.tref.id == t.id)
@@ -1433,7 +1462,7 @@ impl<
         c.out_lo = first;
         c.bottommost = self.is_bottommost_output(tgt, first, last);
         // Jobs are pure-node (see `try_select`): every input shares one
-        // node, and the output inherits it. `job_max_wall` is the
+        // node, and the output inherits it. `job_drop_wall` is the
         // conservative wall for dropped pieces (see `RdelDrop`). The
         // drop gates come after: they are relative to the job's node.
         c.job_node = if c.n_src > 0 {
@@ -1441,7 +1470,8 @@ impl<
         } else {
             0
         };
-        c.job_max_wall = self.job_wall(c);
+        c.job_max_wall = self.live_inputs_wall(c);
+        c.job_drop_wall = self.drop_wall(c);
         let foreign = self.outside_set(c, first, last, lane);
         // The version-retention set: snapshots live at select time pin this
         // job's keep-set. Watermarks are stored descending so the merge
@@ -1763,13 +1793,66 @@ impl<
             bloom_blocks: u16::try_from(done.bloom_blocks).map_err(|_| Error::TableTooLarge)?,
             bloom_k: done.bloom_k,
             bloom_len: done.bloom_len,
-            // The job is pure-node and `job_max_wall` is the maximum
-            // `seal_wall` over every table whose versions reach this
-            // output (inputs and overlapping targets): grouping-
-            // independent, and never below a contained version's wall.
             node_id: c.job_node,
-            seal_wall: c.job_max_wall,
+            seal_wall: self.output_wall(c),
         }))
+    }
+
+    /// The job's live input tables as the manifest holds them now.
+    fn live_inputs<'a, const CURSORS: usize>(
+        &'a self,
+        c: &'a Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> impl Iterator<Item = &'a TableRef<KEY_MAX>> {
+        let sources = c.inputs[..c.n_src]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| c.src_retired & (1u8 << i) == 0)
+            .map(|(_, input)| input.tref.id);
+        let targets = c.tgt[c.tgt_retired..c.n_tgt].iter().copied();
+        sources
+            .chain(targets)
+            .filter_map(|id| self.manifest.find_table(id))
+    }
+
+    /// The largest `seal_wall` over the job's live inputs.
+    fn live_inputs_wall<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> u64 {
+        self.live_inputs(c).map(|t| t.seal_wall).max().unwrap_or(0)
+    }
+
+    /// The wall of the job's next output: the maximum `seal_wall` over
+    /// every table whose versions reach it (inputs and overlapping
+    /// targets), so it is grouping-independent and never below a
+    /// contained version's wall. A stamp may have filled in an input's
+    /// wall since the job last read it, so the live ones are read again.
+    /// `job_max_wall` keeps those of the retired inputs: this ran before
+    /// the commit that retired them.
+    fn output_wall<const CURSORS: usize>(
+        &self,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> u64 {
+        c.job_max_wall = c.job_max_wall.max(self.live_inputs_wall(c));
+        c.job_max_wall
+    }
+
+    /// Whether a `stamp_table` still to come could raise the wall of one
+    /// of the job's inputs: the input itself has no wall yet, or a table
+    /// of its node that has none may share versions with it (see
+    /// [`Manifest::stage_stamp`]). A table flushed after this shares
+    /// none: its sequences are all newer.
+    fn wall_may_rise<const CURSORS: usize>(
+        &self,
+        c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+    ) -> bool {
+        self.live_inputs(c).any(|input| {
+            self.manifest.tables().iter().any(|t| {
+                t.seal_wall == 0
+                    && t.node_id == input.node_id
+                    && t.may_share_versions((input.min_seq, input.max_seq))
+            })
+        })
     }
 
     /// The largest last key of the job's live inputs: no key the job

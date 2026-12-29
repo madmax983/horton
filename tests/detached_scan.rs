@@ -786,7 +786,10 @@ where
             RevScanOver::<R, 64, 4096>::detached_in(rev_state, page, manifest, device, cache, node);
         scan.use_block_pool(pool);
         // Nothing before a seek, whatever the state held.
-        assert_eq!(block_on(scan.prev(&mut k, &mut v)).unwrap(), None);
+        assert!(matches!(
+            block_on(scan.prev(&mut k, &mut v)),
+            Err(Error::NotPositioned)
+        ));
         block_on(scan.seek_prev_with_time(from, stop, seq, now)).unwrap();
         while let Some((kl, vl)) = block_on(scan.prev(&mut k, &mut v)).unwrap() {
             out.push((k[..kl].to_vec(), v[..vl].to_vec()));
@@ -795,7 +798,10 @@ where
         let mut scan =
             ScanOver::<R, 64, 4096>::detached_in(state, page, manifest, device, cache, node);
         scan.use_block_pool(pool);
-        assert_eq!(block_on(scan.next(&mut k, &mut v)).unwrap(), None);
+        assert!(matches!(
+            block_on(scan.next(&mut k, &mut v)),
+            Err(Error::NotPositioned)
+        ));
         block_on(scan.seek_with_time(from, stop, seq, now)).unwrap();
         while let Some((kl, vl)) = block_on(scan.next(&mut k, &mut v)).unwrap() {
             out.push((k[..kl].to_vec(), v[..vl].to_vec()));
@@ -979,9 +985,9 @@ fn a_kept_scan_state_carries_nothing_from_one_scan_to_the_next() {
                 scan.use_block_pool(&mut pool);
             }
             assert_eq!(
-                block_on(scan.prev(&mut k, &mut v)).unwrap(),
-                None,
-                "a head before the seek"
+                block_on(scan.prev(&mut k, &mut v)),
+                Err(Error::NotPositioned),
+                "a step before the seek"
             );
             block_on(scan.seek_prev(&from, None, u64::MAX)).unwrap();
             let mut got = Vec::new();
@@ -1011,9 +1017,9 @@ fn a_kept_scan_state_carries_nothing_from_one_scan_to_the_next() {
                 scan.use_block_pool(&mut pool);
             }
             assert_eq!(
-                block_on(scan.next(&mut k, &mut v)).unwrap(),
-                None,
-                "a head before the seek"
+                block_on(scan.next(&mut k, &mut v)),
+                Err(Error::NotPositioned),
+                "a step before the seek"
             );
             block_on(scan.seek(&from, None, u64::MAX)).unwrap();
             let mut got = Vec::new();
@@ -1066,22 +1072,13 @@ impl BlockDevice for FailOn<'_> {
     }
 }
 
-/// What a step after a failed seek gave: the entry, or that it failed.
-fn step_after<E: core::fmt::Debug>(
-    r: Result<Option<(usize, usize)>, Error<E>>,
-    (k, v): (&[u8], &[u8]),
-) -> Result<Option<Entries>, String> {
-    r.map(|o| o.map(|(kl, vl)| vec![(k[..kl].to_vec(), v[..vl].to_vec())]))
-        .map_err(|e| format!("{e:?}"))
-}
-
 /// A seek that fails part-way over a kept state, then a step without a
-/// new seek, does what it does on a fresh scan: no cursor an earlier
-/// scan left in the state is counted, so the step cannot yield that
-/// scan's head. Found in review of ADR-0037: a forward seek counted a
-/// table's cursor slot before reading it into place.
+/// new seek, is refused, as it is on a fresh scan. It yields neither a
+/// head an earlier scan left in the state (found in review of ADR-0037)
+/// nor the sources the seek did reach: the page's entries without the
+/// tables' would be a scan with entries missing (issue #132).
 #[test]
-fn a_failed_seek_over_a_kept_state_yields_what_a_fresh_one_does() {
+fn a_step_after_a_failed_seek_is_refused() {
     let db = twin(b'x');
     let manifest = *db.manifest();
     let mut page = Box::new(Page::<64, 4096>::new());
@@ -1098,7 +1095,6 @@ fn a_failed_seek_over_a_kept_state_yields_what_a_fresh_one_does() {
             .map(|t| t.index_block().unwrap())
             .collect(),
     };
-    let empty = Box::new(Page::<64, 4096>::new());
     let mut state = Box::new(State::new());
     let mut rev_state = Box::new(RevState::new());
     // Forward.
@@ -1112,18 +1108,19 @@ fn a_failed_seek_over_a_kept_state_yields_what_a_fresh_one_does() {
     }
     let kept = {
         let mut scan =
-            ScanOver::<_, 64, 4096>::detached_in(&mut state, &empty, &manifest, &failing, None, 1);
+            ScanOver::<_, 64, 4096>::detached_in(&mut state, &page, &manifest, &failing, None, 1);
         assert!(block_on(scan.seek(&from, None, u64::MAX)).is_err());
-        step_after(block_on(scan.next(&mut k, &mut v)), (&k, &v))
+        block_on(scan.next(&mut k, &mut v))
     };
     let fresh = {
         let mut scan = Box::new(ScanOver::<_, 64, 4096>::detached(
-            &empty, &manifest, &failing, None, 1,
+            &page, &manifest, &failing, None, 1,
         ));
         assert!(block_on(scan.seek(&from, None, u64::MAX)).is_err());
-        step_after(block_on(scan.next(&mut k, &mut v)), (&k, &v))
+        block_on(scan.next(&mut k, &mut v))
     };
-    assert_eq!(kept, fresh, "forward");
+    assert_eq!(kept, Err(Error::NotPositioned), "forward, kept state");
+    assert_eq!(fresh, Err(Error::NotPositioned), "forward, fresh scan");
     // Reverse.
     db.copy_memtable_range_rev(&from, None, 10_000, &mut page)
         .unwrap();
@@ -1142,21 +1139,22 @@ fn a_failed_seek_over_a_kept_state_yields_what_a_fresh_one_does() {
     let kept = {
         let mut scan = RevScanOver::<_, 64, 4096>::detached_in(
             &mut rev_state,
-            &empty,
+            &page,
             &manifest,
             &failing,
             None,
             1,
         );
         assert!(block_on(scan.seek_prev(&from, None, u64::MAX)).is_err());
-        step_after(block_on(scan.prev(&mut k, &mut v)), (&k, &v))
+        block_on(scan.prev(&mut k, &mut v))
     };
     let fresh = {
         let mut scan = Box::new(RevScanOver::<_, 64, 4096>::detached(
-            &empty, &manifest, &failing, None, 1,
+            &page, &manifest, &failing, None, 1,
         ));
         assert!(block_on(scan.seek_prev(&from, None, u64::MAX)).is_err());
-        step_after(block_on(scan.prev(&mut k, &mut v)), (&k, &v))
+        block_on(scan.prev(&mut k, &mut v))
     };
-    assert_eq!(kept, fresh, "reverse");
+    assert_eq!(kept, Err(Error::NotPositioned), "reverse, kept state");
+    assert_eq!(fresh, Err(Error::NotPositioned), "reverse, fresh scan");
 }

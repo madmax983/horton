@@ -10,7 +10,9 @@
 //! Add `--s3 s3://bucket/prefix` to archive to S3 instead of a local
 //! directory (see `cloud.rs` for the environment variables). The recorder
 //! keeps its flash image and archive under `target/flight_recorder/`;
-//! `--fresh` starts over.
+//! `--fresh` starts over with a blank flash, which is a new recording: in a
+//! shared archive its tables sit beside the earlier recordings', under names
+//! of their own.
 //!
 //! The database is horton, compiled for a 2 MiB NOR flash partition:
 //! 512 sectors of 4 KiB, keys of 10 bytes, values of 8.
@@ -28,6 +30,7 @@ mod verify;
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -37,7 +40,7 @@ use horton::{BlockDevice, Config, Manifest};
 use archive::{RamDevice, fetch, ingest};
 use cloud::{DirBucket, MemBucket, ObjectStore, S3Bucket};
 use flash::SimFlash;
-use recorder::{Recorder, Stats, Stop, latest_tick};
+use recorder::{Recorder, Stats, Stop, latest_tick, recording};
 use verify::{ArchiveIndex, Coverage, check, scan};
 
 pub use format::*;
@@ -107,6 +110,10 @@ fn parse_args() -> Result<Args, String> {
             n if n.parse::<u64>().is_ok() => args.count = n.parse().ok(),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    // Checked here, before `--fresh` erases anything.
+    if args.mode == "record" && args.count == Some(0) {
+        return Err("--ticks: record at least 1 tick".into());
     }
     Ok(args)
 }
@@ -178,15 +185,17 @@ fn record(args: &Args) -> Result<(), String> {
     let opened = block_on(db.open()).map_err(|e| format!("open: {e:?}"))?;
     assert!(db.is_open(), "open() succeeded, so the handle is usable");
     let resume = latest_tick(&db).map_err(|s| s.0)?.map_or(0, |t| t + 1);
-    let boots = boot(&mut db)?;
+    let recording = recording(&mut db, new_recording_id).map_err(|s| s.0)?;
+    let mut rec = Recorder::new(&mut *store, recording).map_err(|s| s.0)?;
+    let boots = boot(&mut db, &mut rec, resume)?;
     layout_report(&db);
     if reboot {
         println!(
             "\nboot #{boots}: recovered {} WAL records, {} tables in level 0; resuming at tick {resume}",
             opened.recovered_records, opened.l0_tables
         );
-        let mut index = ArchiveIndex::default();
-        verify_report(&db, &*store, &mut index, None)?;
+        let mut index = ArchiveIndex::new(recording);
+        verify_report(&db, rec.store(), &mut index, None)?;
     } else {
         println!("\nboot #{boots}: a fresh chip");
     }
@@ -202,7 +211,6 @@ fn record(args: &Args) -> Result<(), String> {
         resume + ticks,
         rate.map_or(String::new(), |r| format!(" at {r} ticks/s"))
     );
-    let mut rec = Recorder::new(&mut *store).map_err(|s| s.0)?;
     let start = Instant::now();
     let mut last_line = Instant::now();
     rec.run(&mut db, resume, resume + ticks, &mut |t, rec, db| {
@@ -226,14 +234,32 @@ fn record(args: &Args) -> Result<(), String> {
     wear_report(&db);
     run_report(&stats, &location);
     header("verifying");
-    let mut index = ArchiveIndex::default();
+    let mut index = ArchiveIndex::new(recording);
     verify_report(&db, &*store, &mut index, None)?;
     println!("\nnext: run it again to resume, `torture` to cut the power 500 times, or `restore`");
     Ok(())
 }
 
-/// Bumps the boot counter: a plain `get` and `put` of a metadata key.
-fn boot<D: BlockDevice>(db: &mut RecorderDb<D>) -> Result<u64, String>
+/// An id for a new recording: the time in seconds, so an archive lists its
+/// recordings in order, then 32 random bits.
+fn new_recording_id() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    let seconds = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_secs());
+    // Every `RandomState` has random keys; the standard library has no
+    // other source of randomness.
+    seconds << 32 | RandomState::new().hash_one(seconds) >> 32
+}
+
+/// Bumps the boot counter: a plain `get` and `put` of a metadata key. The
+/// last run may have left the memtable or the WAL full, so the put makes
+/// room like any other write.
+fn boot<D: BlockDevice>(
+    db: &mut RecorderDb<D>,
+    rec: &mut Recorder<'_>,
+    t: u64,
+) -> Result<u64, String>
 where
     D::Error: core::fmt::Debug,
 {
@@ -242,7 +268,8 @@ where
         .map_err(|e| format!("get: {e:?}"))?
         .map_or(0, |_| u64::from_le_bytes(buf))
         + 1;
-    block_on(db.put(BOOT_KEY, &n.to_le_bytes())).map_err(|e| format!("put: {e:?}"))?;
+    rec.retry(db, t, |db| block_on(db.put(BOOT_KEY, &n.to_le_bytes())))
+        .map_err(|s| s.0)?;
     Ok(n)
 }
 
@@ -360,9 +387,10 @@ fn torture(args: &Args) -> Result<(), String> {
     );
     let mut rng = Rng::new(args.seed);
     let mut bucket = MemBucket::default();
+    let recording = Recording::Id(args.seed);
     let mut run = Torture {
-        rec: Recorder::new(&mut bucket).map_err(|s| s.0)?,
-        index: ArchiveIndex::default(),
+        rec: Recorder::new(&mut bucket, recording).map_err(|s| s.0)?,
+        index: ArchiveIndex::new(recording),
         acked: None,
         landed: 0,
         layout: None,
@@ -421,6 +449,8 @@ fn torture(args: &Args) -> Result<(), String> {
 /// disjoint ticks, so compaction has nothing to merge and the slots run
 /// out after a few dozen tables. Tables can overlap (a table merged while
 /// it was being archived leaves a spare copy), so each reading counts once.
+///
+/// Every recording starts at tick 0, so each is a history of its own.
 fn restore(store: &dyn ObjectStore) -> Result<(), String> {
     header("ground station");
     let keys = store.list("tables/").map_err(|e| e.to_string())?;
@@ -431,6 +461,30 @@ fn restore(store: &dyn ObjectStore) -> Result<(), String> {
         );
         return Ok(());
     }
+    let mut recordings = BTreeMap::<Recording, Vec<String>>::new();
+    for key in keys {
+        recordings.entry(Recording::of(&key)).or_default().push(key);
+    }
+    let mut failures = Vec::new();
+    for (recording, keys) in &recordings {
+        match recording {
+            Recording::Id(id) => println!("\nrecording {id:016x}"),
+            Recording::Unnamed if recordings.len() > 1 => println!("\nrecording without an id"),
+            Recording::Unnamed => {}
+        }
+        if let Err(e) = restore_recording(store, keys) {
+            failures.push(e);
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+/// Rebuilds one recording's history from its tables, the objects `keys`.
+fn restore_recording(store: &dyn ObjectStore, keys: &[String]) -> Result<(), String> {
     // Which readings (bits 0-3) and alarm (bit 4) each tick has so far.
     let mut seen: Vec<u8> = Vec::new();
     let mut sensors = [SensorStats::default(); SENSORS as usize];
@@ -438,7 +492,7 @@ fn restore(store: &dyn ObjectStore) -> Result<(), String> {
     let mut problems = Vec::new();
     let mut cov = Coverage::default();
     let mut scratch = Box::new(RecorderCompaction::new());
-    for key in &keys {
+    for key in keys {
         let table = fetch(store, key)?;
         blocks += u64::from(table.sealed.block_count);
         let size = ((u64::from(table.sealed.block_count) + 1) * 64)
@@ -830,6 +884,28 @@ fn diagnose(db: &RecorderDb<Chip>, problems: &[String]) {
                 tb.entry_count,
                 tb.rdel_blocks
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The recorder can be stopped after any tick and started again, also
+    /// when that tick left the memtable or the WAL full.
+    #[test]
+    fn boots_after_a_stop_at_any_tick() {
+        let mut bucket = MemBucket::default();
+        let mut rec = Recorder::new(&mut bucket, Recording::Unnamed).expect("empty bucket");
+        let mut chip = SimFlash::ram(SECTORS);
+        for t in 0..400 {
+            let mut db = Box::new(RecorderDb::new(Chip::new(chip, 0), config()));
+            rec.rebooted();
+            block_on(db.open()).expect("open");
+            assert_eq!(boot(&mut db, &mut rec, t), Ok(t + 1), "boot at tick {t}");
+            rec.tick(&mut db, t).expect("tick");
+            chip = db.into_device().into_flash();
         }
     }
 }

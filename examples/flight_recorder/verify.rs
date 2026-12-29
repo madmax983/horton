@@ -22,8 +22,8 @@ use horton::{BlockDevice, Config};
 use crate::archive::{RamDevice, fetch, ingest};
 use crate::cloud::ObjectStore;
 use crate::{
-    EVENT_EVERY, KEY_MAX, PURGE_EVERY, RecorderCompaction, RecorderDb, RecorderScan, SENSORS,
-    VAL_MAX, block_on, purge_window, tick_of, value,
+    EVENT_EVERY, KEY_MAX, PURGE_EVERY, RecorderCompaction, RecorderDb, RecorderScan, Recording,
+    SENSORS, VAL_MAX, block_on, purge_window, tick_of, value,
 };
 
 /// Which parts of each tick's frame were found: bits 0-3 are the sensors,
@@ -97,16 +97,25 @@ where
     }
 }
 
-/// What the archive holds, built up one object at a time. Objects never
-/// change, so each is fetched and scanned once.
-#[derive(Default)]
+/// What the archive holds of one recording, built up one object at a time.
+/// Objects never change, so each is fetched and scanned once.
 pub struct ArchiveIndex {
+    recording: Recording,
     seen: BTreeMap<String, (u64, u64)>,
     pub coverage: Coverage,
     pub bytes: u64,
 }
 
 impl ArchiveIndex {
+    pub fn new(recording: Recording) -> Self {
+        Self {
+            recording,
+            seen: BTreeMap::new(),
+            coverage: Coverage::default(),
+            bytes: 0,
+        }
+    }
+
     pub fn objects(&self) -> usize {
         self.seen.len()
     }
@@ -121,7 +130,8 @@ impl ArchiveIndex {
             }
         };
         for key in keys {
-            if self.seen.contains_key(&key) {
+            // Another recording's ticks would hide what this one lost.
+            if Recording::of(&key) != self.recording || self.seen.contains_key(&key) {
                 continue;
             }
             match fetch(store, &key) {

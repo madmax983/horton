@@ -15,13 +15,16 @@
 //! When the database needs room (a full memtable, WAL or level 0) the
 //! error says what to do, and [`Recorder::make_room`] does it.
 
-use horton::{BlockDevice, Error, TableRef, WriteBatch};
+use std::collections::BTreeSet;
 
-use crate::archive::{object_key, upload};
+use horton::{ArchivePlan, BlockDevice, Error, TableRef, WriteBatch};
+
+use crate::archive::{holds, object_key, upload};
 use crate::cloud::ObjectStore;
 use crate::{
-    EVENT_EVERY, HOT_TICKS, KEY_MAX, LEVELS, PURGE_EVERY, RecorderCompaction, RecorderDb,
-    RecorderRevScan, SENSORS, TTL_TICKS, VAL_MAX, block_on, key, purge_window, tick_of, value,
+    BOOT_KEY, EVENT_EVERY, HOT_TICKS, KEY_MAX, LEVELS, PURGE_EVERY, RECORDING_KEY,
+    RecorderCompaction, RecorderDb, RecorderRevScan, Recording, SENSORS, TTL_TICKS, VAL_MAX,
+    block_on, key, purge_window, tick_of, value,
 };
 
 /// Counters for the report.
@@ -42,7 +45,12 @@ pub struct Stats {
 pub struct Recorder<'s> {
     scratch: Box<RecorderCompaction>,
     store: &'s mut dyn ObjectStore,
-    uploaded: std::collections::BTreeSet<String>,
+    recording: Recording,
+    /// Objects the archive held at the start. The name alone does not
+    /// prove one is our table, so each is compared before it counts.
+    found: BTreeSet<String>,
+    /// Objects known to be this flash's tables.
+    uploaded: BTreeSet<String>,
     snapshot: Option<u64>,
     pub stats: Stats,
 }
@@ -56,8 +64,9 @@ fn stop<E: core::fmt::Debug>(what: &str) -> impl Fn(E) -> Stop + '_ {
 }
 
 impl<'s> Recorder<'s> {
-    pub fn new(store: &'s mut dyn ObjectStore) -> Result<Self, Stop> {
-        let uploaded = store
+    /// A recorder that archives the tables of `recording` to `store`.
+    pub fn new(store: &'s mut dyn ObjectStore, recording: Recording) -> Result<Self, Stop> {
+        let found = store
             .list("tables/")
             .map_err(stop("listing the archive"))?
             .into_iter()
@@ -65,7 +74,9 @@ impl<'s> Recorder<'s> {
         Ok(Self {
             scratch: Box::new(RecorderCompaction::new()),
             store,
-            uploaded,
+            recording,
+            found,
+            uploaded: BTreeSet::new(),
             snapshot: None,
             stats: Stats::default(),
         })
@@ -273,18 +284,8 @@ impl<'s> Recorder<'s> {
                 let Some(plan) = db.archive_plan(level, table.id) else {
                     continue;
                 };
-                // 1. Upload (skipped when a crash already did it: ids never
-                //    repeat, so the object is this table).
-                let name = object_key(table.id);
-                if self.uploaded.insert(name.clone()) {
-                    match upload(db, &plan, self.store) {
-                        Ok(bytes) => self.stats.archived_bytes += bytes,
-                        Err(e) => {
-                            self.uploaded.remove(&name);
-                            return Err(Stop(format!("upload {name}: {e}")));
-                        }
-                    }
-                }
+                // 1. Upload.
+                self.store_table(db, &plan)?;
                 // 2. Only then forget it locally.
                 match block_on(db.archive_commit(level, table.id)) {
                     Ok(true) => {
@@ -300,6 +301,37 @@ impl<'s> Recorder<'s> {
             }
         }
         Ok(moved)
+    }
+
+    /// Makes sure the archive holds the table: uploads it, unless a run
+    /// that was cut before the commit already did.
+    fn store_table<D: BlockDevice>(
+        &mut self,
+        db: &RecorderDb<D>,
+        plan: &ArchivePlan<KEY_MAX>,
+    ) -> Result<(), Stop>
+    where
+        D::Error: core::fmt::Debug,
+    {
+        let name = object_key(self.recording, plan.table.id);
+        if self.uploaded.contains(&name) {
+            return Ok(());
+        }
+        if !self.found.contains(&name) {
+            self.stats.archived_bytes += upload(db, plan, self.store, &name)
+                .map_err(|e| Stop(format!("upload {name}: {e}")))?;
+        } else if !holds(db, plan, self.store, &name)
+            .map_err(|e| Stop(format!("checking {name}: {e}")))?
+        {
+            return Err(Stop(format!(
+                "the archive at {} already has a different table as {name}, \
+                 from another flash or another copy of this one. The table \
+                 is still on this flash; archive it somewhere else",
+                self.store.location()
+            )));
+        }
+        self.uploaded.insert(name);
+        Ok(())
     }
 
     /// The snapshot taken before the purge still sees the purged readings;
@@ -370,4 +402,205 @@ where
     Ok(block_on(scan.prev(&mut k, &mut v))
         .map_err(stop("prev"))?
         .map(|(kl, _)| tick_of(&k[..kl])))
+}
+
+/// The recording on this flash. A blank flash starts one: `new_id` becomes
+/// its id, stored before the first frame. A flash that has booted without
+/// an id predates them and stays unnamed, so it finds its archive again.
+pub fn recording<D: BlockDevice>(
+    db: &mut RecorderDb<D>,
+    new_id: impl FnOnce() -> u64,
+) -> Result<Recording, Stop>
+where
+    D::Error: core::fmt::Debug,
+{
+    let mut buf = [0u8; VAL_MAX];
+    if block_on(db.get(RECORDING_KEY, &mut buf))
+        .map_err(stop("get the recording id"))?
+        .is_some()
+    {
+        return Ok(Recording::Id(u64::from_le_bytes(buf)));
+    }
+    if block_on(db.get(BOOT_KEY, &mut buf))
+        .map_err(stop("get the boot count"))?
+        .is_some()
+    {
+        return Ok(Recording::Unnamed);
+    }
+    let id = new_id();
+    block_on(db.put(RECORDING_KEY, &id.to_le_bytes())).map_err(stop("put the recording id"))?;
+    Ok(Recording::Id(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::MemBucket;
+    use crate::flash::SimFlash;
+    use crate::verify::{ArchiveIndex, Coverage, check, scan};
+    use crate::{Chip, SECTORS, config};
+
+    type Flash = Box<RecorderDb<Chip>>;
+
+    fn power_on(chip: SimFlash) -> Flash {
+        let mut db = Box::new(RecorderDb::new(Chip::new(chip, 0), config()));
+        block_on(db.open()).expect("open");
+        db
+    }
+
+    fn reboot(db: Flash) -> Flash {
+        power_on(db.into_device().into_flash())
+    }
+
+    /// Records `ticks` on `db`, restarting before tick `restart`: that
+    /// moves the flushes, so two recordings cut their tables differently
+    /// under the same ids.
+    fn record(
+        mut db: Flash,
+        bucket: &mut MemBucket,
+        recording: Recording,
+        restart: Option<u64>,
+        ticks: u64,
+    ) -> Result<Flash, Stop> {
+        let mut rec = Recorder::new(bucket, recording)?;
+        for t in 0..ticks {
+            if restart == Some(t) {
+                rec.rebooted();
+                db = reboot(db);
+                // As `record` does at every start.
+                block_on(db.put(BOOT_KEY, &2u64.to_le_bytes())).expect("put");
+            }
+            rec.tick(&mut db, t)?;
+        }
+        Ok(db)
+    }
+
+    /// What is missing from `db` and its own recording's archive together.
+    fn problems(db: &RecorderDb<Chip>, bucket: &MemBucket, recording: Recording) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut local = Coverage::default();
+        scan(db, &mut local, &mut problems);
+        let mut index = ArchiveIndex::new(recording);
+        index.refresh(bucket, &mut problems);
+        assert!(index.objects() > 0, "recorded long enough to archive");
+        check(&local, &index.coverage, None, &mut problems);
+        problems
+    }
+
+    fn objects(bucket: &MemBucket) -> Vec<(String, Vec<u8>)> {
+        let names = bucket.list("tables/").expect("list");
+        names
+            .into_iter()
+            .map(|n| (n.clone(), bucket.get(&n).expect("listed")))
+            .collect()
+    }
+
+    /// Issue #145: a new flash numbers its tables from the start again, so
+    /// it met objects of the same name and dropped its tables unarchived.
+    #[test]
+    fn a_new_flash_keeps_clear_of_an_old_archive() {
+        let mut bucket = MemBucket::default();
+        let mut start = |restart, id| {
+            let mut db = power_on(SimFlash::ram(SECTORS));
+            let recording = recording(&mut db, || id).expect("recording");
+            let db = record(db, &mut bucket, recording, restart, 4000).expect("record");
+            (db, recording, objects(&bucket))
+        };
+        let (old, old_recording, before) = start(Some(1), 7);
+        let (new, new_recording, after) = start(None, 8);
+        assert_eq!(problems(&old, &bucket, old_recording), [""; 0]);
+        assert_eq!(problems(&new, &bucket, new_recording), [""; 0]);
+        assert!(
+            before.iter().all(|object| after.contains(object)),
+            "the old recording's objects are untouched"
+        );
+    }
+
+    /// Two flashes under one name (from before ids, or a copied image):
+    /// the second stops with its table still on flash.
+    #[test]
+    fn a_different_table_under_our_name_stops_the_recorder() {
+        let mut bucket = MemBucket::default();
+        let chip = || power_on(SimFlash::ram(SECTORS));
+        record(chip(), &mut bucket, Recording::Unnamed, Some(1), 4000).expect("first");
+        let before = objects(&bucket);
+
+        let mut db = chip();
+        let mut rec = Recorder::new(&mut bucket, Recording::Unnamed).expect("list");
+        let (t, Stop(msg)) = (0..4000)
+            .find_map(|t| rec.tick(&mut db, t).err().map(|e| (t, e)))
+            .expect("the names collide");
+        assert!(msg.contains("a different table"), "{msg}");
+        assert_eq!(objects(&bucket), before);
+
+        let db = reboot(db);
+        let mut problems = Vec::new();
+        let mut local = Coverage::default();
+        scan(&db, &mut local, &mut problems);
+        check(&local, &Coverage::default(), Some(t), &mut problems);
+        assert_eq!(problems, [""; 0], "every frame is still on flash");
+    }
+
+    /// A power cut between the upload and the commit: the next run finds
+    /// its own object, does not store it twice, and commits.
+    #[test]
+    fn an_upload_cut_before_its_commit_is_finished() {
+        let id = Recording::Id(7);
+        let mut bucket = MemBucket::default();
+        let mut db = power_on(SimFlash::ram(SECTORS));
+        // Upload every table that will be cold at tick 4000, uncommitted.
+        let mut rec = Recorder::new(&mut bucket, id).expect("list");
+        for t in 0..3000 {
+            rec.tick(&mut db, t).expect("tick");
+        }
+        drop(rec);
+        let mut stored = 0;
+        for level in 0..LEVELS {
+            for table in db.level_tables(level).unwrap_or(&[]) {
+                let plan = db.archive_plan(level, table.id).expect("live table");
+                upload(&db, &plan, &mut bucket, &object_key(id, table.id)).expect("upload");
+                stored += 1;
+            }
+        }
+        assert!(stored > 0);
+
+        let mut db = reboot(db);
+        let mut rec = Recorder::new(&mut bucket, id).expect("list");
+        let moved = rec.archive_cold(&mut db, 10_000).expect("archive");
+        assert!(moved > 0);
+        assert_eq!(rec.stats.archived_bytes, 0, "nothing is stored twice");
+        drop(rec);
+        assert_eq!(objects(&bucket).len(), stored);
+    }
+
+    #[test]
+    fn a_flash_keeps_its_recording() {
+        let mut db = power_on(SimFlash::ram(SECTORS));
+        assert_eq!(recording(&mut db, || 7).expect("new"), Recording::Id(7));
+        let mut db = reboot(db);
+        assert_eq!(recording(&mut db, || 8).expect("kept"), Recording::Id(7));
+
+        // A flash from before recordings had ids.
+        let mut db = power_on(SimFlash::ram(SECTORS));
+        block_on(db.put(BOOT_KEY, &1u64.to_le_bytes())).expect("put");
+        assert_eq!(recording(&mut db, || 8).expect("old"), Recording::Unnamed);
+    }
+
+    #[test]
+    fn object_names_carry_their_recording() {
+        for (recording, name) in [
+            (Recording::Unnamed, "tables/0000000049.hrt"),
+            (
+                Recording::Id(0x1f),
+                "tables/000000000000001f-0000000049.hrt",
+            ),
+            (
+                Recording::Id(u64::MAX),
+                "tables/ffffffffffffffff-0000000049.hrt",
+            ),
+        ] {
+            assert_eq!(object_key(recording, 49), name);
+            assert_eq!(Recording::of(name), recording);
+        }
+    }
 }

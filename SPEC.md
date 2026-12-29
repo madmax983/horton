@@ -192,6 +192,18 @@ included. A record never spans blocks; a group may.
   rewrite leaves behind read as older and are rejected. In-flight units
   survive a crash whole or not at all, in any combination; what one
   recovery decides, later ones keep.
+- When the live records outgrow the memtable (a build with a larger one
+  wrote them), open writes them all to one level-0 table instead, the
+  one a flush under that build would have written, and commits it as a
+  flush does: the table, `wal_head` past the log and `flushed_seq` in
+  one manifest commit, so a crash before it leaves the log as it was
+  (ADR-0085). It is an external sort: each pass replays the log and
+  keeps the next memtable's worth of records in table order. A pass must
+  find the records the first replay found, and is repeated up to
+  `RECOVERY_READS` times if not. With no room for the table, open
+  returns `NeedsCompaction` and writes no table; `compact_step` then
+  runs on the closed handle, counting every sequence number above
+  `flushed_seq` as live outside the job.
 - A commit that fails after a block of it reached the device, or whose
   block write failed (a write that reports an error may still reach the
   medium), is not applied, but its records may replay: its sequence
@@ -345,6 +357,7 @@ and its table refs.
   so the `Db` commits the manifest in RAM over that copy before its
   next write of any kind. It uses `seq + copies`, so a torn rewrite
   never passes as one copy with the failed commit's blocks (ADR-0058).
+  A commit whose future was dropped counts as failed (§6).
 - **Recovery:** a copy is intact only when every block's CRC holds and all
   agree on `seq` and `count`; the newest intact copy wins. A commit torn
   anywhere falls back to the previous copy. No intact copy but a blank
@@ -463,10 +476,13 @@ an open request has work.
   that fails loses the job (the next `compact_step` abandons it), and
   `Compaction::abandon` does the same on the caller's word. Until that
   next `compact_step`, the caller must not run `compact_step` with
-  another scratch, `request_compaction`, `ingest_table`,
+  another scratch in the same lane, `request_compaction`,
   `archive_commit` or `open` on the `Db`: they free the slot the merge
-  is writing. Everything that may run between two `compact_step`s may
-  run meanwhile. The result is the tree `compact_step` alone leaves,
+  is writing. Everything else that may run between two `compact_step`s
+  may run meanwhile. `stamp_table` (a claim of a legacy table) and
+  `ingest_table` abandon the job, but its inputs and its output slot
+  stay held until the lane's next step, which discards the merge and
+  selects afresh (ADR-0069). The result is the tree `compact_step` alone leaves,
   block for block.
 - **Two jobs at a time** (ADR-0025): `compact_step_in(lane, scratch)`
   steps the job of one of two lanes (`Lane`, `COMPACTION_LANES`), each
@@ -514,7 +530,12 @@ an open request has work.
   false claim answers from the tables alone.
 - **Scans** (`Scan`, `RevScan`): a merge over the memtable and one
   cursor per table in caller-owned state, same winner rule, skipping
-  hidden keys; `BufferTooSmall` never consumes an entry. A scan holds
+  hidden keys; `BufferTooSmall` never consumes an entry. `Ok(None)`
+  means the range is exhausted: a scan whose last seek did not succeed,
+  or that never had one, answers `NotPositioned` (ADR-0074). A call that
+  failed on a device read, or whose future was dropped, can be made
+  again: the scan finishes moving off the last key at the start of a
+  call, before it looks at any other (ADR-0082). A scan holds
   one decoded block of its own; `use_block_pool` lends it more, so a
   table's block stays decoded while the merge is at another table. A
   forward seek reads the tables whose range holds `start`; a table that
@@ -544,7 +565,10 @@ an open request has work.
 
 `archive_plan` / `archive_commit` hand a sealed table to caller storage
 and forget it locally; `archive_commit` refuses (`WouldResurrect`) a
-table whose tombstones still hide a value anywhere. `ingest_table`
+table whose tombstones still hide a value anywhere, or that holds a
+value with an expiry over an older value that outlives it: a missing key
+never turns into an older value, at any `now` (ADR-0079). A key the
+table only overwrote reads as its older version again. `ingest_table`
 copies a sealed table in, verifies and relocates it, and grafts it at
 L0 (ADR-0005) under a fresh id of the receiving database's own: tables
 from several primaries collide on their ids. A live table matching
@@ -615,7 +639,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 |---|---|---|
 | `TableFull`, `ArenaFull` | memtable full | `flush()`, retry |
 | `WalFull` | WAL region exhausted | `flush()` (it wraps the WAL), retry |
-| `NeedsCompaction` | L0 full, or no slot until tables merge | `compact_step` until `Done`, retry |
+| `NeedsCompaction` | L0 full, or no slot until tables merge (also from `open()`, for a log larger than the memtable) | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot, and compaction cannot free one | delete (or set `purge_before`), `request_compaction(0)` and compact; archive; or grow the region up to `Db::MAX_USEFUL_DEVICE_BLOCKS`, past which more tables or larger blocks (ADR-0064) |
 | `TooManyNodes` | tables of more than `Db::MAX_NODES` nodes: each keeps a slot for good | archive every table of a node, or a shape with more tables (ADR-0092) |
 | `SnapshotLimit` | 8 snapshots live | release one |
@@ -624,7 +648,8 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `Busy` | another `get` holds the shared read buffers | finish it, retry |
 | `BadConfig` | regions overlap or are too small | fix the `Config` |
 | `NotOpen` | used before `open()` | call `open()` |
-| `WouldResurrect` | archive refused | see the API docs |
+| `NotPositioned` | a scan stepped before a seek succeeded on it | `seek` / `seek_prev` |
+| `WouldResurrect` | archive refused: a missing key could read as an older value | `request_compaction(0)` and compact, then archive |
 | `KeyTooLarge`, `ValueTooLarge`, `EmptyKey`, `BufferTooSmall`, `BadBufferLen`, `BadLevel` | caller input | fix the call |
 | `CorruptBlock`, `CorruptWal`, `CorruptManifest` | integrity failure | — |
 | `ManifestFull`, `CounterExhausted` | invariant / counter overflow | — |
@@ -632,6 +657,25 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 
 `NeedsCompaction` is returned only while `compaction_pending()` is true,
 so a compact-then-retry loop always makes progress.
+
+### Dropped calls
+
+Any `Db` future may be dropped at a device wait. It then leaves what a
+call that failed with `Error::Device` at that wait leaves, and the next
+call cleans up (ADR-0088):
+
+- A write consumes its sequence numbers and counts against the memtable
+  until the next flush. It is not visible; until that flush a reopen may
+  replay it, whole or not at all.
+- A manifest commit is written over before the next write of any kind.
+- A `compact_step` or `merge_detached` gives up the job's uncommitted
+  output. The next `compact_step` selects afresh, and an open request
+  keeps the job's tables due.
+- A dropped `open` leaves the handle closed.
+
+The device's half: an operation whose caller stopped polling may take
+effect or not, but not after a later operation on the same storage has
+started.
 
 ## 7. Region layout (`Config`)
 
@@ -681,7 +725,8 @@ the WAL region bounds the commits between flushes.
   deletes; bottom-level rewrites; every crash point of a rewrite.
 - **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
   fixes the shape, the medium (block, volatile cache, NOR), the faults
-  (transient errors, `Pending`, torn power cuts, read flips), the
+  (transient errors, `Pending`, dropped calls, torn power cuts, read
+  flips), the
   workload and the interleaving of writer ops, detached reads and
   detached merges; every read is checked against the model, and every
   reopen against it with the in-flight write landed whole or not at

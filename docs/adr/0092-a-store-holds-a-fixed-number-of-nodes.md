@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-28)
 
+Index: `Db::MAX_NODES` (`levels × tables_per_level − 3`): each node keeps a table slot for good, so `ingest_table` refuses a node past it with `Error::TooManyNodes`, which also replaces `RegionFull` in a store already past it (issue #127); merging across nodes is not taken; format unchanged
+
 ## Context
 
 Compaction jobs are pure-node, so that a table's one origin stays true

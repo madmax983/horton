@@ -24,6 +24,9 @@
 //!   subset of unflushed writes, each whole, torn or lost), or NOR flash
 //!   through the library's `FlashBlockDevice`, where a cut erase leaves
 //!   a partly erased sector and a cut program a partly programmed one.
+//! - **Drops calls**: a future that returned `Pending` is sometimes
+//!   dropped, as a timeout drops it, and the run carries on with the same
+//!   `Db` and scratch (ADR-0088).
 //! - **Checks against a model** (`dst/model.rs`, on
 //!   `horton::model::model_visible_value`): every acknowledged mutation
 //!   reads back; every read, attached or detached, returns what the
@@ -100,6 +103,10 @@ pub struct Plan {
     /// output compressed, issue #96) for a third of the seeds, else the
     /// default.
     compress_from: u8,
+    /// How often, per thousand polls that return `Pending`, the caller
+    /// drops the future and carries on (a timeout, or the losing arm of a
+    /// `select`, ADR-0088). Needs `Faults::pending` to strike.
+    drop_call: u32,
 }
 
 impl Plan {
@@ -127,8 +134,9 @@ impl Plan {
                 u32::try_from(1 + r.below(max)).expect("small")
             }
         };
-        let faults = Faults {
+        let mut faults = Faults {
             pending: rate(400),
+            pending_starts: false,
             read_err: rate(15),
             write_err: rate(15),
             flush_err: rate(30),
@@ -141,6 +149,12 @@ impl Plan {
         } else {
             horton::DEFAULT_COMPRESSION_FROM_LEVEL
         };
+        let drop_call = if r.below(2) == 0 {
+            0
+        } else {
+            u32::try_from(1 + r.below(100)).expect("small")
+        };
+        faults.pending_starts = drop_call > 0;
         Self {
             seed,
             shape,
@@ -148,6 +162,7 @@ impl Plan {
             faults,
             steps,
             compress_from,
+            drop_call,
         }
     }
 }

@@ -104,28 +104,79 @@ pub const HOT_TICKS: u64 = 3000;
 /// The first bytes of an archive object.
 pub const ARCHIVE_MAGIC: &[u8; 8] = b"HRTARCH1";
 
-/// The name a table is archived under. Table ids never repeat, so storing
-/// a table again after a crash overwrites the object with the same bytes.
-pub struct ObjectName([u8; 21]);
+/// The key of the recording's id, beside [`BOOT_KEY`]. The recorder writes
+/// it once, to a blank flash, before anything else.
+pub const RECORDING_KEY: &[u8] = b"\xFFrec";
+
+/// Which recording a table belongs to: everything one flash holds from
+/// blank to erased. Table ids start again on every blank flash, so an
+/// archive tells tables apart by recording and table id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Recording {
+    /// No id: a flash from before recordings had one, or the live
+    /// logger's, whose archive is its own.
+    Unnamed,
+    /// The id stored under [`RECORDING_KEY`].
+    Id(u64),
+}
+
+impl Recording {
+    /// The recording an object name from [`ObjectName`] belongs to.
+    #[must_use]
+    pub fn of(name: &str) -> Self {
+        name.strip_prefix("tables/")
+            .and_then(|n| n.split_once('-'))
+            .filter(|(id, _)| id.len() == 16)
+            .and_then(|(id, _)| u64::from_str_radix(id, 16).ok())
+            .map_or(Self::Unnamed, Self::Id)
+    }
+}
+
+/// The name a table is archived under. A recording never repeats a table
+/// id, so a name stands for one table for good.
+pub struct ObjectName {
+    bytes: [u8; 38],
+    len: usize,
+}
 
 impl ObjectName {
-    /// `tables/NNNNNNNNNN.hrt` for `table_id`.
+    /// `tables/RRRRRRRRRRRRRRRR-NNNNNNNNNN.hrt`: the recording in hex and
+    /// the table id in decimal. An unnamed recording has only the table id.
     #[must_use]
-    pub fn new(table_id: u32) -> Self {
-        let mut name = *b"tables/0000000000.hrt";
+    pub fn new(recording: Recording, table_id: u32) -> Self {
+        let mut name = Self {
+            bytes: [0; 38],
+            len: 0,
+        };
+        name.push(b"tables/");
+        if let Recording::Id(id) = recording {
+            for nibble in (0..16).rev() {
+                let digit = (id >> (4 * nibble) & 0xF) as usize;
+                name.push(&b"0123456789abcdef"[digit..=digit]);
+            }
+            name.push(b"-");
+        }
+        let mut digits = [0u8; 10];
         let mut id = table_id;
-        for digit in name[7..17].iter_mut().rev() {
+        for digit in digits.iter_mut().rev() {
             *digit = b'0' + (id % 10) as u8;
             id /= 10;
         }
-        Self(name)
+        name.push(&digits);
+        name.push(b".hrt");
+        name
+    }
+
+    fn push(&mut self, part: &[u8]) {
+        self.bytes[self.len..self.len + part.len()].copy_from_slice(part);
+        self.len += part.len();
     }
 
     /// The name as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         // Built from ASCII above.
-        core::str::from_utf8(&self.0).unwrap_or("tables/?.hrt")
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("tables/?.hrt")
     }
 }
 

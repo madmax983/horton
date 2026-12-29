@@ -27,6 +27,7 @@ pub fn job(browser: bool) -> Result<()> {
             .args(["--", "--fresh", "--fast", "--ticks", "12000"])
             .run()
     })?;
+    step("the recorder refuses to record zero ticks", zero_ticks)?;
     step("build the modules", wasm_build)?;
     step("read the recording", || {
         node(&[
@@ -90,6 +91,22 @@ pub fn wasm_build() -> Result<()> {
         fs::copy(&img, web.join("flash.img"))?;
         println!("copied the latest recording to web/flash.img");
     }
+    Ok(())
+}
+
+/// `--ticks 0` is a usage error (exit code 2), reported before `--fresh`
+/// erases the recording.
+fn zero_ticks() -> Result<()> {
+    let image = root().join("target/flight_recorder/flash.img");
+    let status = std::process::Command::new(release_example("flight_recorder"))
+        .args(["--fresh", "--fast", "--ticks", "0"])
+        .current_dir(root())
+        .status()?;
+    ensure!(
+        status.code() == Some(2),
+        "--ticks 0 ended with {status}, not a usage error"
+    );
+    ensure!(image.exists(), "--ticks 0 erased the recording");
     Ok(())
 }
 

@@ -28,6 +28,7 @@ use crate::model::model_max_nodes;
 use crate::slots::{MAX_SLOTS, SlotMap};
 use crate::sstable;
 use crate::wal::{Op, RecoverState, WAL_RECORD_OVERHEAD, WalWriter};
+use recover::LogLoad;
 
 mod archive;
 mod compaction;
@@ -35,6 +36,7 @@ mod flush;
 mod group;
 mod invariants;
 mod read;
+mod recover;
 
 pub use archive::{ArchivePlan, Ingested, SealedTable};
 pub use group::{GROUP_BLOCKS_MAX, GroupCommit, GroupOp};
@@ -241,7 +243,8 @@ pub struct SlotStats {
 /// Summary of a [`Db::open`] call.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenReport {
-    /// WAL records replayed into the memtable.
+    /// WAL records recovered: replayed into the memtable, or written to a
+    /// level-0 table when they outgrow it (see [`Db::open`]).
     pub recovered_records: u64,
     /// Highest sequence number found; the next mutation uses `max_seq + 1`.
     pub max_seq: u64,
@@ -281,7 +284,8 @@ impl Lane {
 /// is abandoned. The job's working state is in its scratch.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Job {
-    /// The job's generation; its scratch carries the same.
+    /// The job's generation; its scratch carries the same, unless the
+    /// job was disowned (see `Db::disown_jobs`).
     pub(crate) generation: u32,
     /// True while the job holds its inputs and, between outputs, a slot.
     pub(crate) active: bool,
@@ -326,6 +330,15 @@ pub(crate) const MAX_SNAPSHOTS: usize = 8;
 
 /// The database handle. Owns the WAL writer (and through it, the device),
 /// the memtable, the manifest, and the table-region slot allocator.
+///
+/// # Dropped calls
+///
+/// Any of the futures may be dropped at a device wait: a timeout, or the
+/// losing arm of a `select`. The call then leaves what one that failed
+/// with [`Error::Device`] at that wait leaves, and the next call cleans up
+/// (ADR-0088). A dropped write is not visible; until the next successful
+/// [`flush`](Db::flush) it counts against the memtable, and a reopen may
+/// bring it back, whole or not at all.
 ///
 /// # Type parameters
 ///
@@ -448,7 +461,8 @@ pub struct Db<
     /// so capacity checks count them, and the next write flushes the
     /// device before adding blocks of its own.
     unapplied: Unapplied,
-    /// A manifest commit failed with a device error, so the copy it was
+    /// A manifest commit failed with a device error, or its future was
+    /// dropped at a device wait (ADR-0088), so the copy it was
     /// writing may hold that commit, landed in full, newer than the
     /// manifest in RAM (ADR-0058). It names a table slot RAM calls free,
     /// or a WAL head RAM has not moved to. Until a commit lands, the
@@ -472,6 +486,11 @@ pub struct Db<
     /// [`Error::NotOpen`] otherwise: before recovery the WAL append
     /// position is `wal_start`, so a write would clobber live WAL blocks.
     opened: bool,
+    /// `open()` stopped with [`Error::NeedsCompaction`]: the log holds
+    /// more than the memtable, and needs a table slot that only
+    /// compaction can free (ADR-0085). The handle is closed, but the
+    /// manifest and the slots are recovered, so `compact_step` runs.
+    awaits_room: bool,
     /// Block-read buffer for point reads, and the block scratch of every
     /// `&mut self` operation (manifest commits, ingest's copy): their
     /// futures hold no block buffer of their own (F8).
@@ -496,7 +515,8 @@ pub struct Db<
     cache: RefCell<BlockCache<BLOCK, CACHE>>,
 }
 
-/// WAL records a failed commit left behind (ADR-0028).
+/// WAL records a failed commit left behind (ADR-0028). A commit whose
+/// future was dropped at a device wait counts as failed (ADR-0088).
 ///
 /// A commit that fails after a block of it reached the device (a later
 /// block write failed, or the flush did) is reported as failed, and its
@@ -505,7 +525,8 @@ pub struct Db<
 /// things keep that safe:
 ///
 /// - **Capacity.** Recovery must fit those records in the memtable next
-///   to the ones it does hold, or open fails with `CorruptWal`. So every
+///   to the ones it does hold, or open must first write them to a table
+///   (ADR-0085), which can need compaction. So every
 ///   capacity check counts `slots` and `arena` as already taken, and a
 ///   writer is told `TableFull` / `ArenaFull` in time; the flush that
 ///   follows moves `wal_head` past the records and clears the count
@@ -535,14 +556,16 @@ impl Unapplied {
     };
 }
 
-/// WAL staging snapshot, taken before a mutation stages its records.
-/// Lets [`Db::rollback_commit`] undo a failed commit: staged-but-undurable
-/// records are truncated away, and sequence numbers are consumed only when
-/// a block actually landed.
+/// What a commit charged up front ([`Db::begin_commit`]), to give back once
+/// its fate is known.
 #[derive(Debug, Clone, Copy)]
-struct StageMark {
-    stage_len: usize,
+struct CommitMark {
+    /// The WAL append position before the commit.
     next_block: u64,
+    /// The sequence counter before the commit.
+    next_seq: u64,
+    /// The records failed commits had left behind before this one.
+    unapplied: Unapplied,
 }
 
 /// One single-op write, for [`Db::commit_mutation`].
@@ -857,6 +880,7 @@ impl<
             snapshots: [0u64; MAX_SNAPSHOTS],
             n_snapshots: 0,
             opened: false,
+            awaits_room: false,
             get_scratch: RefCell::new([0u8; BLOCK]),
             decomp_scratch: RefCell::new([0u8; BLOCK]),
             cache: RefCell::new(BlockCache::new()),
@@ -978,6 +1002,24 @@ impl<
         }
     }
 
+    /// Abandons every job in flight, as [`abort_job`](Self::abort_job)
+    /// does, but leaves each job's hold on its slots until its lane's next
+    /// step. For the calls a host may make while a scratch is lent to
+    /// [`merge_detached`](crate::Compaction::merge_detached): that merge
+    /// goes on reading the job's inputs and writing its output slot, and
+    /// the `Db` cannot tell it to stop, so neither may be given to another
+    /// table (issue #133, ADR-0069).
+    ///
+    /// The job takes a new generation, which no scratch carries: the
+    /// lane's next step finds its scratch stale, resets it, ends the job
+    /// and selects afresh, so the job can commit nothing more.
+    fn disown_jobs(&mut self) {
+        for job in self.jobs.iter_mut().filter(|j| j.active) {
+            self.job_gen = self.job_gen.wrapping_add(1);
+            job.generation = self.job_gen;
+        }
+    }
+
     /// Whether any lane has a job in flight.
     const fn job_active(&self) -> bool {
         let mut lane = 0;
@@ -1069,7 +1111,6 @@ impl<
         if jobs + 1 < lanes { jobs + 1 } else { lanes }
     }
 
-    /// Where the manifest's copies live.
     /// Commits the manifest as `edit` leaves it, through
     /// [`Manifest::commit_edit`]. A device error leaves the manifest in
     /// RAM as it was, but the copy being written may hold the commit
@@ -1081,6 +1122,9 @@ impl<
         edit: &ManifestEdit<KEY_MAX>,
     ) -> Result<(), Error<D::Error>> {
         let layout = self.manifest_layout();
+        // Unsure from the first wait on: the caller may drop this future
+        // at any of them, and nothing below runs then (ADR-0088).
+        let before = core::mem::replace(&mut self.manifest_unsure, true);
         let r = self
             .manifest
             .commit_edit(
@@ -1092,8 +1136,9 @@ impl<
             .await;
         match r {
             Ok(()) => self.manifest_unsure = false,
-            Err(Error::Device(_)) => self.manifest_unsure = true,
-            Err(_) => {}
+            Err(Error::Device(_)) => {}
+            // Refused before any I/O.
+            Err(_) => self.manifest_unsure = before,
         }
         r
     }
@@ -1115,6 +1160,7 @@ impl<
         Ok(())
     }
 
+    /// Where the manifest's copies live.
     const fn manifest_layout(&self) -> ManifestLayout {
         if self.cfg.manifest_ring == 0 {
             ManifestLayout::pair(self.cfg.manifest_a, self.cfg.manifest_b)
@@ -1290,8 +1336,27 @@ impl<
     /// simply free. Any in-flight compaction job is forgotten (its scratch
     /// resets on its next step).
     ///
+    /// The memtable may be smaller than the one the log was written under
+    /// (a firmware update that lowers `memtable_entries` or
+    /// `memtable_arena`). A log that outgrows it goes into one level-0
+    /// table instead, the one a `flush()` before the update would have
+    /// written, and the memtable starts empty (ADR-0085). The log is read
+    /// once more for each memtable's worth of records in it. A crash
+    /// before the manifest commit leaves the log as it was.
+    ///
     /// # Errors
     ///
+    /// [`Error::NeedsCompaction`] when the log outgrows the memtable and
+    /// its table has no room until tables merge. The handle stays closed,
+    /// but [`compact_step`](Db::compact_step) runs: step it until
+    /// [`Progress::Done`](crate::Progress::Done), then open again.
+    /// [`Error::RegionFull`] (or [`Error::TooManyNodes`]) when compaction
+    /// cannot make that room either, or [`Error::ArenaFull`] when one range deletion is larger
+    /// than the whole arena: nothing was written, and a build with the
+    /// former memtable still opens the store.
+    /// [`Error::ValueTooLarge`] when the log holds a value longer than
+    /// this build's `VAL_MAX`: the data is intact, and a build with the
+    /// former limit reads it.
     /// [`Error::BadConfig`] when the regions overlap or are empty, or the
     /// table region is too small for the slot layout (each slot must hold
     /// a full memtable's table),
@@ -1301,6 +1366,7 @@ impl<
     pub async fn open(&mut self) -> Result<OpenReport, Error<D::Error>> {
         // A failed or interrupted open leaves the handle closed.
         self.opened = false;
+        self.awaits_room = false;
         self.table.clear();
         self.jobs = [Job::IDLE; COMPACTION_LANES];
         self.lanes_driven = 1;
@@ -1352,14 +1418,16 @@ impl<
         // one derived from live tables: compaction and archival can remove
         // the tables holding the newest sequences, and a derived floor
         // would then fall below stale records and replay them.
+        let mut log = LogLoad::new(&mut self.table);
         let state: RecoverState = self
             .wal
-            .recover_from(
-                &mut self.table,
+            .replay(
+                &mut log,
                 self.manifest.wal_head(),
                 self.manifest.flushed_seq(),
             )
             .await?;
+        let overflow = log.overflow();
         // A group commit writes several blocks before its flush, and a
         // crash can leave records of it past where recovery stopped. Zero
         // the blocks after the stop that hold records newer than what was
@@ -1383,6 +1451,14 @@ impl<
             .max(self.manifest.seq_high())
             .max(self.manifest.max_seq())
             .max(left_behind);
+        // What an earlier failed or dropped commit left was replayed just
+        // now, or never landed: the memtable's own count covers it.
+        self.unapplied.slots = 0;
+        self.unapplied.arena = 0;
+        if let Some(log) = overflow {
+            // A build with a larger memtable wrote this log.
+            self.flush_log(&log, &state).await?;
+        }
         self.opened = true;
         Ok(OpenReport {
             recovered_records: state.records,
@@ -1485,68 +1561,62 @@ impl<
         Ok(need_arena)
     }
 
-    /// Captures the WAL staging state before a mutation, for rollback.
-    const fn stage_mark(&self) -> StageMark {
-        StageMark {
-            stage_len: self.wal.staged_bytes(),
-            next_block: self.wal.next_block(),
-        }
-    }
-
-    /// Undoes a failed commit. Records still staged never became durable
-    /// and are truncated away. If a block may have reached the device
-    /// (see [`may_have_landed`](Self::may_have_landed)), its records may
-    /// replay on recovery, so `seqs` sequence numbers are consumed now and
-    /// never reused.
+    /// Starts a commit whose records take the numbers up to `last`, and
+    /// `slots` and `arena` in the memtable.
     ///
-    /// `slots` and `arena` are what the records would take in the
-    /// memtable: when a block may have landed they are counted as taken
-    /// until a flush moves `wal_head` past them (see [`Unapplied`]).
-    fn rollback_commit(
-        &mut self,
-        mark: StageMark,
-        landed: bool,
-        seqs: u64,
-        slots: usize,
-        arena: usize,
-    ) -> Result<(), Error<D::Error>> {
-        // Records still staged never reached the device: drop them, so no
-        // later commit writes them (a group that spans blocks can fail
-        // with part of it written and the rest staged).
-        self.wal
-            .truncate_stage(mark.stage_len.min(self.wal.staged_bytes()));
-        if landed {
-            self.note_unapplied(slots, arena);
-            self.next_seq = self
-                .next_seq
-                .checked_add(seqs)
-                .ok_or(Error::CounterExhausted)?;
-        }
-        Ok(())
-    }
-
-    /// Counts records a failed commit left on the device (see
-    /// [`Unapplied`]).
-    /// Whether a commit that failed with `e` may have put a block on the
-    /// device since `mark`: one was written (the flush then failed: the
-    /// device lied, indistinguishable from a crash at that instant), or a
-    /// block write failed. A write that reports an error may still have
-    /// reached the medium (EIO after a partial write, a NOR program that
-    /// failed part way), so its numbers are never reused: a later batch
-    /// numbered the same could otherwise continue its span (review
-    /// finding, ADR-0029).
-    const fn may_have_landed(&self, mark: StageMark, e: &Error<D::Error>) -> bool {
-        self.wal.next_block() != mark.next_block || matches!(e, Error::Device(_))
-    }
-
-    const fn note_unapplied(&mut self, slots: usize, arena: usize) {
+    /// The caller may drop the write's future at any device wait, and then
+    /// no code after that wait runs (ADR-0088). So the commit is charged as
+    /// failed-but-landed before its first wait: its numbers are consumed
+    /// and its records counted as [`Unapplied`]. A commit that returns
+    /// takes the charge back, through [`finish_commit`](Self::finish_commit)
+    /// or [`rollback_commit`](Self::rollback_commit); a dropped one leaves
+    /// it, which is what a commit that failed at that wait would leave.
+    fn begin_commit(&mut self, last: u64, slots: usize, arena: usize) -> CommitMark {
+        // Every commit empties the stage: what is in it is a dropped one's.
+        self.wal.truncate_stage(0);
+        let mark = CommitMark {
+            next_block: self.wal.next_block(),
+            next_seq: self.next_seq,
+            unapplied: self.unapplied,
+        };
+        self.next_seq = last;
         self.unapplied.slots = self.unapplied.slots.saturating_add(slots);
         self.unapplied.arena = self.unapplied.arena.saturating_add(arena);
         self.unapplied.unsynced = true;
+        mark
     }
 
-    /// Memtable slots and arena bytes taken, counting records a failed
-    /// commit left in the WAL (see [`Unapplied`]).
+    /// Ends a commit that is durable: its records go in the memtable now,
+    /// so they no longer count as [`Unapplied`].
+    const fn finish_commit(&mut self, mark: CommitMark) {
+        self.unapplied = mark.unapplied;
+    }
+
+    /// Undoes a commit that failed with `e`. Records still staged never
+    /// reached the device and are dropped, so no later commit writes them
+    /// (a group that spans blocks can fail with part of it written and the
+    /// rest staged).
+    ///
+    /// If a block may have reached the device since `mark`, its records may
+    /// replay on recovery, so the charge of
+    /// [`begin_commit`](Self::begin_commit) stays: the numbers are never
+    /// reused, and the records count against the memtable until a flush
+    /// moves `wal_head` past them. That is so when a block was written (the
+    /// flush then failed: the device lied, indistinguishable from a crash
+    /// at that instant), or when a block write failed. A write that reports
+    /// an error may still have reached the medium (EIO after a partial
+    /// write, a NOR program that failed part way): a later batch numbered
+    /// the same could otherwise continue its span (review finding,
+    /// ADR-0029). Otherwise the commit leaves no trace.
+    fn rollback_commit(&mut self, mark: CommitMark, e: &Error<D::Error>) {
+        self.wal.truncate_stage(0);
+        let landed = self.wal.next_block() != mark.next_block || matches!(e, Error::Device(_));
+        if !landed {
+            self.next_seq = mark.next_seq;
+            self.unapplied = mark.unapplied;
+        }
+    }
+
     /// Whether a memtable of `slots` entries over `arena` bytes still
     /// flushes into one table: one index block must name every data block
     /// the flush can seal (ADR-0047, issue #81). A write that would break
@@ -1559,6 +1629,8 @@ impl<
         )
     }
 
+    /// Memtable slots and arena bytes taken, counting records a failed
+    /// commit left in the WAL (see [`Unapplied`]).
     const fn memtable_taken(&self) -> (usize, usize) {
         (
             self.table.len().saturating_add(self.unapplied.slots),
@@ -1619,7 +1691,7 @@ impl<
             .ok_or(Error::CounterExhausted)?;
         self.settle_manifest().await?;
         self.sync_unapplied().await?;
-        let mark = self.stage_mark();
+        let mark = self.begin_commit(seq, 1, arena);
         let appended = match m {
             Mutation::Put { key, val } => self.wal.append(seq, Op::Put, key, val).await,
             Mutation::PutTtl {
@@ -1633,16 +1705,14 @@ impl<
             }
         };
         if let Err(e) = appended {
-            let landed = self.may_have_landed(mark, &e);
-            self.rollback_commit(mark, landed, u64::from(landed), 1, arena)?;
+            self.rollback_commit(mark, &e);
             return Err(e);
         }
         if let Err(e) = self.wal.commit().await {
-            let landed = self.may_have_landed(mark, &e);
-            self.rollback_commit(mark, landed, u64::from(landed), 1, arena)?;
+            self.rollback_commit(mark, &e);
             return Err(e);
         }
-        self.next_seq = seq;
+        self.finish_commit(mark);
         // The memtable is unchanged since the check above, so the insert
         // cannot fail.
         match m {
@@ -1774,14 +1844,6 @@ impl<
         let need_arena = self.plan_write(ops)?;
         self.settle_manifest().await?;
         self.sync_unapplied().await?;
-        // Drain any previously staged data so the batch starts on a fresh
-        // block. (In practice the stage is always empty between Db calls —
-        // every mutation commits immediately.)
-        if self.wal.staged_bytes() > 0 {
-            self.wal.commit().await?;
-        }
-        debug_assert_eq!(self.wal.staged_bytes(), 0);
-
         let base = self
             .next_seq
             .checked_add(1)
@@ -1789,7 +1851,7 @@ impl<
         let nu64 = u64::try_from(n).map_err(|_| Error::CounterExhausted)?;
         let last = base.checked_add(nu64 - 1).ok_or(Error::CounterExhausted)?;
 
-        let mark = self.stage_mark();
+        let mark = self.begin_commit(last, n, need_arena);
         for (i, op) in ops.iter().enumerate() {
             let seq = base
                 .checked_add(u64::try_from(i).map_err(|_| Error::CounterExhausted)?)
@@ -1810,19 +1872,15 @@ impl<
             };
             if let Err(e) = appended {
                 // A group that spans blocks may have written some already.
-                let landed = self.may_have_landed(mark, &e);
-                let seqs = if landed { nu64 } else { 0 };
-                self.rollback_commit(mark, landed, seqs, n, need_arena)?;
+                self.rollback_commit(mark, &e);
                 return Err(e);
             }
         }
         if let Err(e) = self.wal.commit().await {
-            let landed = self.may_have_landed(mark, &e);
-            let seqs = if landed { nu64 } else { 0 };
-            self.rollback_commit(mark, landed, seqs, n, need_arena)?;
+            self.rollback_commit(mark, &e);
             return Err(e);
         }
-        self.next_seq = last;
+        self.finish_commit(mark);
         // The table is unchanged since the capacity check, so this cannot fail.
         for (i, op) in ops.iter().enumerate() {
             let seq = base
