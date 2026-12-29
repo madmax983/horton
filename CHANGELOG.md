@@ -20,10 +20,22 @@ misread (SPEC §4.5).
   older value from another node won the read afterwards. A job now reads
   the walls again before each commit, the stamp also raises the wall of
   outputs that already hold some of the table's versions, and a
-  tombstone whose wall may still rise is kept rather than dropped.
-  Multi-node stores that never stamp their own flushes keep tombstones
-  that overlap another node's tables. Single-node stores are unaffected
+  tombstone whose wall may still rise is kept wherever another node's
+  table holds a key it covers. Single-node stores are unaffected
   (ADR-0076, `tests/stamp_mid_compaction.rs`). Format unchanged.
+
+- **A quiet node's table no longer stops every tombstone from
+  dropping** (issues #125 and #126, ADR-0070). A bottommost tombstone
+  stayed whenever *any* older table of another node overlapped its
+  job's key range, whether or not that table held the key. One
+  two-key table from a retired node was enough: deletes, expired
+  values and range deletes piled up until the store stopped taking
+  writes (52 live keys, 20,329 entries), and stores whose nodes
+  interleave gave back much less than the README purge loop promises.
+  Compaction now looks the key up in those tables, with merge cursors
+  it leaves idle, and keeps only the tombstones that hide something.
+  Reads and the format are unchanged; single-node stores do no extra
+  I/O. A `Compaction` grows by 48 bytes on the ESP32-S3 profile.
 
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed

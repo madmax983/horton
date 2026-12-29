@@ -151,8 +151,22 @@ pub struct Compaction<
     /// are disjoint and sorted, so one concatenating cursor
     /// (`cursors[n_src]`) reads them all in sequence: a job may span any
     /// number of them.
+    ///
+    /// The ids of the job's older foreign tables follow them, in
+    /// `tgt[n_tgt..n_tgt + n_foreign]` (see `n_foreign`):
+    /// together at most one per slot.
     pub(crate) tgt: [u32; MAX_SLOTS],
     pub(crate) n_tgt: usize,
+    /// Other nodes' tables that overlap the job's range and are older
+    /// than its tombstones, which therefore hide their versions of a key.
+    /// A tombstone may drop only where none of them holds a key it covers:
+    /// the merge looks (see [`ForeignTables`]). `0` while
+    /// [`outside_foreign_min`](Self::outside_foreign_min) blocks the drop
+    /// means the merge may not look, and every tombstone stays.
+    pub(crate) n_foreign: usize,
+    /// The foreign table each spare cursor is positioned in, `None` while
+    /// it is in none. Only cursors the merge does not read are used.
+    pub(crate) probed: [Option<u32>; CURSORS],
     /// Targets opened by the concatenating cursor so far (the one it is
     /// reading is `tgt[tgt_open - 1]`).
     pub(crate) tgt_open: usize,
@@ -192,9 +206,8 @@ pub struct Compaction<
     /// tables overlapping its range (`(u64::MAX, u32::MAX)` when none —
     /// the check then passes vacuously). Foreign tables compare
     /// `(seal_wall, node_id)` under the replica merge rule (see
-    /// [`crate::version`]), so only their minimum matters. The memtable,
-    /// when foreign, is `(u64::MAX, own_node)` — never below a real
-    /// table's wall, folded in for exactness.
+    /// [`crate::version`]), so only their minimum matters. A foreign
+    /// memtable is newer than any table and is left out.
     pub(crate) outside_foreign_min: (u64, u32),
     /// The job's origin node. Selection keeps every job pure-node — its
     /// inputs and targets share one node — so every tombstone piece the
@@ -502,6 +515,8 @@ impl<
             target_level: 0,
             tgt: [0u32; MAX_SLOTS],
             n_tgt: 0,
+            n_foreign: 0,
+            probed: [None; CURSORS],
             tgt_open: 0,
             tgt_retired: 0,
             bottommost: false,
@@ -567,6 +582,8 @@ impl<
         self.n_src = 0;
         self.src_retired = 0;
         self.n_tgt = 0;
+        self.n_foreign = 0;
+        self.probed = [None; CURSORS];
         self.tgt_open = 0;
         self.tgt_retired = 0;
         self.key_state = KeyState::Idle;
@@ -679,8 +696,7 @@ impl<
             self.state = State::Failed;
             return Ok(Detached::NeedsDb);
         }
-        let tgt_level = manifest.level(self.target_level).unwrap_or(&[]);
-        match self.merge_step(device, tgt_level).await {
+        match self.merge_step(device, manifest).await {
             Ok(MergeOutcome::More) => Ok(Detached::More),
             Ok(MergeOutcome::Split) => {
                 self.state = State::Split;
@@ -1077,7 +1093,7 @@ impl<
 
     /// Cursors the merge reads: one per source, plus the concatenating
     /// target cursor when the job has targets.
-    const fn n_cursors(&self) -> usize {
+    pub(crate) const fn n_cursors(&self) -> usize {
         self.n_src + if self.n_tgt > 0 { 1 } else { 0 }
     }
 
@@ -1264,19 +1280,21 @@ impl<
     /// version at or below each snapshot. A sealed block may interrupt a
     /// key mid-versions; the per-key state resumes it exactly.
     ///
-    /// `tgt_level` is the target level's live refs, for the concatenating
-    /// target cursor.
+    /// `manifest` gives the target level's live refs, for the
+    /// concatenating target cursor, and the job's foreign tables.
     ///
     /// # Errors
     ///
     /// [`Error::CorruptBlock`] on a torn input block (compaction must never
     /// silently drop entries), [`Error::TableTooLarge`] when an entry cannot fit
     /// in an empty output block, or [`Error::Device`] on I/O failure.
-    pub(crate) async fn merge_step<D: BlockDevice>(
+    #[allow(clippy::too_many_lines)] // one key, start to end: its state resumes here
+    pub(crate) async fn merge_step<D: BlockDevice, const LEVELS: usize, const TABLES: usize>(
         &mut self,
         device: &mut D,
-        tgt_level: &[TableRef<KEY_MAX>],
+        manifest: &Manifest<LEVELS, TABLES, KEY_MAX>,
     ) -> Result<MergeOutcome, Error<D::Error>> {
+        let tgt_level = manifest.level(self.target_level).unwrap_or(&[]);
         let n = self.n_cursors();
         loop {
             let best = Self::min_key_cursor(&self.cursors[..n]);
@@ -1301,6 +1319,11 @@ impl<
                 if self.splits_before(&*device, tgt_level, best).await? {
                     return Ok(MergeOutcome::Split);
                 }
+                // Decided before the key's state changes: a step dropped
+                // at a device wait in here starts the key afresh.
+                let drops = self.may_drop_key(head)
+                    && (self.foreign_clear()
+                        || !self.foreign_holds(&*device, manifest, best).await?);
                 // The key goes in this output, whole: so do the
                 // tombstones that start at it.
                 self.share_n += self.grp_n;
@@ -1313,7 +1336,7 @@ impl<
                 self.key_len = hkey_len;
                 self.key_state = KeyState::Merging;
                 self.served = [false; MAX_SNAPSHOTS + 1];
-                if self.may_drop_key(head) {
+                if drops {
                     self.key_state = KeyState::Dropping;
                 }
                 self.key_cover = self.cover_key();
@@ -1415,10 +1438,12 @@ impl<
     /// - the tombstone predates every live snapshot — then each
     ///   snapshot's visible version is the tombstone itself, the keep-set
     ///   is just it, and deletion is observationally identical to absence;
-    /// - nothing outside the job can hold an older version it hides: for
-    ///   every outside table, same node compares sequence numbers and
-    ///   foreign nodes compare `(seal_wall, node_id)` under the replica
-    ///   merge rule (see [`outside_clear`](Self::outside_clear)).
+    /// - nothing outside the job can hold an older version it hides. This
+    ///   checks the outside tables of the job's own node, by sequence
+    ///   number. The caller checks the foreign ones, which compare
+    ///   `(seal_wall, node_id)` under the replica merge rule: all at once
+    ///   ([`foreign_clear`](Self::foreign_clear)), or else by whether an
+    ///   older one holds the key ([`foreign_holds`](Self::foreign_holds)).
     ///
     /// Inputs holding older versions of the key are no hazard: the
     /// progress commit that makes this output live also retires, or
@@ -1430,31 +1455,138 @@ impl<
         self.bottommost
             && effective_tombstone
             && c.seq < self.oldest_snapshot
-            && self.outside_clear(self.job_drop_wall, c.seq)
+            && c.seq < self.outside_same_min
     }
 
-    /// Whether a tombstone version `(wall, seq)` from this job hides
-    /// nothing in any outside table: same node compares `seq` against
-    /// the minimum `min_seq` over same-node outside tables; foreign
-    /// nodes compare `(wall, job_node)` against the minimum
-    /// `(seal_wall, node_id)` over foreign outside tables (see
-    /// [`crate::version`]). `const` so
-    /// [`may_drop_key`](Self::may_drop_key) stays `const`.
-    pub(crate) const fn outside_clear(&self, wall: u64, seq: u64) -> bool {
-        // `(wall, job_node) < (w, n)` spelled out: tuple `<` is not const.
+    /// Whether every foreign table over the job's range is newer than the
+    /// job's tombstones, which then hide nothing in any of them.
+    pub(crate) const fn foreign_clear(&self) -> bool {
+        // `(job_drop_wall, job_node) < (w, n)` spelled out: tuple `<` is
+        // not const.
         let (w, n) = self.outside_foreign_min;
-        seq < self.outside_same_min && (wall < w || (wall == w && self.job_node < n))
+        self.job_drop_wall < w || (self.job_drop_wall == w && self.job_node < n)
     }
 
-    /// The [`DropOrigin`] for this job's tombstone-drop gates.
-    pub(crate) const fn drop_origin(&self) -> DropOrigin {
-        DropOrigin {
-            node: self.job_node,
-            max_wall: self.job_drop_wall,
-            outside_same_min: self.outside_same_min,
-            outside_foreign_min: self.outside_foreign_min,
+    /// Whether an older foreign table holds, or may hold, the key at
+    /// cursor `best`.
+    async fn foreign_holds<D: BlockDevice, const LEVELS: usize, const TABLES: usize>(
+        &mut self,
+        device: &D,
+        manifest: &Manifest<LEVELS, TABLES, KEY_MAX>,
+        best: usize,
+    ) -> Result<bool, Error<D::Error>> {
+        let n = self.n_cursors();
+        let (merging, spare) = self.cursors.split_at_mut(n);
+        let mut foreign = ForeignTables {
+            ids: &self.tgt[self.n_tgt..self.n_tgt + self.n_foreign],
+            cursors: spare,
+            probed: &mut self.probed[n..],
+        };
+        let c = &merging[best];
+        foreign
+            .hold(device, manifest, &mut self.raw, &c.key[..c.key_len], None)
+            .await
+    }
+}
+
+/// The older foreign tables of a job, asked whether they hold a key a
+/// tombstone covers (ADR-0070).
+///
+/// Each question seeks one table with a cursor the merge leaves idle, and
+/// the cursor stays there: questions come in ascending key order, so its
+/// head answers every later one up to that key with no I/O, and a table
+/// is read at most once through. More tables than spare cursors share
+/// them, at a seek each time one changes tables.
+pub(crate) struct ForeignTables<'a, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize>
+{
+    /// The tables' ids. None: the merge may not look, and `hold` says so
+    /// by answering `true`.
+    pub(crate) ids: &'a [u32],
+    pub(crate) cursors: &'a mut [Cursor<BLOCK, KEY_MAX, VAL_MAX>],
+    /// The table each of `cursors` is positioned in.
+    pub(crate) probed: &'a mut [Option<u32>],
+}
+
+impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize>
+    ForeignTables<'_, BLOCK, KEY_MAX, VAL_MAX>
+{
+    /// Whether some table holds a live entry in `[lo, hi)`, or at `lo`
+    /// itself when `hi` is `None`. `true` too where it cannot tell: the
+    /// merge may not look, no cursor is spare, or a table is gone. `lo`
+    /// must not go down between calls that share cursor positions.
+    pub(crate) async fn hold<D: BlockDevice, const LEVELS: usize, const TABLES: usize>(
+        &mut self,
+        device: &D,
+        manifest: &Manifest<LEVELS, TABLES, KEY_MAX>,
+        raw: &mut [u8; BLOCK],
+        lo: &[u8],
+        hi: Option<&[u8]>,
+    ) -> Result<bool, Error<D::Error>> {
+        if self.ids.is_empty() {
+            return Ok(true);
+        }
+        let reached = |k: &[u8]| hi.map_or(k <= lo, |hi| k < hi);
+        for (i, &id) in self.ids.iter().enumerate() {
+            let Some(t) = manifest.find_table(id) else {
+                return Ok(true);
+            };
+            if t.last_key.as_slice() < lo || !reached(t.first_key.as_slice()) {
+                continue;
+            }
+            // No cursor to spare: assume the worst.
+            let Some(at) = i.checked_rem(self.cursors.len()) else {
+                return Ok(true);
+            };
+            let (Some(cur), Some(probed)) = (self.cursors.get_mut(at), self.probed.get_mut(at))
+            else {
+                return Ok(true);
+            };
+            seek_forward(device, raw, t, cur, probed, lo).await?;
+            if cur.live && reached(&cur.key[..cur.key_len]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Parks `cur` on the first live entry of `t` at or above `lo`, or
+/// exhausts it. `probed` names the table `cur` is in; a cursor already in
+/// `t` is at or below that entry, or is exhausted. It moves within its
+/// block, and past the block it seeks through the index.
+async fn seek_forward<
+    D: BlockDevice,
+    const BLOCK: usize,
+    const KEY_MAX: usize,
+    const VAL_MAX: usize,
+>(
+    device: &D,
+    raw: &mut [u8; BLOCK],
+    t: &TableRef<KEY_MAX>,
+    cur: &mut Cursor<BLOCK, KEY_MAX, VAL_MAX>,
+    probed: &mut Option<u32>,
+    lo: &[u8],
+) -> Result<(), Error<D::Error>> {
+    if *probed == Some(t.id) {
+        loop {
+            if !cur.live || &cur.key[..cur.key_len] >= lo {
+                return Ok(());
+            }
+            if cur.next >= cur.rstart || !parse_head_at(cur, cur.next)? {
+                break;
+            }
         }
     }
+    // Unset until the seek is done: one dropped at a device wait leaves
+    // the cursor half set.
+    *probed = None;
+    let mut from = *t;
+    from.first_key = from
+        .first_key
+        .max(KeyBound::from_slice(lo).unwrap_or(KeyBound::EMPTY));
+    init_cursor(device, raw, &from, cur).await?;
+    *probed = Some(t.id);
+    Ok(())
 }
 
 /// True when the two key ranges share at least one key.
@@ -1942,33 +2074,16 @@ impl<const KEY_MAX: usize, const HEADS: usize> RdelMerger<KEY_MAX, HEADS> {
 }
 
 /// When a merged range-tombstone piece may leave a bottommost output: it
-/// is older than every live snapshot and than anything outside the job,
-/// and it misses every key range where the coverage stream may have lost
-/// track of a tombstone (`Compaction::inexact`), so every version it
-/// hides in its range was already dropped by the job.
-/// The origin context a [`RdelDrop`] needs: the job's node and
-/// conservative wall, plus the collapsed outside-table gates. One
-/// `Copy` struct keeps [`RdelDrop::new`] under clippy's argument limit.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DropOrigin {
-    /// The job's origin node (jobs are pure-node).
-    pub node: u32,
-    /// Upper bound on the wall of any version in the job
-    /// ([`Compaction::job_drop_wall`]).
-    pub max_wall: u64,
-    /// Minimum `min_seq` over same-node outside tables.
-    pub outside_same_min: u64,
-    /// Minimum `(seal_wall, node_id)` over foreign outside tables.
-    pub outside_foreign_min: (u64, u32),
-}
-
+/// is older than every live snapshot and than anything of its own node
+/// outside the job, and it misses every key range where the coverage
+/// stream may have lost track of a tombstone (`Compaction::inexact`), so
+/// every version of its node it hides was already dropped by the job. The
+/// caller checks the foreign tables outside the job.
 pub(crate) struct RdelDrop<'a, const KEY_MAX: usize> {
-    /// Origin context of the tombstone pieces being dropped.
-    origin: DropOrigin,
     /// Pieces at or above this sequence stay (`0`: every piece stays):
-    /// the oldest live snapshot. Snapshots are a single-node concept, so
-    /// this floor is unchanged by the merge rule.
-    snapshot_floor: u64,
+    /// the lower of the oldest live snapshot and the minimum `min_seq`
+    /// over same-node outside tables.
+    floor: u64,
     inexact: &'a [(KeyBound<KEY_MAX>, KeyBound<KEY_MAX>)],
 }
 
@@ -1978,40 +2093,26 @@ impl<'a, const KEY_MAX: usize> RdelDrop<'a, KEY_MAX> {
     pub(crate) fn new(
         bottommost: bool,
         oldest_snapshot: u64,
-        origin: DropOrigin,
+        outside_same_min: u64,
         inexact: &'a [(KeyBound<KEY_MAX>, KeyBound<KEY_MAX>); INEXACT_RANGES],
         n_inexact: usize,
     ) -> Self {
         // `usize::MAX`: the stream lost track everywhere.
-        let (snapshot_floor, origin) = if bottommost && n_inexact != usize::MAX {
-            (oldest_snapshot, origin)
+        let floor = if bottommost && n_inexact != usize::MAX {
+            oldest_snapshot.min(outside_same_min)
         } else {
-            (
-                0,
-                DropOrigin {
-                    outside_same_min: u64::MAX,
-                    outside_foreign_min: (u64::MAX, u32::MAX),
-                    ..origin
-                },
-            )
+            0
         };
         Self {
-            origin,
-            snapshot_floor,
+            floor,
             inexact: &inexact[..n_inexact.min(INEXACT_RANGES)],
         }
     }
 
-    /// Whether the tombstone piece `[start, end)` at `seq` may be dropped:
-    /// it hides nothing any reader can still see. Same node as an outside
-    /// table compares sequence numbers (the legacy rule, exact); across
-    /// nodes the piece's `(max_wall, node)` must sort below the minimum
-    /// `(seal_wall, node_id)` over foreign outside tables — the replica
-    /// LWW merge rule (see [`crate::version`]).
+    /// Whether the tombstone piece `[start, end)` at `seq` hides nothing
+    /// of its own node any reader can still see.
     pub(crate) fn drops(&self, start: &[u8], end: &[u8], seq: u64) -> bool {
-        seq < self.snapshot_floor
-            && seq < self.origin.outside_same_min
-            && (self.origin.max_wall, self.origin.node) < self.origin.outside_foreign_min
+        seq < self.floor
             && self
                 .inexact
                 .iter()

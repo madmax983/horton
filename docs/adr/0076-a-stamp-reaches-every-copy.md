@@ -44,7 +44,8 @@ A stamp that returns `Ok(true)` holds for every version the table had.
    checks whether a stamp to come could raise an input's wall: some table
    of the node has no wall and its sequences meet the input's. If so, the
    drop gate treats the job's tombstones as above every foreign table
-   (`job_drop_wall = u64::MAX`).
+   (`job_drop_wall = u64::MAX`). Each such table is then looked in, and
+   the tombstone stays only if one holds a key it covers (ADR-0070).
 
 The rule in step 2 uses only what the manifest stores. It therefore also
 holds after the job was abandoned, after a power loss and reopen, and
@@ -66,10 +67,11 @@ after another job merged the outputs again.
 - A wall fill does not disturb a running job, and the contract of
   `merge_detached` is unchanged: a merge quantum reads only
   `job_drop_wall`, which is fixed for the job.
-- A multi-node store that never stamps its own flushes keeps tombstones
-  that overlap another node's tables, where it used to drop them. That
-  costs space until the tables are stamped and merged again. Tombstones
-  that overlap no foreign table drop as before.
+- A multi-node store that never stamps its own flushes keeps each
+  tombstone that covers a key in another node's table, where it used to
+  drop it. Only those: the rest are looked up and drop
+  (`tests/foreign_tombstones.rs`). The lookups cost a job reads it would
+  skip if its inputs were stamped and older.
 - The wall of an output is still one number for the whole table, so the
   conflation described in `docs/tiered-sweeper.md` §7 stays.
 - A stamp that arrives after compaction took the whole table still
