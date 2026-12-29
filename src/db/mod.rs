@@ -24,7 +24,6 @@ use crate::device::BlockDevice;
 use crate::error::Error;
 use crate::manifest::{Manifest, ManifestEdit, ManifestLayout, TableRef};
 use crate::memtable::MemTable;
-use crate::model::model_max_nodes;
 use crate::slots::{MAX_SLOTS, SlotMap};
 use crate::sstable;
 use crate::wal::{Op, RecoverState, WAL_RECORD_OVERHEAD, WalWriter};
@@ -660,27 +659,6 @@ impl<
     /// Table slots: one per manifest table ref.
     const SLOTS: usize = LEVELS * TABLES;
 
-    /// How many nodes' tables a store of this shape can hold and still
-    /// take writes: `levels × tables_per_level − 3`, and at least 1 (with
-    /// one level, which never compacts, every slot).
-    ///
-    /// A table holds one node's data and compaction never merges two
-    /// nodes' tables (ADR-0067), so each node a replica or a sweeper host
-    /// holds keeps at least one table slot for good. Two more slots are
-    /// compaction's, and a flush needs one. Tables not yet stamped count
-    /// as one more node, node 0, and so do the tables of this handle's
-    /// own flushes ([`Config::with_node_id`]): a replica that also takes
-    /// local writes has room for one primary fewer.
-    ///
-    /// [`ingest_table`](Db::ingest_table) refuses a node past this with
-    /// [`Error::TooManyNodes`]. Each node below it still takes a slot from
-    /// the space the others' data can use, so leave slots to spare: more
-    /// `tables_per_level` or `levels`, not a bigger device (issue #127,
-    /// ADR-0092).
-    // At most 64 slots.
-    #[allow(clippy::cast_possible_truncation)]
-    pub const MAX_NODES: u32 = model_max_nodes(Self::SLOTS as u32, Self::COMPACTION_RESERVE);
-
     /// Smallest usable slot. A full memtable's table must fit one, or the
     /// write path could wedge on a flush that never fits; and so must
     /// compaction's floor ([`Self::COMPACT_FLOOR_BLOCKS`]), or the flush
@@ -916,8 +894,7 @@ impl<
     /// [`Error::TableTooLarge`] when the table is larger than a slot;
     /// [`Error::NeedsCompaction`] when no slot is free beyond the reserve
     /// but compaction has work that frees slots (a pending or in-flight
-    /// job); [`Error::RegionFull`] or [`Error::TooManyNodes`] when it has
-    /// none.
+    /// job); [`Error::RegionFull`] when it has none.
     ///
     /// [`COMPACTION_RESERVE`]: Self::COMPACTION_RESERVE
     fn free_slot_for(&self, blocks: u64) -> Result<u32, Error<D::Error>> {
@@ -934,46 +911,16 @@ impl<
     }
 
     /// The error for "no room for another table": [`Error::NeedsCompaction`]
-    /// while compaction has work that frees room, else what
-    /// [`region_full`](Self::region_full) says. Callers that retry after compacting therefore
+    /// while compaction has work that frees room, else
+    /// [`Error::RegionFull`]. Callers that retry after compacting therefore
     /// never spin: `NeedsCompaction` implies
     /// [`compaction_pending`](Self::compaction_pending).
     fn no_room(&self) -> Error<D::Error> {
         if self.compaction_pending() {
             Error::NeedsCompaction
         } else {
-            self.region_full()
-        }
-    }
-
-    /// The error for a region compaction cannot free a slot in:
-    /// [`Error::TooManyNodes`] when the store holds more nodes than
-    /// [`MAX_NODES`](Self::MAX_NODES), since then their tables alone leave
-    /// flush no slot and none of `RegionFull`'s remedies but archiving
-    /// helps; else [`Error::RegionFull`].
-    fn region_full(&self) -> Error<D::Error> {
-        let nodes = self.nodes_with(None);
-        if nodes > Self::MAX_NODES {
-            Error::TooManyNodes {
-                nodes,
-                max: Self::MAX_NODES,
-            }
-        } else {
             Error::RegionFull
         }
-    }
-
-    /// How many distinct nodes the live tables come from, counting
-    /// `extra` as one of them.
-    fn nodes_with(&self, extra: Option<u32>) -> u32 {
-        let tables = self.manifest.tables();
-        let mut nodes = 0;
-        for (i, t) in tables.iter().enumerate() {
-            let seen = tables[..i].iter().any(|u| u.node_id == t.node_id);
-            nodes += u32::from(!seen);
-        }
-        let new = extra.is_some_and(|n| tables.iter().all(|t| t.node_id != n));
-        nodes + u32::from(new)
     }
 
     /// Abandons the in-flight compaction job, if any: its reserved output
@@ -1350,8 +1297,8 @@ impl<
     /// its table has no room until tables merge. The handle stays closed,
     /// but [`compact_step`](Db::compact_step) runs: step it until
     /// [`Progress::Done`](crate::Progress::Done), then open again.
-    /// [`Error::RegionFull`] (or [`Error::TooManyNodes`]) when compaction
-    /// cannot make that room either, or [`Error::ArenaFull`] when one range deletion is larger
+    /// [`Error::RegionFull`] when compaction cannot make that room
+    /// either, or [`Error::ArenaFull`] when one range deletion is larger
     /// than the whole arena: nothing was written, and a build with the
     /// former memtable still opens the store.
     /// [`Error::ValueTooLarge`] when the log holds a value longer than

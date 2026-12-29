@@ -70,21 +70,6 @@ pub enum Error<E> {
     /// compact; archive tables; or configure a larger table region. Reads
     /// keep working.
     RegionFull,
-    /// The store holds tables of more nodes than its shape has room for
-    /// ([`Db::MAX_NODES`](crate::Db::MAX_NODES)), or an ingest would make
-    /// it so. Compaction never merges two nodes' tables (ADR-0067), so
-    /// each node keeps a table slot for good, and past the ceiling no slot
-    /// is left for a flush. Nothing was written. **Remedy:** archive every
-    /// table of a node ([`Db::archive_commit`](crate::Db::archive_commit)),
-    /// or build with more tables (`tables_per_level`, `levels`). A larger
-    /// table region or deleting keys does not help (ADR-0092). Reads keep
-    /// working.
-    TooManyNodes {
-        /// Nodes the store holds, with the refused table's.
-        nodes: u32,
-        /// The shape's ceiling, [`Db::MAX_NODES`](crate::Db::MAX_NODES).
-        max: u32,
-    },
     /// All eight snapshot slots are in use. **Remedy:** release a snapshot
     /// with [`Db::release_snapshot`](crate::Db::release_snapshot).
     SnapshotLimit,
@@ -208,7 +193,6 @@ impl Error<core::convert::Infallible> {
             Self::WalFull => Error::WalFull,
             Self::NeedsCompaction => Error::NeedsCompaction,
             Self::RegionFull => Error::RegionFull,
-            Self::TooManyNodes { nodes, max } => Error::TooManyNodes { nodes, max },
             Self::SnapshotLimit => Error::SnapshotLimit,
             Self::ManifestFull => Error::ManifestFull,
             Self::TableTooLarge => Error::TableTooLarge,
@@ -249,11 +233,6 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
             Self::RegionFull => {
                 f.write_str("table region is full: delete and compact, archive, or grow it")
             }
-            Self::TooManyNodes { nodes, max } => write!(
-                f,
-                "tables of {nodes} nodes; this shape holds {max}: archive a node's tables, \
-                 or build with more tables"
-            ),
             Self::SnapshotLimit => f.write_str("eight snapshots are live: release one"),
             Self::ManifestFull => f.write_str("manifest has no room for the change"),
             Self::TableTooLarge => f.write_str("table does not fit its block or slot budget"),

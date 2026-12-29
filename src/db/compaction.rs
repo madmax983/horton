@@ -329,8 +329,7 @@ impl<
     ///
     /// [`Error::RegionFull`] when a level wants a job but no job can free
     /// a slot, or a request has work but no slot is free (delete data or
-    /// purge, archive, or grow the region), or [`Error::TooManyNodes`] when
-    /// it is the number of nodes that fills it;
+    /// purge, archive, or grow the region);
     /// [`Error::TableTooLarge`] when a slot cannot hold the job's
     /// range-tombstone budget plus one key's versions; [`Error::CorruptBlock`] on a torn input table
     /// (compaction never silently drops entries); [`Error::Device`] on I/O
@@ -674,7 +673,7 @@ impl<
         if manual || progressed || regular {
             Ok(Progress::Done)
         } else {
-            Err(self.region_full())
+            Err(Error::RegionFull)
         }
     }
 
@@ -1040,7 +1039,7 @@ impl<
         // Beside another job, "nothing fits" is not a full region: the
         // lane waits for that job's tables and slots.
         if wanted && !beside {
-            Err(self.region_full())
+            Err(Error::RegionFull)
         } else {
             Ok(Selected::Idle)
         }
@@ -1073,7 +1072,7 @@ impl<
             }
         }
         if self.slots.free_slots() == 0 {
-            return Err(self.region_full());
+            return Err(Error::RegionFull);
         }
         // With a free slot, no job here can take the due tables (another
         // lane's job holds what they need, say). Unless a job skipped some
@@ -1609,7 +1608,7 @@ impl<
         c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
         lane: usize,
     ) -> Result<(), Error<D::Error>> {
-        let slot = self.slots.reserve().ok_or_else(|| self.region_full())?;
+        let slot = self.slots.reserve().ok_or(Error::RegionFull)?;
         // At most 64 slots.
         self.jobs[lane].reserved = u8::try_from(slot).unwrap_or(Job::NO_SLOT);
         c.out_slot = slot;

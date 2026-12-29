@@ -212,8 +212,6 @@ impl<
     /// [`Error::NeedsCompaction`] when L0 is full
     /// (or no slot is free until compaction frees one),
     /// [`Error::RegionFull`] when no slot is free at all,
-    /// [`Error::TooManyNodes`] when the store would hold tables of more
-    /// than [`MAX_NODES`](Db::MAX_NODES) nodes (nothing was copied),
     /// [`Error::TableTooLarge`] when the table is larger than a slot,
     /// [`Error::CorruptBlock`] when the source
     /// bytes fail validation (the manifest is untouched), or
@@ -244,16 +242,6 @@ impl<
             return Ok(Ingested {
                 id: existing.id,
                 attached: false,
-            });
-        }
-        // A node past the ceiling would leave flush and ingest no slot for
-        // good: refuse it while the nodes already here still have room
-        // (ADR-0092).
-        let nodes = self.nodes_with(Some(sealed.node_id));
-        if nodes > Self::MAX_NODES {
-            return Err(Error::TooManyNodes {
-                nodes,
-                max: Self::MAX_NODES,
             });
         }
         // L0 must have room: like flush, a full L0 is the caller's signal
@@ -444,10 +432,6 @@ impl<
     /// make it overlap `node_id`'s tables in its level, or sit out of key
     /// order among them (ADR-0067); stamp tables while they are at level
     /// 0. [`Error::Device`] on I/O failure.
-    ///
-    /// A stamp is not refused for passing [`MAX_NODES`](Db::MAX_NODES):
-    /// the table already holds its slot, whatever node it counts for. The
-    /// next flush that finds no slot returns [`Error::TooManyNodes`].
     pub async fn stamp_table(
         &mut self,
         table_id: u32,

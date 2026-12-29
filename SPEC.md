@@ -575,13 +575,6 @@ from several primaries collide on their ids. A live table matching
 every descriptor field but the id is a retry, and nothing is attached
 (ADR-0067). The sequence counter resumes above the table.
 
-Each node keeps a table slot for good, since jobs are pure-node, so a
-store takes writes while it holds at most `MAX_NODES` nodes:
-`LEVELS × TABLES − 3`, at least 1 (every slot when `LEVELS = 1`). An
-ingest that would pass it returns `TooManyNodes` and copies nothing; a
-store past it (by stamps, or its own flushes) returns `TooManyNodes`
-instead of `RegionFull` (ADR-0092).
-
 ## 5. Public API
 
 ```rust
@@ -598,7 +591,6 @@ horton::db_types! {                      // named parameters (F11)
 
 impl Db<…> {
     pub const MIN_DEVICE_BLOCKS: u64;     // smallest `Config::whole_device`
-    pub const MAX_NODES: u32;             // nodes one store can hold
     pub const fn new(device: D, config: Config) -> Self;
     pub const fn config(&self) -> Config; // the resolved layout
     pub async fn open(&mut self) -> Result<OpenReport, Error<D::Error>>;
@@ -641,7 +633,6 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `WalFull` | WAL region exhausted | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | L0 full, or no slot until tables merge (also from `open()`, for a log larger than the memtable) | `compact_step` until `Done`, retry |
 | `RegionFull` | no slot, and compaction cannot free one | delete (or set `purge_before`), `request_compaction(0)` and compact; archive; or grow the region up to `Db::MAX_USEFUL_DEVICE_BLOCKS`, past which more tables or larger blocks (ADR-0064) |
-| `TooManyNodes` | tables of more than `Db::MAX_NODES` nodes: each keeps a slot for good | archive every table of a node, or a shape with more tables (ADR-0092) |
 | `SnapshotLimit` | 8 snapshots live | release one |
 | `TableTooLarge` | an entry, index, or rdel section does not fit | smaller entries, bigger blocks or slots |
 | `BatchTooLarge`, `BatchFull` | batch exceeds `GROUP_BLOCKS_MAX` WAL blocks or an empty memtable (or a record a block) / `OPS` | split it |

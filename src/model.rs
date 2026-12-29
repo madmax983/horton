@@ -389,25 +389,6 @@ pub const fn model_commit_ok(tight: bool, outputs: u32, retired: u32, free_after
     model_tight_commit_ok(outputs, retired) || (!tight && free_after >= 1)
 }
 
-/// Models how many nodes a store of `slots` table slots can hold and
-/// still take writes (ADR-0092).
-///
-/// Jobs are pure-node (ADR-0067), so each node keeps a table, and a flush
-/// needs a free slot beyond the `reserve` slots compaction keeps. A store
-/// that never compacts (`reserve == 0`) is bounded by its slots alone. A
-/// shape too small for the reserve still has its one node.
-///
-/// Property (see the tests): a store with one table per node takes a
-/// flush exactly while it holds this many nodes or fewer.
-#[must_use]
-pub const fn model_max_nodes(slots: u32, reserve: u32) -> u32 {
-    if reserve == 0 {
-        return slots;
-    }
-    let max = slots.saturating_sub(reserve + 1);
-    if max == 0 { 1 } else { max }
-}
-
 /// Models the slot accounting of one regular compaction job under
 /// [`model_commit_ok`], like [`model_tight_job`] does for a tight one.
 ///
@@ -978,28 +959,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// With one table per node, flush has a slot beyond the reserve
-    /// exactly up to the ceiling. Below `reserve + 2` slots no node count
-    /// leaves one, and the ceiling is the one node every store has.
-    #[test]
-    fn max_nodes_is_the_last_count_that_leaves_flush_a_slot() {
-        for slots in 1..=64u32 {
-            for reserve in 1..=4u32 {
-                let max = model_max_nodes(slots, reserve);
-                assert!(max >= 1);
-                for nodes in 1..=slots {
-                    let flushes = slots - nodes > reserve;
-                    if slots >= reserve + 2 {
-                        assert_eq!(flushes, nodes <= max, "{nodes} of {slots}, {reserve}");
-                    } else {
-                        assert!(!flushes && max == 1);
-                    }
-                }
-            }
-            assert_eq!(model_max_nodes(slots, 0), slots);
         }
     }
 
