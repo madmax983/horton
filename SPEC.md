@@ -545,7 +545,10 @@ an open request has work.
 
 `archive_plan` / `archive_commit` hand a sealed table to caller storage
 and forget it locally; `archive_commit` refuses (`WouldResurrect`) a
-table whose tombstones still hide a value anywhere. `ingest_table`
+table whose tombstones still hide a value anywhere, or that holds a
+value with an expiry over an older value that outlives it: a missing key
+never turns into an older value, at any `now` (ADR-0079). A key the
+table only overwrote reads as its older version again. `ingest_table`
 copies a sealed table in, verifies and relocates it, and grafts it at
 L0 (ADR-0005) under a fresh id of the receiving database's own: tables
 from several primaries collide on their ids. A live table matching
@@ -616,7 +619,7 @@ never panicked. Capacity errors name their remedy (ADR-0013):
 | `Busy` | another `get` holds the shared read buffers | finish it, retry |
 | `BadConfig` | regions overlap or are too small | fix the `Config` |
 | `NotOpen` | used before `open()` | call `open()` |
-| `WouldResurrect` | archive refused | see the API docs |
+| `WouldResurrect` | archive refused: a missing key could read as an older value | `request_compaction(0)` and compact, then archive |
 | `KeyTooLarge`, `ValueTooLarge`, `EmptyKey`, `BufferTooSmall`, `BadBufferLen`, `BadLevel` | caller input | fix the call |
 | `CorruptBlock`, `CorruptWal`, `CorruptManifest` | integrity failure | — |
 | `ManifestFull`, `CounterExhausted` | invariant / counter overflow | — |

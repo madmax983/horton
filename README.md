@@ -423,7 +423,7 @@ real-time deadlines around a write that triggers a flush.
 | `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
-| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
+| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive (deepest level first, so no key goes back to an older version); or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
@@ -436,7 +436,8 @@ real-time deadlines around a write that triggers a flush.
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail, no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
-| `WouldResurrect { table }`, `StampConflict { id }` | an archive or a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
+| `WouldResurrect { table }` | an archive was refused: a deleted or expiring key could read as an older value without the table; nothing changed | `request_compaction(0)` and compact, then archive |
+| `StampConflict { id }` | a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
 | `Device(e)` | your `BlockDevice` failed | yours to handle; see below |
 
 A write that fails with `Device(e)` is not "not written": its outcome is
