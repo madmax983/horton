@@ -83,7 +83,12 @@ history keeps it); its §9 milestone log now lives in
 
 ## Adding a record
 
-A new decision gets a new ADR with the next number. Existing records
+A new decision gets a new ADR with the next number that neither `main`
+nor an open pull request uses. **Do not add it to the table above.**
+Put the row's text in the record's `Index:` line; `cargo xtask
+fold-notes` adds the row when a release is prepared
+([ADR-0093](0093-one-changelog-file-per-pull-request.md)). Until then
+the newest records are only in this directory's file list. Existing records
 are not rewritten when a decision changes: write a new ADR that
 supersedes the old one, and change the old one's status to
 `Superseded by ADR-NNNN`.
@@ -94,6 +99,8 @@ Template:
 # ADR-NNNN: Title
 
 Status: Proposed | Accepted (vX.Y, YYYY-MM-DD) | Superseded by ADR-NNNN
+
+Index: the decision in one or two sentences, for the table above
 
 ## Context
 ## Decision

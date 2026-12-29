@@ -11,6 +11,8 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
 
 - **A quiet node's table no longer stops every tombstone from
@@ -73,13 +75,6 @@ misread (SPEC §4.5).
   `CorruptBlock` after the next power cut. The `Db` now commits the
   manifest in RAM over that copy before its next write of any kind
   (ADR-0058, `tests/manifest_commit_error.rs`). Format unchanged.
-- **The live telemetry page no longer acknowledges frames it failed to
-  store** (issue #144; the ground station example, not the library). When
-  a write failed mid-stream, as when the browser ran out of storage, the
-  logger went on to record and acknowledge the frames behind it, or the
-  stream froze with its window full. The logger now records nothing after
-  a failed frame, and starting the stream again restarts it and resends
-  every unacknowledged frame. The error also names its cause.
 
 ### Changed
 
