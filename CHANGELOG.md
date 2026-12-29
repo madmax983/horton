@@ -11,7 +11,22 @@ misread (SPEC §4.5).
 
 ## [Unreleased]
 
+<!-- Do not edit by hand: add a file to changelog.d/ (see its README). -->
+
 ### Fixed
+
+- **A quiet node's table no longer stops every tombstone from
+  dropping** (issues #125 and #126, ADR-0070). A bottommost tombstone
+  stayed whenever *any* older table of another node overlapped its
+  job's key range, whether or not that table held the key. One
+  two-key table from a retired node was enough: deletes, expired
+  values and range deletes piled up until the store stopped taking
+  writes (52 live keys, 20,329 entries), and stores whose nodes
+  interleave gave back much less than the README purge loop promises.
+  Compaction now looks the key up in those tables, with merge cursors
+  it leaves idle, and keeps only the tombstones that hide something.
+  Reads and the format are unchanged; single-node stores do no extra
+  I/O. A `Compaction` grows by 48 bytes on the ESP32-S3 profile.
 
 - **A read glitch during `open` no longer loses acknowledged writes**
   (issue #112). Recovery took a WAL block or manifest copy that failed
@@ -22,17 +37,6 @@ misread (SPEC §4.5).
   it believes it; a torn block fails every read. No cost on the write
   path or on an open after a clean shutdown (ADR-0061,
   `tests/read_glitch_at_open.rs`). Format unchanged.
-
-- **The live logger's reset works with a second tab open** (issue #146).
-  A second tab, refused the flash, still held the IndexedDB archive open:
-  the page logged "erased the flash and the archive" with the archive
-  still there, then hung until that tab closed. Only the logger that has
-  the flash opens the archive now, and a reset reports the erase once it
-  has happened. Example only.
-
-- **`flight_recorder --ticks 0` is a usage error** (issue #146). It
-  panicked in a debug build and printed tick 18446744073709551615 in a
-  release build. Example only.
 
 - **A detached merge quantum on a stale scratch** (its `Db` reopened,
   or another job committed into its slot, both outside the documented

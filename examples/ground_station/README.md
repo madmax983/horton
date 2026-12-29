@@ -105,6 +105,11 @@ sequenceDiagram
 - **At-least-once delivery.** The device keeps every frame the logger has
   not acknowledged and resends it after a restart. Recording a frame twice
   writes the same keys and values, so a resend is harmless.
+- **A failed frame stops the logger.** An ack covers every earlier frame,
+  so when one cannot be stored (the browser is out of storage, say) the
+  Worker records nothing after it, and the page pauses. *Start the stream*
+  restarts the logger, and the device resends from the last ack, as after
+  a crash.
 - **One logger at a time.** The OPFS handle is exclusive, so a second tab
   is refused. Only the logger that has the flash opens the archive, and it
   keeps the flash until a reset has erased both.
@@ -173,7 +178,8 @@ cargo run --release --example flight_recorder -- restore --dir target/live-expor
   tab and proves every acknowledged frame survived and the history is
   whole; the downloaded `flash.img` then opens in the dump viewer. Then it
   erases everything with a second tab open, and with another page holding
-  the archive.
+  the archive. Last, it runs the browser out of storage mid-stream and
+  proves the frames that failed are resent.
 
 ## How it is built
 

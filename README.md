@@ -239,6 +239,16 @@ flash use, pick 64 KiB or less.
 drain it before returning `Ready(Ok(()))`; one that returns early loses
 the "durable when the call returns" guarantee without any error.
 
+You may put a timeout around any `Db` call, or race it in a `select`. A
+call dropped at a device wait leaves what a call that failed with
+`Error::Device` leaves: a dropped write is not visible, and until the next
+successful `flush` it may come back at a reopen, whole or not at all.
+Carry on with the same `Db` (ADR-0088). Your device owes one thing in
+return: an operation whose caller stopped polling may still take effect,
+but never after a later operation has started. A DMA driver finishes or
+aborts the old transfer first. A dropped `compact_step` loses the merge
+work since its last committed output, so give it time for a step.
+
 For NOR flash, implement the smaller [`horton::flash::Flash`](src/flash.rs)
 trait (`SECTOR`, `read`, `erase_sector`, `program`) and wrap it in
 `FlashBlockDevice<F, BLOCK, N>`, which erases each sector before it
@@ -413,7 +423,7 @@ real-time deadlines around a write that triggers a flush.
 | `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge | `compact_step` until `Done`, retry |
-| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive; or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
+| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive (deepest level first, so no key goes back to an older version); or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
@@ -426,7 +436,8 @@ real-time deadlines around a write that triggers a flush.
 | `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail, no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |
-| `WouldResurrect { table }`, `StampConflict { id }` | an archive or a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
+| `WouldResurrect { table }` | an archive was refused: a deleted or expiring key could read as an older value without the table; nothing changed | `request_compaction(0)` and compact, then archive |
+| `StampConflict { id }` | a table's origin stamp (replica merging) was refused; nothing changed | see the variant's docs |
 | `Device(e)` | your `BlockDevice` failed | yours to handle; see below |
 
 A write that fails with `Device(e)` is not "not written": its outcome is
@@ -703,7 +714,8 @@ What the tests check:
   tears.
 - **Deterministic simulation** (`tests/dst.rs`, ADR-0058): one seed
   fixes a whole run of random writes, reads, flushes, compactions,
-  detached reads and detached merges, interleaved by a seeded scheduler
+  detached reads and detached merges, some of them dropped half way,
+  interleaved by a seeded scheduler
   over a block device, a volatile write cache or NOR flash that returns
   `Pending`, fails transiently and loses power at any write. Every read
   is checked against the model, and every reopen too. A failure prints

@@ -13,7 +13,9 @@
 // 5. erase everything while a second (refused) tab is open, and check the
 //    logger starts fresh;
 // 6. erase while another page holds the archive open, and check the page
-//    waits, says so, and finishes once it is released.
+//    waits, says so, and finishes once it is released;
+// 7. run the browser out of storage mid-stream, so frames fail while the
+//    logger stays alive, and prove the device resends them (issue #144).
 //
 //   cargo xtask wasm-build   # from the repository root, then here:
 //   node live-browser-test.mjs
@@ -33,8 +35,8 @@ const ok = (cond, msg) => {
   checks++;
 };
 
-async function open() {
-  const page = await context.newPage();
+async function open(ctx = context) {
+  const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
@@ -43,6 +45,58 @@ async function open() {
   return { page, errors };
 }
 const station = (page) => page.evaluate(() => ({ acked: window.liveStation.acked, status: window.liveStation.status }));
+
+/** Presses Verify and resolves to the new verdict. */
+async function verify(page) {
+  await page.evaluate(() => document.getElementById('verify-out').replaceChildren());
+  await page.click('#verify');
+  await page.waitForSelector('#verify-out .status', { timeout: 60_000 });
+  return page.textContent('#verify-out .status');
+}
+
+/**
+ * Streams until an archive write fails for want of storage. The failed
+ * frames were never acknowledged, so the logger must store nothing after
+ * them, and the device must resend them once the stream starts again.
+ */
+async function storageRunsOut(rate) {
+  const full = await browser.newContext(); // its own, empty storage
+  const { page, errors } = await open(full);
+  const cdp = await full.newCDPSession(page);
+  const origin = new URL(server.url).origin;
+  const stopped = () => page.waitForFunction(() => document.getElementById('error').textContent, null, { timeout: 60_000 });
+  // The flash file is 2 MiB: this leaves no room for an archived table.
+  await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 2_200_000 });
+  await page.click(`[data-rate="${rate}"]`);
+  await page.click('#toggle');
+  await stopped();
+  const error = await page.textContent('#error');
+  ok(/^The logger stopped \(frames\): .*quota/i.test(error), `rate ${rate}: the error names its cause: ${error}`);
+
+  // Batches queued behind the failed one must not be stored past it.
+  let verdict = await verify(page);
+  ok(/^Whole/.test(verdict), `rate ${rate}: no gap on flash after the failure: ${verdict}`);
+
+  // Starting again with storage still full stops again, losing nothing.
+  const cleared = await page.evaluate(() => {
+    document.getElementById('toggle').click();
+    return document.getElementById('error').textContent === '';
+  });
+  ok(cleared, `rate ${rate}: starting the stream restarts the logger`);
+  await stopped();
+
+  const { acked } = await station(page);
+  await cdp.send('Storage.overrideQuotaForOrigin', { origin }); // the user frees space
+  await page.click('#toggle');
+  await page.waitForFunction((t) => window.liveStation.acked > t + 1000, acked, { timeout: 30_000 });
+  ok((await page.textContent('#error')) === '', `rate ${rate}: the error clears once the logger is back`);
+  await page.click('#toggle');
+  verdict = await verify(page);
+  console.log(`storage full at rate ${rate}: stopped at ${acked}, went on to ${(await station(page)).acked}. ${verdict}`);
+  ok(/^Whole: every frame in ticks 0 to/.test(verdict), `rate ${rate}: nothing acknowledged is lost: ${verdict}`);
+  ok(errors.length === 0, `no console errors: ${errors.join('; ')}`);
+  await full.close();
+}
 
 try {
   // 1. Stream until at least two tables are in IndexedDB.
@@ -137,6 +191,10 @@ try {
   await page.waitForFunction(() => window.liveStation.ready, null, { timeout: 30_000 });
   ok((await erased()) === before + 1, 'the erase finishes once the archive is released');
   ok(errors.length === 0, `no console errors: ${errors.join('; ')}`);
+
+  // 7. Storage runs out mid-stream, at both kinds of rate.
+  await context.close();
+  for (const rate of ['500', '0']) await storageRunsOut(rate);
 } finally {
   await browser.close();
   server.close();

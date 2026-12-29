@@ -29,6 +29,9 @@
 //!    [`model_ttl_emit_tombstone`] pins compaction's purge emission:
 //!    an expired value becomes a tombstone at the same sequence number —
 //!    never a silent drop (see its docs for why the drop is unsound).
+//!    [`model_archive_reveals`] is the same concern for an archive: a
+//!    table leaves only if no read, at any `now`, goes from missing to
+//!    an older value.
 //! 4. **Tight compaction never grows the region.** A job admitted with
 //!    fewer free slots than its estimate commits an output only when its
 //!    committed outputs do not exceed its retired inputs.
@@ -42,6 +45,9 @@
 //!    [`model_level_ok`] is the invariant and [`model_insert_position`]
 //!    the placement rule that keeps a node's tables in order however the
 //!    other nodes' tables lie.
+//! 6. **A dropped tombstone hides nothing in another node's table**
+//!    (ADR-0070). [`model_foreign_drop_ok`] is the rule: every foreign
+//!    table that holds a covered key is newer than the tombstone.
 
 /// One key-version in the model: a mutation's sequence number and whether
 /// it was a deletion.
@@ -168,6 +174,28 @@ pub const fn model_may_drop_tombstone(
     oldest_snapshot: u64,
 ) -> bool {
     bottommost && tomb_seq < oldest_snapshot
+}
+
+/// Another node's table, as one tombstone of a compaction job sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignTable {
+    /// The table's origin, `(seal_wall, node_id)`.
+    pub origin: (u64, u32),
+    /// Whether it holds an entry for a key the tombstone covers.
+    pub holds: bool,
+}
+
+/// Models the cross-node half of the tombstone-drop rule (ADR-0070).
+///
+/// A tombstone of origin `tomb`, `(seal_wall, node_id)`, may drop only if
+/// no older table of another node holds a key it covers.
+///
+/// Property (see the tests): where this holds, the winner among the
+/// foreign versions and the tombstone, read as present or absent, is the
+/// same without the tombstone.
+#[must_use]
+pub fn model_foreign_drop_ok(tomb: (u64, u32), foreign: &[ForeignTable]) -> bool {
+    foreign.iter().all(|t| !t.holds || tomb < t.origin)
 }
 
 /// One source head in the scan model. Key bytes are modeled as a rank: the
@@ -316,6 +344,26 @@ pub fn model_visible_value(
 #[must_use]
 pub const fn model_ttl_emit_tombstone(expire_at: u64, purge_before: u64) -> bool {
     expire_at != 0 && expire_at <= purge_before
+}
+
+/// Models the archive review's rule for one key in one view (ADR-0079):
+/// whether removing a table can turn a missing key into a present one.
+///
+/// `before` and `after` are the key's visible value with the table and
+/// without it, given as the value's `expire_at` (0 = never expires);
+/// `None` when the key is absent or deleted. The rule needs no clock: it
+/// is `true` iff *some* `now` reads the key as missing before and as a
+/// value after. For two values that takes an older one that outlives the
+/// newer: from the newer's expiry on, the older one would show through.
+///
+/// The archive review calls this function, so the model is the code.
+#[must_use]
+pub const fn model_archive_reveals(before: Option<u64>, after: Option<u64>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(newer), Some(older)) => newer != 0 && (older == 0 || older > newer),
+    }
 }
 
 /// Models the commit rule of a tight compaction job (ADR-0015).
@@ -554,6 +602,42 @@ mod tests {
         assert!(!model_may_drop_tombstone(7, false, u64::MAX));
     }
 
+    /// Exhaustive over up to three foreign tables around the tombstone:
+    /// the rule allows a drop only where no read can tell.
+    #[test]
+    fn foreign_drop_is_allowed_only_where_no_read_changes() {
+        // The value a read sees: the newest foreign holder's, unless the
+        // tombstone is newer than it.
+        fn read(tomb: Option<(u64, u32)>, foreign: &[ForeignTable]) -> Option<(u64, u32)> {
+            let newest = foreign.iter().filter(|t| t.holds).map(|t| t.origin).max()?;
+            tomb.is_none_or(|t| t < newest).then_some(newest)
+        }
+        let tomb = (5, 5);
+        let origins = [(4, 9), (5, 4), (5, 6), (6, 1)];
+        let mut tables = Vec::new();
+        for origin in origins {
+            for holds in [false, true] {
+                tables.push(ForeignTable { origin, holds });
+            }
+        }
+        assert!(model_foreign_drop_ok(tomb, &[]));
+        for &a in &tables {
+            for &b in &tables {
+                for &c in &tables {
+                    let f = [a, b, c];
+                    if model_foreign_drop_ok(tomb, &f) {
+                        assert_eq!(read(Some(tomb), &f), read(None, &f), "{f:?}");
+                    } else {
+                        // Something older holds the key: a newer holder may
+                        // cover for it, but only until that one is gone.
+                        let older: Vec<_> = f.iter().copied().filter(|t| t.origin < tomb).collect();
+                        assert_ne!(read(Some(tomb), &older), read(None, &older), "{f:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn scan_step_picks_min_key_max_seq() {
         let heads = [
@@ -778,6 +862,26 @@ mod tests {
         assert!(!model_ttl_emit_tombstone(101, 100));
         assert!(!model_ttl_emit_tombstone(0, u64::MAX));
         assert!(!model_ttl_emit_tombstone(100, 0));
+    }
+
+    /// The clock-free rule against its definition, over every pair of
+    /// states with expiries up to 5 and every `now` past them.
+    #[test]
+    fn archive_reveals_iff_some_now_goes_from_missing_to_present() {
+        let states = || core::iter::once(None).chain((0..=5u64).map(Some));
+        let live = |v: Option<u64>, now: u64| v.is_some_and(|e| e == 0 || e > now);
+        for before in states() {
+            for after in states() {
+                let want = (0..=6).any(|now| !live(before, now) && live(after, now));
+                assert_eq!(
+                    model_archive_reveals(before, after),
+                    want,
+                    "before {before:?}, after {after:?}"
+                );
+            }
+        }
+        assert!(model_archive_reveals(Some(u64::MAX), Some(0)));
+        assert!(!model_archive_reveals(Some(u64::MAX), Some(u64::MAX)));
     }
 
     #[test]
