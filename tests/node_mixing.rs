@@ -570,8 +570,8 @@ mod rules {
     /// memtable holds an earlier one: every read takes the later.
     #[test]
     fn a_mixed_table_can_be_newer_than_the_memtable() {
-        let (mut db, mut c) = (open(), Box::new(C::new()));
-        fill(&mut db, &mut c);
+        let mut db = open();
+        fill(&mut db, &mut Box::new(C::new()));
         let (level, t) = find_mixed(&db).unwrap();
         let k = t.last_key.as_slice();
         let want = get(&db, k).unwrap();
