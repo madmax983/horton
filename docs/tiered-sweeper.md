@@ -218,6 +218,12 @@ identically inside the read path.
   only one node's tables disjoint; a job's targets are its node's
   tables, and other nodes' tables may overlap them. Reads already rank
   every covering table by version, not level.
+  Revised 2026-12-30 (ADR-0092, issue #127): each node kept a slot for
+  good, so a store ran out of them at a number of nodes. Under region
+  pressure, small bottom tables of several nodes now merge into **mixed
+  tables**, where each entry ends in its own `(node, wall)`. Only stamped
+  tables take part. `node_id` `u32::MAX` marks a mixed table and is no
+  node's id.
 - **Version-aware tombstone-drop rule.** The legacy min_seq-only rule is
   unsound once winners are version-based (tombstone at seq 100 from node
   A sealed at wall 100 vs overlapping node-B table sealed at wall 50 with
@@ -253,7 +259,9 @@ identically inside the read path.
   node 3's tombstone merges with a node-3 table sealed at 1060, the
   tombstone carries 1060 and `get(k)` reads `None`. Keys that no two
   nodes write (the conflict-free path) are never affected. The exact
-  fix is a per-entry origin in the table format; not taken (ADR-0067).
+  fix is a per-entry origin in every table; not taken (ADR-0067). Mixed
+  tables have one (ADR-0092), so a version keeps the wall it had when it
+  was mixed, but tables of one node still share theirs.
 - **Known limitation: a merged delete and another node's late table**
   (ADR-0077). Node 2 deletes `k` at wall 200, and a replica merges the
   tombstone away. Node 3's older table with `k` at wall 50 then lands for

@@ -41,7 +41,7 @@ use crate::compact::{
 };
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{KeyBound, ManifestEdit, TableRef};
+use crate::manifest::{KeyBound, MIXED_NODE, ManifestEdit, TableRef};
 use crate::model::model_commit_ok;
 use crate::slots::MAX_SLOTS;
 use crate::sstable::{self, RdelEntry};
@@ -115,7 +115,7 @@ impl<
     /// is true.
     #[must_use]
     pub fn compaction_pending(&self) -> bool {
-        self.job_active() || self.full_level().is_some() || self.manual_pending()
+        self.job_active() || self.full_level().is_some() || self.manual_pending() || self.mix_due()
     }
 
     /// The level the job in `lane` is writing its outputs to, or `None`
@@ -276,6 +276,220 @@ impl<
                 let pressure = self.under_pressure();
                 (0..LEVELS - 1).rev().find(|&l| self.wants_job(l, pressure))
             })
+    }
+
+    /// Whether a mixed table can hold this shape's largest entry, and one
+    /// key's run of versions: an origin makes each entry longer. Where it
+    /// cannot (a block with no room to spare over the largest write), the
+    /// store never mixes nodes.
+    const MIXES: bool = LEVELS > 1
+        && sstable::ENTRY_HEADER
+            + KEY_MAX
+            + VAL_MAX
+            + 8
+            + sstable::ORIGIN_LEN
+            + sstable::MIN_DATA_TAIL
+            <= BLOCK
+        && sstable::index_holds::<BLOCK>(
+            Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::mixed_run_blocks(MAX_SNAPSHOTS),
+            KEY_MAX,
+        );
+
+    /// Whether bottom table `t` may be mixed with other nodes' (ADR-0092):
+    /// its versions have the wall they will keep.
+    fn mixable(&self, t: &TableRef<KEY_MAX>) -> bool {
+        !t.is_mixed() && t.seal_wall != 0 && !self.stamp_may_raise(t)
+    }
+
+    /// Whether [`mixable`](Self::mixable) table `t` may be mixed now. One
+    /// with range tombstones waits until they can go, since a mixed table
+    /// holds none: the job applies them to the mixed tables it merges, so
+    /// every reader must see them, and nothing else in their range may be
+    /// older, in a table or, of the store's own node, in the memtable. Of
+    /// the bottom tables in one range, the one with the least
+    /// `(seal_wall, node_id)` is ready first, and then the next.
+    fn mix_ready(&self, t: &TableRef<KEY_MAX>) -> bool {
+        t.rdel_blocks == 0
+            || (t.max_seq < self.oldest_snapshot_seq()
+                && (t.node_id != self.cfg.node_id || t.max_seq < self.unflushed_from())
+                && (0..LEVELS)
+                    .flat_map(|l| {
+                        self.manifest
+                            .level(l)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(move |u| (l, u))
+                    })
+                    .all(|(l, u)| {
+                        u.id == t.id
+                            || !ranges_overlap(t.first_key, t.last_key, u.first_key, u.last_key)
+                            || if u.is_mixed() {
+                                l == LEVELS - 1
+                            } else if u.node_id == t.node_id {
+                                u.min_seq > t.max_seq
+                            } else {
+                                (u.seal_wall, u.node_id) > (t.seal_wall, t.node_id)
+                            }
+                    }))
+    }
+
+    /// Whether mixing would do bottom table `t` good: it is small, so it
+    /// may share a slot, or it lies over a mixed table, which may hold
+    /// older versions of its keys.
+    fn mix_gains(&self, t: &TableRef<KEY_MAX>) -> bool {
+        let bottom = self.manifest.level(LEVELS - 1).unwrap_or(&[]);
+        self.mixable(t)
+            && (self.is_small(t)
+                || Self::of_node(bottom, MIXED_NODE)
+                    .any(|m| ranges_overlap(t.first_key, t.last_key, m.first_key, m.last_key)))
+    }
+
+    /// No version still to be flushed has a lower sequence.
+    fn unflushed_from(&self) -> u64 {
+        if self.awaits_room {
+            // The memtable does not hold the log yet: every record in it
+            // is above the flush floor.
+            self.manifest.flushed_seq().saturating_add(1)
+        } else {
+            self.table.min_seq()
+        }
+    }
+
+    /// Whether the bottom level wants tables of several nodes mixed. The
+    /// tables of a node hold a slot of their own however small they are,
+    /// so without this a region ran out of slots at a number of nodes
+    /// (issue #127, ADR-0092).
+    ///
+    /// Only under region pressure, and only where it can free a slot: two
+    /// nodes have small tables, a small table lies beside a small mixed
+    /// one, or a table lies over a mixed one. A table that must wait for
+    /// another ([`mix_ready`](Self::mix_ready)) counts as one of the two
+    /// nodes'. Each such job turns tables of one node into mixed ones and
+    /// none does the reverse, so the chain ends.
+    fn mix_due(&self) -> bool {
+        if !Self::MIXES || !self.under_pressure() {
+            return false;
+        }
+        let bottom = self.manifest.level(LEVELS - 1).unwrap_or(&[]);
+        for t in bottom
+            .iter()
+            .filter(|t| self.mix_gains(t) && self.mix_ready(t))
+        {
+            let (a, b) = Self::overlap_run(bottom, MIXED_NODE, t.first_key, t.last_key);
+            let beside = |i: usize| {
+                Self::of_node(bottom, MIXED_NODE)
+                    .nth(i)
+                    .is_some_and(|m| self.is_small(m))
+            };
+            if a < b
+                || beside(b)
+                || (a > 0 && beside(a - 1))
+                || bottom
+                    .iter()
+                    .any(|u| u.node_id != t.node_id && self.mix_gains(u))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Selects a job that mixes bottom tables of several nodes (see
+    /// [`mix_due`](Self::mix_due)) into `c`; `None` when there is none, or
+    /// none that the free slots allow.
+    ///
+    /// The bottom level's mixed tables are to its other tables what a
+    /// level is to the one above it. The sources are tables of any node,
+    /// in level order, a cursor each. The targets are the mixed tables
+    /// their range overlaps, and a small one at either end of those. The
+    /// outputs are mixed. Other tables in the range stay where they are:
+    /// they are looked in before a tombstone drops, as any outside table.
+    async fn mix_select<const CURSORS: usize>(
+        &mut self,
+        c: &mut Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
+        tight: bool,
+        lane: usize,
+    ) -> Result<Option<Selected>, Error<D::Error>> {
+        let tgt = LEVELS - 1;
+        let free = u64::from(self.slots.free_slots());
+        // One cursor for the targets, and one to look in outside tables
+        // with (ADR-0070), where there are more than two.
+        let mut limit = CURSORS.saturating_sub(2).max(2);
+        while limit > 0 {
+            c.reset();
+            let bottom = self.manifest.level(tgt).unwrap_or(&[]);
+            let (mut blocks, mut key_len) = (0u64, 0usize);
+            let (mut first, mut last) = (KeyBound::EMPTY, KeyBound::EMPTY);
+            // The range tombstones of one table at a time: the merge
+            // tells whose they are by it.
+            let mut rdels = false;
+            let sources = bottom.iter().filter(|t| {
+                let joins = self.mix_gains(t) && !(rdels && t.rdel_blocks > 0) && self.mix_ready(t);
+                rdels |= joins && t.rdel_blocks > 0;
+                joins
+            });
+            for t in sources.take(limit) {
+                c.inputs[c.n_src] = Input {
+                    level: tgt,
+                    tref: *t,
+                };
+                c.n_src += 1;
+                // What its entries take once each ends in its origin.
+                let origins = u64::from(t.entry_count) * sstable::ORIGIN_LEN as u64;
+                blocks += t.data_blocks().unwrap_or(0) + origins.div_ceil(BLOCK as u64);
+                key_len = key_len.max(Self::key_len(t));
+                first = first.min(t.first_key);
+                last = last.max(t.last_key);
+            }
+            if c.n_src == 0 {
+                break;
+            }
+            limit = c.n_src - 1;
+            let mixed = || Self::of_node(bottom, MIXED_NODE);
+            let (mut a, mut b) = Self::overlap_run(bottom, MIXED_NODE, first, last);
+            for t in mixed().skip(a).take(b - a) {
+                key_len = key_len.max(Self::key_len(t));
+            }
+            let need = if tight {
+                1
+            } else {
+                self.job_need(blocks, key_len)
+            };
+            if need > free || (tight && c.n_src > 1 && blocks > self.output_capacity(key_len)) {
+                continue;
+            }
+            // The rule for small neighbours, and why none below joins a
+            // tight job, is `try_select_group`'s.
+            if c.n_src < CURSORS {
+                let joins = |i: usize| mixed().nth(i).is_some_and(|t| self.is_small(t));
+                if a > 0 && !tight && joins(a - 1) {
+                    a -= 1;
+                }
+                if joins(b) {
+                    b += 1;
+                }
+            } else if a < b {
+                // No cursor left for the targets.
+                continue;
+            }
+            for (k, t) in mixed().skip(a).take(b - a).enumerate() {
+                c.tgt[k] = t.id;
+                first = first.min(t.first_key);
+                last = last.max(t.last_key);
+            }
+            c.n_tgt = b - a;
+            c.tight = tight;
+            c.job_node = MIXED_NODE;
+            match self.compact_start(c, tgt, first, last, (lane, need)).await {
+                // The slot is too small for a mixed table's run of one
+                // key: this store cannot mix.
+                Err(Error::TableTooLarge) => return Err(Error::RegionFull),
+                r => r?,
+            }
+            return Ok(Some(Selected::Merging));
+        }
+        c.reset();
+        Ok(None)
     }
 
     /// Runs one bounded compaction step using the caller's `scratch`.
@@ -753,7 +967,7 @@ impl<
         let job = (self.drop_wall(c), node);
         self.manifest.tables().iter().any(|t| {
             t.node_id != node
-                && (t.seal_wall, t.node_id) < job
+                && (t.is_mixed() || node == MIXED_NODE || (t.seal_wall, t.node_id) < job)
                 && ranges_overlap(first, last, t.first_key, t.last_key)
         })
     }
@@ -773,7 +987,12 @@ impl<
     /// (issue #125). So the older ones are also listed for the merge to
     /// look in ([`ForeignTables`](crate::compact::ForeignTables),
     /// ADR-0070), and their slots are returned: no other job may retire
-    /// one meanwhile. When a job beside this one already holds one, it may
+    /// one meanwhile.
+    ///
+    /// A mixed table may hold older versions of any node, the job's own
+    /// too, so it is always looked in; and a job that writes mixed tables
+    /// has tombstones of any node, so it looks in every table outside it
+    /// (ADR-0092). When a job beside this one already holds one, it may
     /// go at any commit: then none is listed, and the tombstones stay.
     fn outside_set<const CURSORS: usize>(
         &self,
@@ -791,24 +1010,23 @@ impl<
         let mut foreign_min = (u64::MAX, u32::MAX);
         // The memtable: same-node folds into `same_min`; a foreign one is
         // newer than any table, so no tombstone hides anything in it.
-        if self.cfg.node_id == c.job_node {
-            same_min = if self.awaits_room {
-                // The memtable does not hold the log yet: every record in
-                // it is above the flush floor.
-                self.manifest.flushed_seq().saturating_add(1)
-            } else {
-                self.table.min_seq()
-            };
+        if self.cfg.node_id == c.job_node || c.writes_mixed() {
+            same_min = self.unflushed_from();
         }
         for t in self.manifest.tables() {
             let in_job = c.inputs[..c.n_src].iter().any(|i| i.tref.id == t.id)
                 || c.tgt[..c.n_tgt].contains(&t.id);
             if !in_job && ranges_overlap(first, last, t.first_key, t.last_key) {
-                if t.node_id == c.job_node {
+                if t.node_id == c.job_node && !t.is_mixed() {
                     same_min = same_min.min(t.min_seq);
                 } else {
-                    foreign_min = foreign_min.min((t.seal_wall, t.node_id));
-                    if (t.seal_wall, t.node_id) < job {
+                    let any_node = t.is_mixed() || c.writes_mixed();
+                    foreign_min = foreign_min.min(if any_node {
+                        (0, 0)
+                    } else {
+                        (t.seal_wall, t.node_id)
+                    });
+                    if any_node || (t.seal_wall, t.node_id) < job {
                         let slot = self.slot_of(t).filter(|&s| held & (1u64 << s) == 0);
                         match (slot, c.tgt.get_mut(c.n_tgt + n)) {
                             (Some(slot), Some(id)) => {
@@ -962,7 +1180,8 @@ impl<
     /// Selects the next compaction job into `c`, or moves a table down
     /// outright. See [`compact_step`](Db::compact_step) for the policy.
     ///
-    /// Three rounds, the first job found wins:
+    /// Three rounds, the first job found wins (rounds 1 and 3 end with
+    /// the bottom level's nodes mixed, see [`mix_due`](Self::mix_due)):
     ///
     /// 1. The full levels, deepest first; then the levels region pressure
     ///    wants (see `full_level`). A merge is admitted only when the free
@@ -992,7 +1211,8 @@ impl<
             return Ok(Selected::Idle);
         }
         let pressure = self.under_pressure();
-        let mut wanted = false;
+        let mix = self.mix_due();
+        let mut wanted = mix;
         for tight in [false, true] {
             if tight {
                 // Requests and tight jobs run alone: their slot
@@ -1034,6 +1254,13 @@ impl<
                         return Ok(sel);
                     }
                 }
+            }
+            // Then the bottom level's nodes, mixed: alone, as a request.
+            if mix
+                && !beside
+                && let Some(sel) = self.mix_select(c, tight, lane).await?
+            {
+                return Ok(sel);
             }
         }
         // Beside another job, "nothing fits" is not a full region: the
@@ -1461,14 +1688,18 @@ impl<
         c.out_lo = first;
         c.bottommost = self.is_bottommost_output(tgt, first, last);
         // Jobs are pure-node (see `try_select`): every input shares one
-        // node, and the output inherits it. `job_drop_wall` is the
+        // node, and the output inherits it; but for one that mixes nodes
+        // (`mix_select`), which has set `job_node`. `job_drop_wall` is the
         // conservative wall for dropped pieces (see `RdelDrop`). The
         // drop gates come after: they are relative to the job's node.
-        c.job_node = if c.n_src > 0 {
-            c.inputs[0].tref.node_id
-        } else {
-            0
-        };
+        if !c.mixes() {
+            c.job_node = if c.n_src > 0 {
+                c.inputs[0].tref.node_id
+            } else {
+                0
+            };
+        }
+        c.own_node = self.cfg.node_id;
         c.job_max_wall = self.live_inputs_wall(c);
         c.job_drop_wall = self.drop_wall(c);
         let foreign = self.outside_set(c, first, last, lane);
@@ -1510,11 +1741,15 @@ impl<
         // ends before it outgrows the slot (ADR-0048). An output must hold
         // at least one key's worst case beside the tombstones that reach
         // into it from either side, or no output could end.
-        let margin = Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(n);
+        let margin = if c.writes_mixed() {
+            Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::mixed_run_blocks(n)
+        } else {
+            Compaction::<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES>::key_run_blocks(n)
+        };
         // An output's entry count is not known until it ends, so its
         // bloom filter is budgeted at full length.
         let bloom_budget = u64::from(sstable::BloomShape::full(BLOOM_BYTES, BLOCK).blocks);
-        c.rdel_depth = rdel.depth;
+        c.rdel_depth = if c.writes_mixed() { 0 } else { rdel.depth };
         c.slot_blocks = self.slots.slot_blocks();
         c.meta_blocks = bloom_budget + 2;
         let data_budget = c
@@ -1592,7 +1827,7 @@ impl<
         self.jobs[lane] = Job {
             generation: self.job_gen,
             active: true,
-            alone: c.tight || c.manual,
+            alone: c.tight || c.manual || c.mixes(),
             // A level index and a slot count: both under 64.
             target: u8::try_from(tgt).unwrap_or(u8::MAX),
             reserved: Job::NO_SLOT,
@@ -1722,7 +1957,10 @@ impl<
                 c.bottommost,
                 c.oldest_snapshot,
             );
-            while merger.next_merged(&*device, &mut c.raw, &targets).await? {
+            // A mixed table holds none: the merge applied them all.
+            while c.job_node != MIXED_NODE
+                && merger.next_merged(&*device, &mut c.raw, &targets).await?
+            {
                 if let Some(piece) = clip(merger.current_entry(), Some(&lo), hi.as_ref()) {
                     if drop.drops(piece.start, piece.end, piece.seq)
                         && (foreign_clear
@@ -1845,12 +2083,16 @@ impl<
         &self,
         c: &Compaction<BLOCK, KEY_MAX, VAL_MAX, BLOOM_BYTES, CURSORS>,
     ) -> bool {
-        self.live_inputs(c).any(|input| {
-            self.manifest.tables().iter().any(|t| {
-                t.seal_wall == 0
-                    && t.node_id == input.node_id
-                    && t.may_share_versions((input.min_seq, input.max_seq))
-            })
+        self.live_inputs(c).any(|input| self.stamp_may_raise(input))
+    }
+
+    /// Whether a `stamp_table` still to come could raise the wall of
+    /// `input` (see [`wall_may_rise`](Self::wall_may_rise)).
+    fn stamp_may_raise(&self, input: &TableRef<KEY_MAX>) -> bool {
+        self.manifest.tables().iter().any(|t| {
+            t.seal_wall == 0
+                && t.node_id == input.node_id
+                && t.may_share_versions((input.min_seq, input.max_seq))
         })
     }
 

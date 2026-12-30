@@ -32,7 +32,8 @@ impl<
     ///   overlap (ADR-0067).
     /// - Each table is well-formed (room for bloom, index, and footer after
     ///   its sections; no more bloom blocks than `BLOOM_BYTES` fills;
-    ///   `min_seq <= max_seq`), and the sequence counter
+    ///   `min_seq <= max_seq`; a mixed table has a wall and no range
+    ///   tombstones, ADR-0092), and the sequence counter
     ///   dominates every stored sequence and both persisted floors.
     /// - The manifest fits its copies (`Manifest::max_blocks` blocks).
     ///
@@ -68,6 +69,9 @@ impl<
                 }
                 if t.entry_count > 0 && t.min_seq > t.max_seq {
                     return Err("a table's min_seq exceeds its max_seq");
+                }
+                if t.is_mixed() && (t.seal_wall == 0 || t.rdel_blocks > 0) {
+                    return Err("a mixed table has no wall, or has range tombstones");
                 }
                 if t.max_seq > self.next_seq {
                     return Err("a table holds a sequence above the counter");

@@ -22,7 +22,7 @@ use crate::cache::{BlockCache, CachePort, CacheStats};
 use crate::compact::COMPACTION_KMAX;
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{Manifest, ManifestEdit, ManifestLayout, TableRef};
+use crate::manifest::{MIXED_NODE, Manifest, ManifestEdit, ManifestLayout, TableRef};
 use crate::memtable::MemTable;
 use crate::slots::{MAX_SLOTS, SlotMap};
 use crate::sstable;
@@ -92,7 +92,8 @@ pub struct Config {
     /// cross-node conflicts resolve deterministically on
     /// (`seal_wall`, `node_id`). Not part of the on-device layout: it is
     /// the *handle's* identity, so reopening under a different id is a
-    /// caller bug, not a format concern.
+    /// caller bug, not a format concern. [`MIXED_NODE`]
+    /// is not a node's id: [`Db::open`] returns [`Error::BadConfig`].
     pub node_id: u32,
     /// The shallowest level a table is written into with its data blocks
     /// compressed (LZ77, ADR-0008): flushes (level 0) and compaction
@@ -1156,6 +1157,10 @@ impl<
         let wal = (c.wal_start, c.wal_end);
         let tbl = (c.tbl_start, c.tbl_end);
         if wal.0 >= wal.1 || tbl.0 >= tbl.1 || !disjoint(wal, tbl) {
+            return Err(Error::BadConfig);
+        }
+        // No node may have the id that marks a mixed table (ADR-0092).
+        if c.node_id == MIXED_NODE {
             return Err(Error::BadConfig);
         }
         for k in 0..layout.copies() {

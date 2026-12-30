@@ -7,7 +7,8 @@ use crate::cache::CachePort;
 use crate::compact::{EntryStream, ranges_overlap};
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{KeyBound, ManifestEdit, TableRef};
+use crate::fingerprint::{FNV_OFFSET, fnv};
+use crate::manifest::{KeyBound, MIXED_NODE, ManifestEdit, TableRef};
 use crate::model::model_archive_reveals;
 use crate::sstable;
 /// A plan to archive (upload, then forget) one sealed `SSTable`.
@@ -89,8 +90,8 @@ pub struct Ingested {
 
 impl<const KEY_MAX: usize> SealedTable<KEY_MAX> {
     /// Whether `t` is an attached copy of this table: every descriptor
-    /// field but the id agrees. The origin is part of it, so tables of
-    /// two primaries never match one another; a shipper stamps a table
+    /// field but the id agrees. The origin is part of it, so, but for
+    /// mixed tables, tables of two primaries never match one another; a shipper stamps a table
     /// before it seals the descriptor (see [`Db::stamp_table`]), so a
     /// retry ships the identical origin.
     fn describes(&self, t: &TableRef<KEY_MAX>) -> bool {
@@ -192,7 +193,9 @@ impl<
     /// all (ADR-0067). Returns [`Ingested`] with that id and
     /// `attached: true`, or, when a live table already matches every
     /// descriptor field but the id (an idempotent retry), with its id and
-    /// `attached: false`. A retry after the attached copy was compacted
+    /// `attached: false`. For a mixed table, whose descriptor names no
+    /// node, the data blocks must match too, so a retry reads them
+    /// (ADR-0092). A retry after the attached copy was compacted
     /// away attaches the table again. The re-attached table joins L0, not
     /// its former level: L0 tolerates overlap and highest-version-wins
     /// stays exact.
@@ -267,11 +270,36 @@ impl<
         if R::BLOCK != BLOCK {
             return Err(Error::BadBufferLen);
         }
+        // A mixed table's versions name their own origins: it has a wall
+        // over them all, and no range tombstones (ADR-0092).
+        let mixed = sealed.node_id == MIXED_NODE;
+        if mixed && (sealed.seal_wall == 0 || sealed.rdel_blocks != 0) {
+            return Err(Error::CorruptBlock { id: src_base });
+        }
         // Idempotency: a descriptor attaches once while its copy is
         // live. The source id plays no part: ids are per database.
-        if let Some(existing) = self.manifest.tables().iter().find(|t| sealed.describes(t)) {
+        for t in self
+            .manifest
+            .tables()
+            .iter()
+            .filter(|t| sealed.describes(t))
+        {
+            // The descriptor of a mixed table names no node, so another
+            // store's can match it: what the table holds decides.
+            if mixed
+                && !Self::same_data(
+                    self.wal.device(),
+                    t,
+                    remote,
+                    src_base,
+                    self.get_scratch.get_mut(),
+                )
+                .await?
+            {
+                continue;
+            }
             return Ok(Ingested {
-                id: existing.id,
+                id: t.id,
                 attached: false,
             });
         }
@@ -326,6 +354,7 @@ impl<
         if reader.entry_count() != u64::from(sealed.entry_count)
             || reader.rdel_blocks() != sealed.rdel_blocks
             || reader.min_seq() != sealed.min_seq
+            || reader.is_mixed() != mixed
         {
             return Err(Error::CorruptBlock { id: footer });
         }
@@ -364,6 +393,45 @@ impl<
         self.next_seq = self.next_seq.max(sealed.max_seq);
         self.slots.claim(slot);
         Ok(Ingested { id, attached: true })
+    }
+
+    /// Whether the table at `src_base` of `remote` has the data blocks of
+    /// the live table `t`. Relocation does not change those. There is one
+    /// block buffer, so each pair is compared by its checksum and a 64-bit
+    /// hash.
+    async fn same_data<R>(
+        device: &D,
+        t: &TableRef<KEY_MAX>,
+        remote: &R,
+        src_base: u64,
+        buf: &mut [u8; BLOCK],
+    ) -> Result<bool, Error<D::Error>>
+    where
+        R: BlockDevice,
+        R::Error: Into<D::Error>,
+    {
+        // Over the whole block a CRC would be the same for every one.
+        let digest = |b: &[u8; BLOCK]| {
+            let payload = &b[..BLOCK - sstable::CRC_LEN];
+            (crate::crc::crc32(payload), fnv(FNV_OFFSET, payload))
+        };
+        for k in 0..t.data_blocks().ok_or(Error::CorruptManifest)? {
+            let at = |base: u64| base.checked_add(k).ok_or(Error::CorruptManifest);
+            let (src, own) = (at(src_base)?, at(t.first_block)?);
+            poll_fn(|cx| remote.poll_read_block(cx, src, buf))
+                .await
+                .map_err(|e| Error::Device(e.into()))?;
+            sstable::check_block_crc::<D::Error, BLOCK>(buf, src)?;
+            let theirs = digest(buf);
+            poll_fn(|cx| device.poll_read_block(cx, own, buf))
+                .await
+                .map_err(Error::Device)?;
+            sstable::check_block_crc::<D::Error, BLOCK>(buf, own)?;
+            if digest(buf) != theirs {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Copies `count` blocks from `remote` at `src_base` to the local
@@ -459,7 +527,8 @@ impl<
     ///
     /// [`Error::StampConflict`] when the table is already stamped with a
     /// *different* origin — table ids are never reused, so this is a
-    /// caller bug — or when claiming a legacy table below level 0 would
+    /// caller bug — when it is a mixed table or `node_id` is
+    /// [`MIXED_NODE`], or when claiming a legacy table below level 0 would
     /// make it overlap `node_id`'s tables in its level, or sit out of key
     /// order among them (ADR-0067); stamp tables while they are at level
     /// 0. [`Error::Device`] on I/O failure.
@@ -473,6 +542,11 @@ impl<
         let Some(cur) = self.manifest.find_table(table_id) else {
             return Ok(false);
         };
+        // A mixed table's versions have their origins, and no node has
+        // the id that marks one (ADR-0092).
+        if cur.is_mixed() || node_id == MIXED_NODE {
+            return Err(Error::StampConflict { id: table_id });
+        }
         if cur.node_id == node_id && cur.seal_wall == seal_wall {
             return Ok(true);
         }

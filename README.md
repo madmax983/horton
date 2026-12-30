@@ -122,6 +122,10 @@ What to design around:
   table. A fuller store gets `RegionFull`: delete, archive or grow the
   region, up to `MAX_USEFUL_DEVICE_BLOCKS` (see [Flash](#flash)). Past
   that, a bigger region holds no more.
+- **Many nodes in one store** (replica merging) share table slots only
+  once each table has its wall: stamp every table. Then any number of
+  nodes fit, at 12 bytes more an entry in the tables they share
+  ([ADR-0092](docs/adr/0092-small-tables-of-several-nodes-mix.md)).
 - **Keys and values have compile-time maximums.**
 - **At most eight live snapshots.**
 - **A batch, or one `write_group` call, is at most 16 WAL blocks**
@@ -442,7 +446,7 @@ real-time deadlines around a write that triggers a flush.
 | `TableFull` (the memtable's entry slots, or what one table's index can name), `ArenaFull` (its bytes) | the memtable is full | `flush()`, retry |
 | `WalFull` | the WAL region is used up | `flush()` (it wraps the WAL), retry |
 | `NeedsCompaction` | level 0 is full, or no slot is free until tables merge. From `open()`: the log outgrows a memtable that an update made smaller | `compact_step` until `Done`, retry |
-| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive (deepest level first, so no key goes back to an older version); or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. Reads keep working |
+| `RegionFull` | no slot is free and compaction cannot free one | delete or set `purge_before`, then `request_compaction(0)` and compact; archive (deepest level first, so no key goes back to an older version); or a bigger region, up to `MAX_USEFUL_DEVICE_BLOCKS`, and past it more tables or larger blocks. With tables of several nodes, also stamp every table and release snapshots. Reads keep working |
 | `SnapshotLimit` | eight snapshots are live | `release_snapshot` |
 | `BatchFull` | a `WriteBatch` holds its `OPS` operations | write it, start another |
 | `BatchTooLarge { bytes, max }` | a record is larger than one WAL block, or the batch needs more than `GROUP_BLOCKS_MAX` WAL blocks or more than an empty memtable | split it |
@@ -453,7 +457,7 @@ real-time deadlines around a write that triggers a flush.
 | `Busy` | two `get` futures were polled at once on one `Db` | finish the other, or read through a `Scan` |
 | `NotOpen` | a call came before `open()` succeeded | `open()` first |
 | `NotPositioned` | a scan was stepped before a seek succeeded on it (none was made, or the last one failed) | `seek` (or `seek_prev`), then step |
-| `BadConfig` | regions overlap or are too small, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
+| `BadConfig` | regions overlap or are too small, `node_id` is `MIXED_NODE`, or the device is below `MIN_DEVICE_BLOCKS` | fix the `Config`, or a bigger device |
 | `LayoutChanged` | from `open()`: the store was written under another `block`, `key_max`, `levels`, `tables_per_level`, manifest copy count, device size or region placement. Nothing is damaged and nothing was written | open it with the old settings. Do not erase it. To change the layout, see [Format changes](#format-changes) |
 | `CorruptBlock { id }` | a stored block failed its check on read | the data on the device is damaged. The call that read the block fails; reads that do not touch it go on. To start over, erase the regions: `open()` on a blank device gives an empty store |
 | `CorruptWal { offset }`, `CorruptManifest` | from `open()`: the WAL is damaged beyond a torn tail (a log larger than the memtable is not damage, `open()` recovers it), no manifest copy is intact, or the image is of another format version (`CorruptManifest`). The handle stays closed | the data is damaged or from another version: erase the regions and `open()` for an empty store. For a version change, see [Format changes](#format-changes) |

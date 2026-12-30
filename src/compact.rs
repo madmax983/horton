@@ -53,9 +53,9 @@ use crate::compress::{CompressScratch, Compressor};
 use crate::db::MAX_SNAPSHOTS;
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{KeyBound, Manifest, TableRef};
+use crate::manifest::{KeyBound, MIXED_NODE, Manifest, TableRef};
 use crate::slots::MAX_SLOTS;
-use crate::sstable::{self, PushOutcome, SstEntry, TableWriter};
+use crate::sstable::{self, Origin, PushOutcome, SstEntry, TableWriter};
 
 /// Maximum tables merged in one compaction job (spec `KMAX = 8`): the
 /// default, and the most, merge cursors a [`Compaction`] holds.
@@ -209,10 +209,16 @@ pub struct Compaction<
     /// [`crate::version`]), so only their minimum matters. A foreign
     /// memtable is newer than any table and is left out.
     pub(crate) outside_foreign_min: (u64, u32),
-    /// The job's origin node. Selection keeps every job pure-node — its
-    /// inputs and targets share one node — so every tombstone piece the
-    /// merge drops is from this node.
+    /// The origin node of the job's outputs. Its inputs and targets share
+    /// it, so every tombstone piece the merge drops is from this node;
+    /// but for a job that writes mixed tables, where it is [`MIXED_NODE`]
+    /// and each entry has an origin of its own (ADR-0092).
     pub(crate) job_node: u32,
+    /// The store's own node: the memtable's versions are its.
+    pub(crate) own_node: u32,
+    /// The node whose versions of [`key`](Self::key) a job that writes
+    /// mixed tables keeps.
+    key_node: u32,
     /// Maximum `seal_wall` over the job's inputs and targets: the wall
     /// of its outputs. Read when the job starts and again before each
     /// output commits, because `stamp_table` may fill in an input's wall
@@ -440,6 +446,9 @@ pub(crate) struct Cursor<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX
     /// TTL expiry of the head entry (`0` = no expiry). Carried so the
     /// merge's TTL purge can convert expired values to tombstones.
     expire_at: u64,
+    /// Where the head entry came from: the table's origin, or the entry's
+    /// own in a mixed table.
+    origin: Origin,
 }
 
 impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize>
@@ -467,6 +476,7 @@ impl<const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usize>
         seq: 0,
         tombstone: false,
         expire_at: 0,
+        origin: Origin { node: 0, wall: 0 },
     };
 }
 
@@ -533,6 +543,8 @@ impl<
             outside_same_min: u64::MAX,
             outside_foreign_min: (u64::MAX, u32::MAX),
             job_node: 0,
+            own_node: 0,
+            key_node: 0,
             job_max_wall: 0,
             job_drop_wall: 0,
             tight: false,
@@ -693,7 +705,9 @@ impl<
     /// # Errors
     ///
     /// As a merge step of `compact_step`: [`Error::CorruptBlock`] on a
-    /// torn input block, [`Error::TableTooLarge`], [`Error::Device`]. The
+    /// torn input block, [`Error::TableTooLarge`], [`Error::RegionFull`]
+    /// (a job that mixes nodes waits for a snapshot to be released,
+    /// ADR-0092), [`Error::Device`]. The
     /// job is then lost: the next `compact_step` with this scratch
     /// abandons it (what it committed stays) and returns
     /// [`Progress::Done`], and the one after selects afresh.
@@ -835,7 +849,13 @@ impl<
     /// `12 + 2 * KEY_MAX` bytes; at most `depth` reach past its end, and
     /// clipping each there can lengthen its end to at most `KEY_MAX`
     /// bytes. Packed greedily, as the rdel writer packs.
+    ///
+    /// None in a job that writes mixed tables: they hold no range
+    /// tombstone.
     pub(crate) const fn share_blocks(&self, n: u64, bytes: u64) -> u64 {
+        if self.writes_mixed() {
+            return 0;
+        }
         let piece = 12 + 2 * KEY_MAX as u64;
         let total = self
             .rdel_depth
@@ -1212,8 +1232,18 @@ impl<
     /// entry, so `v` versions seal at most `1 + v * entry / min_fill`
     /// blocks — then the output's closing seal.
     pub(crate) const fn key_run_blocks(n_snapshots: usize) -> u64 {
+        Self::run_blocks(n_snapshots, 0)
+    }
+
+    /// [`key_run_blocks`](Self::key_run_blocks) in a mixed table, whose
+    /// entries end in their origins.
+    pub(crate) const fn mixed_run_blocks(n_snapshots: usize) -> u64 {
+        Self::run_blocks(n_snapshots, sstable::ORIGIN_LEN)
+    }
+
+    const fn run_blocks(n_snapshots: usize, origin: usize) -> u64 {
         let versions = 1 + n_snapshots;
-        let entry = sstable::ENTRY_HEADER + KEY_MAX + VAL_MAX + 8;
+        let entry = sstable::ENTRY_HEADER + KEY_MAX + VAL_MAX + 8 + origin;
         let room = sstable::data_room::<BLOCK>();
         let seals = if room > entry {
             1 + versions * entry / (room - entry + 1)
@@ -1252,6 +1282,161 @@ impl<
         let bkey = &cursors[best].key[..cursors[best].key_len];
         for (ci, c) in cursors.iter().enumerate() {
             if c.live && ci != best && &c.key[..c.key_len] == bkey && c.seq > cursors[head].seq {
+                head = ci;
+            }
+        }
+        head
+    }
+
+    /// Whether the job writes mixed tables (ADR-0092).
+    pub(crate) const fn writes_mixed(&self) -> bool {
+        self.job_node == MIXED_NODE
+    }
+
+    /// Whether the job mixes the bottom tables of several nodes: sources
+    /// of any node, targets and outputs mixed, all in the bottom level
+    /// (ADR-0092). It runs alone.
+    pub(crate) fn mixes(&self) -> bool {
+        self.writes_mixed() && self.inputs[..self.n_src].iter().any(|i| !i.tref.is_mixed())
+    }
+
+    /// Which node's versions of the key at cursor `best` a mixed table
+    /// keeps, as the cursor on that node's newest one; `None` when that is
+    /// the range tombstone `cover` (its origin and sequence), which hides
+    /// the whole key. The rule is the read's (ADR-0094,
+    /// [`model_node_winner`]): of each node the newest version counts, and
+    /// of those the greatest `(wall, node)` wins. Every cursor sits at the
+    /// start of its run, which is one node's, newest first.
+    ///
+    /// [`model_node_winner`]: crate::model::model_node_winner
+    fn node_winner(
+        cursors: &[Cursor<BLOCK, KEY_MAX, VAL_MAX>],
+        best: usize,
+        cover: Option<(Origin, u64)>,
+    ) -> Option<usize> {
+        let bkey = &cursors[best].key[..cursors[best].key_len];
+        let tied = || {
+            cursors
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.live && &c.key[..c.key_len] == bkey)
+        };
+        let rank = |c: &Cursor<BLOCK, KEY_MAX, VAL_MAX>| (c.origin.wall, c.origin.node);
+        let mut win: Option<usize> = None;
+        for (ci, c) in tied() {
+            // Sequence 0 is reserved and never wins.
+            let newest = c.seq != 0
+                && tied().all(|(_, u)| u.origin.node != c.origin.node || u.seq <= c.seq)
+                && cover.is_none_or(|(o, seq)| o.node != c.origin.node || seq < c.seq);
+            if newest && win.is_none_or(|w| rank(c) > rank(&cursors[w])) {
+                win = Some(ci);
+            }
+        }
+        let hides = |(o, seq): (Origin, u64)| {
+            tied().all(|(_, c)| c.origin.node != o.node || c.seq < seq)
+                && win.is_none_or(|w| (o.wall, o.node) > rank(&cursors[w]))
+        };
+        if cover.is_some_and(hides) {
+            return None;
+        }
+        Some(win.unwrap_or(best))
+    }
+
+    /// Whether some reader may see another winner than the live view does
+    /// for the key at cursor `best`: several nodes wrote it, `cover`
+    /// counted, and a live snapshot cannot see all of their versions.
+    fn winner_varies(&self, best: usize, cover: Option<(Origin, u64)>) -> bool {
+        let b = &self.cursors[best];
+        let tied = || {
+            self.cursors[..self.n_cursors()]
+                .iter()
+                .filter(|c| c.live && c.key[..c.key_len] == b.key[..b.key_len])
+        };
+        let several = tied().any(|c| c.origin.node != b.origin.node)
+            || cover.is_some_and(|(o, _)| o.node != b.origin.node);
+        self.n_snapshots > 0 && several && tied().any(|c| c.seq > self.oldest_snapshot)
+    }
+
+    /// Whether dropping all but the winner `win` for the key at cursor
+    /// `best` could drop a version of the store's own node that an older
+    /// one in the memtable is waiting behind. The memtable's outranks
+    /// every other node's version, so it would come out.
+    fn uncovers_memtable(&self, best: usize, win: Option<usize>) -> bool {
+        let b = &self.cursors[best];
+        win.is_none_or(|w| self.cursors[w].origin.node != self.own_node)
+            && self.cursors[..self.n_cursors()].iter().any(|c| {
+                c.live
+                    && c.key[..c.key_len] == b.key[..b.key_len]
+                    && c.origin.node == self.own_node
+                    && c.seq > self.outside_same_min
+            })
+    }
+
+    /// The origin and sequence of the newest range tombstone that hides
+    /// older versions of the key at cursor `best` in a job that writes
+    /// mixed tables. One source at most has range tombstones, all older
+    /// than every live snapshot ([`Db::mix_select`]).
+    ///
+    /// The job's outputs hold no range tombstone, so unlike
+    /// [`cover_key`](Self::cover_key) this must not miss one: where the
+    /// stream may have lost track, it reads the source's section.
+    ///
+    /// [`Db::mix_select`]: crate::db::Db
+    async fn mixed_cover<D: BlockDevice>(
+        &mut self,
+        device: &D,
+        best: usize,
+    ) -> Result<Option<(Origin, u64)>, Error<D::Error>> {
+        let live = |i: &usize| self.src_retired & (1u8 << *i) == 0;
+        let Some(t) = (0..self.n_src)
+            .filter(live)
+            .map(|i| &self.inputs[i].tref)
+            .find(|t| t.rdel_blocks > 0)
+        else {
+            return Ok(None);
+        };
+        let c = &self.cursors[best];
+        let key = &c.key[..c.key_len];
+        let lost = self.n_inexact == usize::MAX
+            || self.inexact[..self.n_inexact.min(INEXACT_RANGES)]
+                .iter()
+                .any(|(a, b)| a.as_slice() <= key && key < b.as_slice());
+        let seq = if lost {
+            let first = t.rdel_first().ok_or(Error::CorruptManifest)?;
+            sstable::covering_rdel_seq_in(
+                device,
+                None,
+                t.id,
+                &mut self.raw,
+                first,
+                t.rdel_blocks,
+                key,
+                u64::MAX,
+            )
+            .await?
+            .unwrap_or(0)
+        } else {
+            self.cover_key()
+        };
+        let origin = Origin {
+            node: t.node_id,
+            wall: t.seal_wall,
+        };
+        Ok((seq > 0).then_some((origin, seq)))
+    }
+
+    /// [`head_cursor`](Self::head_cursor) for a key whose versions of node
+    /// `node` are kept: those first, then any other's, to be passed over.
+    fn head_cursor_of(
+        cursors: &[Cursor<BLOCK, KEY_MAX, VAL_MAX>],
+        best: usize,
+        node: u32,
+    ) -> usize {
+        let mut head = best;
+        let bkey = &cursors[best].key[..cursors[best].key_len];
+        let rank = |c: &Cursor<BLOCK, KEY_MAX, VAL_MAX>| (c.origin.node == node, c.seq);
+        for (ci, c) in cursors.iter().enumerate() {
+            if c.live && &c.key[..c.key_len] == bkey && rank(c) > rank(&cursors[head]) {
                 head = ci;
             }
         }
@@ -1309,7 +1494,9 @@ impl<
     ///
     /// [`Error::CorruptBlock`] on a torn input block (compaction must never
     /// silently drop entries), [`Error::TableTooLarge`] when an entry cannot fit
-    /// in an empty output block, or [`Error::Device`] on I/O failure.
+    /// in an empty output block, [`Error::RegionFull`] when a job that mixes
+    /// nodes meets a key two of them wrote while a snapshot is live, or
+    /// [`Error::Device`] on I/O failure.
     #[allow(clippy::too_many_lines)] // one key, start to end: its state resumes here
     pub(crate) async fn merge_step<D: BlockDevice, const LEVELS: usize, const TABLES: usize>(
         &mut self,
@@ -1329,7 +1516,11 @@ impl<
                 }
                 return Ok(MergeOutcome::Exhausted);
             }
-            let head = Self::head_cursor(&self.cursors[..n], best);
+            let mut head = if self.writes_mixed() {
+                Self::head_cursor_of(&self.cursors[..n], best, self.key_node)
+            } else {
+                Self::head_cursor(&self.cursors[..n], best)
+            };
             // New key: (re)start the per-key threshold state. After a
             // mid-key seal the bytes match and the served flags resume the
             // key exactly where it stopped.
@@ -1341,11 +1532,35 @@ impl<
                 if self.splits_before(&*device, tgt_level, best).await? {
                     return Ok(MergeOutcome::Split);
                 }
+                let mut key_cover = self.cover_key();
+                let mut hidden = false;
+                if self.writes_mixed() {
+                    let cover = self.mixed_cover(&*device, best).await?;
+                    // One node's versions of a key go in a mixed table. A
+                    // reader that cannot see them all may need another's:
+                    // the job waits until no such snapshot is live
+                    // (ADR-0092).
+                    if self.winner_varies(best, cover) {
+                        return Err(Error::RegionFull);
+                    }
+                    let win = Self::node_winner(&self.cursors[..n], best, cover);
+                    if self.uncovers_memtable(best, win) {
+                        return Err(Error::RegionFull);
+                    }
+                    hidden = win.is_none();
+                    head = win.unwrap_or(best);
+                    self.key_node = self.cursors[head].origin.node;
+                    // Another node's tombstone hides all or nothing.
+                    key_cover = cover
+                        .filter(|(o, _)| o.node == self.key_node)
+                        .map_or(0, |(_, seq)| seq);
+                }
                 // Decided before the key's state changes: a step dropped
                 // at a device wait in here starts the key afresh.
-                let drops = self.may_drop_key(head)
-                    && (self.foreign_clear()
-                        || !self.foreign_holds(&*device, manifest, best).await?);
+                let drops = hidden
+                    || (self.may_drop_key(head)
+                        && (self.foreign_clear()
+                            || !self.foreign_holds(&*device, manifest, best).await?));
                 // The key goes in this output, whole: so do the
                 // tombstones that start at it.
                 self.share_n += self.grp_n;
@@ -1361,7 +1576,7 @@ impl<
                 if drops {
                     self.key_state = KeyState::Dropping;
                 }
-                self.key_cover = self.cover_key();
+                self.key_cover = key_cover;
             }
             let (seq, tombstone, val_len, expire_at) = {
                 let c = &self.cursors[head];
@@ -1384,7 +1599,10 @@ impl<
             // threshold 0 is the live view, the rest are the snapshots.
             // A version below a tombstone every reader sees is hidden from
             // all of them: dropped, serving no threshold.
-            let hidden = seq < self.key_cover;
+            // So is another node's version than the one a mixed table keeps.
+            let origin = self.cursors[head].origin;
+            let hidden =
+                seq < self.key_cover || (self.writes_mixed() && origin.node != self.key_node);
             let mut emit = false;
             if self.key_state != KeyState::Dropping && !hidden {
                 let mut ti = 0;
@@ -1420,7 +1638,10 @@ impl<
                         }),
                         OutputBlocks::Raw => None,
                     };
-                    self.writer.push(device, e, cs.as_mut()).await?
+                    let origin = (self.job_node == MIXED_NODE).then_some(origin);
+                    self.writer
+                        .push_from(device, e, origin, cs.as_mut())
+                        .await?
                 };
                 // The emitted version is the newest at or below every
                 // threshold it satisfies (versions surface newest-first),
@@ -1477,7 +1698,10 @@ impl<
         self.bottommost
             && effective_tombstone
             && c.seq < self.oldest_snapshot
-            && c.seq < self.outside_same_min
+            // In a mixed job this is the memtable's, which is the store's
+            // own node's; it looks for the key in every table outside.
+            && (c.seq < self.outside_same_min
+                || (self.writes_mixed() && c.origin.node != self.own_node))
     }
 
     /// Whether every foreign table over the job's range is newer than the
@@ -2415,6 +2639,9 @@ fn parse_head_at<E, const BLOCK: usize, const KEY_MAX: usize, const VAL_MAX: usi
     cur.seq = entry.seq;
     cur.tombstone = entry.tombstone;
     cur.expire_at = entry.expire_at;
+    if let Some(origin) = entry.origin {
+        cur.origin = origin;
+    }
     cur.next = entry.next;
     cur.live = true;
     Ok(true)
@@ -2446,6 +2673,10 @@ pub(crate) async fn init_cursor<
 ) -> Result<(), Error<D::Error>> {
     *cur = Cursor::EMPTY;
     cur.first_block = tref.data_first();
+    cur.origin = Origin {
+        node: tref.node_id,
+        wall: tref.seal_wall,
+    };
     let data_blocks = tref.data_blocks().ok_or(Error::CorruptBlock {
         id: tref.first_block,
     })?;
@@ -2726,6 +2957,84 @@ mod tests {
 
     fn input(t: &TableRef<256>) -> Input<256> {
         Input { level: 0, tref: *t }
+    }
+
+    /// ADR-0092: the node a mixed table keeps of a key is the one every
+    /// read picks ([`model_node_winner`], ADR-0094), a covering range
+    /// tombstone being a version like any other.
+    ///
+    /// [`model_node_winner`]: crate::model::model_node_winner
+    #[test]
+    fn a_mixed_table_keeps_the_node_the_reads_pick() {
+        use super::{Cursor, Origin};
+        use crate::model::{NodeVersion, model_node_winner};
+
+        type C = super::Compaction<64, 8, 8, 8, 4>;
+        let mut rng = 0x92u64;
+        let mut draw = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (mut hidden, mut beaten) = (0, 0);
+        for _ in 0..20_000 {
+            let mut cursors = [Cursor::<64, 8, 8>::EMPTY; 4];
+            let mut versions = Vec::new();
+            // Distinct sequences: a counter never hands one out twice.
+            let mut seq = 0;
+            for c in &mut cursors {
+                seq += 1 + draw(3);
+                c.live = draw(5) > 0;
+                c.key_len = 1;
+                // Some cursors are at a later key: not in the contest.
+                c.key[0] = b'a' + u8::from(draw(5) == 0);
+                c.seq = seq;
+                c.origin = Origin {
+                    node: 1 + u32::try_from(draw(3)).unwrap(),
+                    wall: 1 + draw(4),
+                };
+                if c.live && c.key[0] == b'a' {
+                    versions.push(NodeVersion {
+                        node: c.origin.node,
+                        wall: c.origin.wall,
+                        seq,
+                    });
+                }
+            }
+            let Some(best) = cursors.iter().position(|c| c.live && c.key[0] == b'a') else {
+                continue;
+            };
+            let cover = (draw(2) == 0).then(|| {
+                let o = Origin {
+                    node: 1 + u32::try_from(draw(3)).unwrap(),
+                    wall: 1 + draw(4),
+                };
+                (o, 1 + draw(12))
+            });
+            // A sequence is one write's: the tombstone's is its own.
+            if cover.is_some_and(|(_, s)| versions.iter().any(|v| v.seq == s)) {
+                continue;
+            }
+            versions.extend(cover.map(|(o, seq)| NodeVersion {
+                node: o.node,
+                wall: o.wall,
+                seq,
+            }));
+            // Two nodes' versions never tie: `(wall, node)` differ.
+            let want = versions[model_node_winner(&versions).unwrap()];
+            match C::node_winner(&cursors, best, cover) {
+                None => {
+                    hidden += 1;
+                    assert_eq!(Some(want.seq), cover.map(|(_, s)| s), "{versions:?}");
+                }
+                Some(w) => {
+                    beaten += usize::from(cover.is_some());
+                    assert_eq!(want.seq, cursors[w].seq, "{versions:?}");
+                }
+            }
+        }
+        assert!(hidden > 1000 && beaten > 1000, "{hidden} {beaten}");
     }
 
     #[test]

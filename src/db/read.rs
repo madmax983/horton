@@ -60,6 +60,41 @@ pub(super) struct PointHit {
     pub(super) expire_at: u64,
 }
 
+/// The version of an entry at `seq` in table `tref`: the table's origin,
+/// or in a mixed table the entry's own (ADR-0092).
+fn version_in<const KEY_MAX: usize>(
+    tref: &TableRef<KEY_MAX>,
+    origin: Option<sstable::Origin>,
+    seq: u64,
+) -> Version {
+    origin.map_or_else(
+        || Version::table(tref.node_id, tref.seal_wall, seq),
+        |o| Version::table(o.node, o.wall, seq),
+    )
+}
+
+/// A table's newest visible point version of a key.
+#[derive(Clone, Copy)]
+struct PointIn {
+    ver: Version,
+    is_value: bool,
+}
+
+/// What a mixed table holds for a key: a version, and the table to read
+/// its value from (`None`: a tombstone).
+#[derive(Clone, Copy)]
+struct InMixed<'m, const KEY_MAX: usize> {
+    ver: Version,
+    holder: Option<&'m TableRef<KEY_MAX>>,
+}
+
+/// The hits of a key's mixed tables: level 0's by table, the others by
+/// level.
+type MixedHits<'m, const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize> = (
+    [Option<InMixed<'m, KEY_MAX>>; TABLES],
+    [Option<InMixed<'m, KEY_MAX>>; LEVELS],
+);
+
 /// Accumulator for [`Db::get_at`]'s multi-table read: the winning staged
 /// value bytes plus the version that won them. Bundled into one struct so
 /// `consider_table` stays under the argument-count lint. While a value is
@@ -403,26 +438,68 @@ impl<
         decomp: &mut [u8; BLOCK],
         exclude: Option<u32>,
     ) -> Result<(), Error<R::Error>> {
-        // The winner so far: its version, and the table that holds its
-        // value. The memtable's versions are its node's newest.
+        // What the memtable holds. It wins at once, unless a table may
+        // hold a later version of its own node's (an ingested one). Then
+        // that version stands for the node, with the table's wall, and
+        // the other nodes' count again.
         let mem = if version_gt(acc.cover_ver, acc.best_ver) {
             acc.cover_ver
         } else {
             acc.best_ver
         };
-        let mut winner = mem;
+        let superseded = |t: &TableRef<KEY_MAX>| {
+            (t.node_id == mem.node || t.is_mixed())
+                && t.max_seq > mem.seq
+                && Some(t.id) != exclude
+                && t.covers(key)
+        };
+        if mem.seq > 0 && !self.manifest.tables().iter().any(superseded) {
+            return Ok(());
+        }
+        // The winner so far: its version, and the table that holds its
+        // value.
+        let mut winner = Version::ZERO;
         let mut value_in: Option<&TableRef<KEY_MAX>> = None;
         let mut from_table = false;
+        let mixed = self
+            .in_mixed(key, max_seq, scratch, decomp, exclude)
+            .await?;
+        let in_mixed = || mixed.0.iter().chain(&mixed.1).flatten();
         let mut node = None;
-        while let Some((n, wall)) = self.manifest.next_node_over(key, node, exclude) {
+        loop {
+            // The next node with a version here, by id: of tables of its
+            // own, or of mixed ones.
+            let mut next = self.manifest.next_node_over(key, node, exclude);
+            for m in in_mixed().filter(|m| node.is_none_or(|a| m.ver.node > a)) {
+                next = match next {
+                    Some((n, wall)) if n == m.ver.node => Some((n, wall.max(m.ver.wall))),
+                    Some((n, _)) if n < m.ver.node => next,
+                    _ => Some((m.ver.node, m.ver.wall)),
+                };
+            }
+            // The memtable counts as a table of its node, newer than any.
+            if mem.seq > 0
+                && node.is_none_or(|a| a < mem.node)
+                && next.is_none_or(|(n, _)| mem.node <= n)
+            {
+                next = Some((mem.node, u64::MAX));
+            }
+            let Some((n, wall)) = next else {
+                break;
+            };
             node = Some(n);
             // Not one version of this node can win.
             if !version_gt(Version::table(n, wall, u64::MAX), winner) {
                 continue;
             }
-            // The memtable holds its own node's newest versions, as a rule.
             let mut newest = if n == mem.node { mem } else { Version::ZERO };
             let mut holder = None;
+            for m in in_mixed().filter(|m| m.ver.node == n) {
+                if m.ver.seq > newest.seq {
+                    newest = m.ver;
+                    holder = m.holder;
+                }
+            }
             for tref in self.manifest.tables() {
                 if tref.node_id != n
                     || Some(tref.id) == exclude
@@ -434,11 +511,11 @@ impl<
                 let (point, cover) = self
                     .versions_in(tref, key, max_seq, scratch, decomp)
                     .await?;
-                if let Some((seq, is_value)) = point
-                    && seq > newest.seq
+                if let Some(point) = point
+                    && point.ver.seq > newest.seq
                 {
-                    newest = Version::table(n, tref.seal_wall, seq);
-                    holder = is_value.then_some(tref);
+                    newest = point.ver;
+                    holder = point.is_value.then_some(tref);
                 }
                 if let Some(seq) = cover
                     && seq > newest.seq
@@ -450,7 +527,7 @@ impl<
             if version_gt(newest, winner) {
                 winner = newest;
                 value_in = holder;
-                from_table = true;
+                from_table = newest != mem;
             }
         }
         if !from_table {
@@ -471,10 +548,47 @@ impl<
         Ok(())
     }
 
-    /// What `tref` holds for `key` at/below `max_seq`: the sequence of its
-    /// newest point version and whether that is a value, and the sequence
-    /// of its newest covering range tombstone.
-    #[allow(clippy::type_complexity)] // two optional facts, read once by `merge_nodes`.
+    /// What each mixed table holds for the key: which node's version it
+    /// is, only the entry says (ADR-0092). One table at most covers the
+    /// key in each level below level 0.
+    async fn in_mixed(
+        &self,
+        key: &[u8],
+        max_seq: u64,
+        scratch: &mut [u8; BLOCK],
+        decomp: &mut [u8; BLOCK],
+        exclude: Option<u32>,
+    ) -> Result<MixedHits<'_, LEVELS, TABLES, KEY_MAX>, Error<R::Error>> {
+        let mut mixed = ([None; TABLES], [None; LEVELS]);
+        for li in 0..LEVELS {
+            for (i, tref) in self.manifest.level(li).unwrap_or(&[]).iter().enumerate() {
+                if !tref.is_mixed() || Some(tref.id) == exclude || !tref.covers(key) {
+                    continue;
+                }
+                let (Some(point), _) = self
+                    .versions_in(tref, key, max_seq, scratch, decomp)
+                    .await?
+                else {
+                    continue;
+                };
+                let at = if li == 0 {
+                    mixed.0.get_mut(i)
+                } else {
+                    mixed.1.get_mut(li)
+                };
+                if let Some(at) = at {
+                    *at = Some(InMixed {
+                        ver: point.ver,
+                        holder: point.is_value.then_some(tref),
+                    });
+                }
+            }
+        }
+        Ok(mixed)
+    }
+
+    /// What `tref` holds for `key` at/below `max_seq`: its newest point
+    /// version, and the sequence of its newest covering range tombstone.
     async fn versions_in(
         &self,
         tref: &TableRef<KEY_MAX>,
@@ -482,23 +596,27 @@ impl<
         max_seq: u64,
         scratch: &mut [u8; BLOCK],
         decomp: &mut [u8; BLOCK],
-    ) -> Result<(Option<(u64, bool)>, Option<u64>), Error<R::Error>> {
+    ) -> Result<(Option<PointIn>, Option<u64>), Error<R::Error>> {
         let reader = self.reader(tref)?;
         let mut spare = [0u8; VAL_MAX];
-        let point = match reader
-            .lookup_at(scratch, decomp, key, &mut spare, max_seq)
-            .await?
-        {
+        let (found, origin) = reader
+            .lookup_origin_at(scratch, decomp, key, &mut spare, max_seq)
+            .await?;
+        let found = match found {
             sstable::Lookup::Value { seq, .. } => Some((seq, true)),
             sstable::Lookup::Tombstone { seq } => Some((seq, false)),
             sstable::Lookup::Missing => None,
         };
+        let point = found.map(|(seq, is_value)| PointIn {
+            ver: version_in(tref, origin, seq),
+            is_value,
+        });
         let cover = if reader.rdel_blocks() > 0 {
             reader.covering_rdel_seq(scratch, key, max_seq).await?
         } else {
             None
         };
-        Ok((point.filter(|&(seq, _)| seq <= max_seq), cover))
+        Ok((point.filter(|p| p.ver.seq <= max_seq), cover))
     }
 
     /// The reader of table `tref`, from the manifest record with no I/O:
@@ -554,16 +672,20 @@ impl<
     ) -> Result<(), Error<R::Error>> {
         // Both prunes are exact: the table's keys all lie within its bounds,
         // and no entry here can carry a version above the table's
-        // `(node, wall, max_seq)` bound.
+        // `(node, wall, max_seq)` bound. In a mixed table that bound holds
+        // against other nodes; one of its entries may also be a later one
+        // of the best version's own node (ADR-0092).
         let bound = Version::table(tref.node_id, tref.seal_wall, tref.max_seq);
-        if !tref.covers(key) || !version_gt(bound, acc.best_ver) {
+        let may_win =
+            version_gt(bound, acc.best_ver) || (tref.is_mixed() && tref.max_seq > acc.best_ver.seq);
+        if !tref.covers(key) || !may_win {
             return Ok(());
         }
         let reader = self.reader(tref)?;
         // A hit wins if it is visible at `max_seq` and newer than the
         // best so far.
-        let wins = |seq: u64, best: Version| {
-            seq <= max_seq && version_gt(Version::table(tref.node_id, tref.seal_wall, seq), best)
+        let wins = |seq: u64, origin, best: Version| {
+            seq <= max_seq && version_gt(version_in(tref, origin, seq), best)
         };
         // Only a winning hit may replace a staged winner, so while one is
         // staged the value goes to a spare buffer and is promoted if it
@@ -572,21 +694,21 @@ impl<
         // `acc.stage` holds nothing to protect and the value goes straight
         // there. That spares a `VAL_MAX` buffer zeroed per table, and the
         // second copy.
-        let found = if matches!(acc.best, Best::Value(_)) {
+        let (found, origin) = if matches!(acc.best, Best::Value(_)) {
             let mut spare = [0u8; VAL_MAX];
-            let found = reader
-                .lookup_at(scratch, decomp, key, &mut spare, max_seq)
+            let (found, origin) = reader
+                .lookup_origin_at(scratch, decomp, key, &mut spare, max_seq)
                 .await
                 .map_err(over_val_max::<_, VAL_MAX>)?;
             if let sstable::Lookup::Value { len, seq, .. } = found
-                && wins(seq, acc.best_ver)
+                && wins(seq, origin, acc.best_ver)
             {
                 acc.stage[..len].copy_from_slice(&spare[..len]);
             }
-            found
+            (found, origin)
         } else {
             reader
-                .lookup_at(scratch, decomp, key, &mut acc.stage, max_seq)
+                .lookup_origin_at(scratch, decomp, key, &mut acc.stage, max_seq)
                 .await
                 .map_err(over_val_max::<_, VAL_MAX>)?
         };
@@ -595,13 +717,13 @@ impl<
                 len,
                 seq,
                 expire_at,
-            } if wins(seq, acc.best_ver) => {
-                acc.best_ver = Version::table(tref.node_id, tref.seal_wall, seq);
+            } if wins(seq, origin, acc.best_ver) => {
+                acc.best_ver = version_in(tref, origin, seq);
                 acc.best = Best::Value(len);
                 acc.best_expire_at = expire_at;
             }
-            sstable::Lookup::Tombstone { seq } if wins(seq, acc.best_ver) => {
-                acc.best_ver = Version::table(tref.node_id, tref.seal_wall, seq);
+            sstable::Lookup::Tombstone { seq } if wins(seq, origin, acc.best_ver) => {
+                acc.best_ver = version_in(tref, origin, seq);
                 acc.best = Best::Tombstone;
             }
             _ => {}
