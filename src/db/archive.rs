@@ -467,7 +467,7 @@ impl<
     /// [`Error::StampConflict`] when the table is already stamped with a
     /// *different* origin — table ids are never reused, so this is a
     /// caller bug — when it is a mixed table or `node_id` is
-    /// [`MIXED_NODE`](crate::MIXED_NODE), or when claiming a legacy table below level 0 would
+    /// [`MIXED_NODE`], or when claiming a legacy table below level 0 would
     /// make it overlap `node_id`'s tables in its level, or sit out of key
     /// order among them (ADR-0067); stamp tables while they are at level
     /// 0. [`Error::Device`] on I/O failure.

@@ -92,7 +92,7 @@ pub struct Config {
     /// cross-node conflicts resolve deterministically on
     /// (`seal_wall`, `node_id`). Not part of the on-device layout: it is
     /// the *handle's* identity, so reopening under a different id is a
-    /// caller bug, not a format concern. [`MIXED_NODE`](crate::MIXED_NODE)
+    /// caller bug, not a format concern. [`MIXED_NODE`]
     /// is not a node's id: [`Db::open`] returns [`Error::BadConfig`].
     pub node_id: u32,
     /// The shallowest level a table is written into with its data blocks

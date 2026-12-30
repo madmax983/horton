@@ -31,6 +31,19 @@ fn key(i: usize) -> Vec<u8> {
     format!("k{i:03}").into_bytes()
 }
 
+fn as_id(n: usize) -> u32 {
+    u32::try_from(n).unwrap()
+}
+
+/// A debug build compacts slowly: it runs a part of each workload.
+const fn rounds(release: u32) -> u32 {
+    if cfg!(debug_assertions) {
+        release / 4
+    } else {
+        release
+    }
+}
+
 /// Keys in the pool.
 const POOL: usize = 40;
 
@@ -219,17 +232,17 @@ macro_rules! shape {
             /// far more history than the region could hold.
             #[test]
             fn nodes_that_come_and_go_read_as_the_newest_write() {
-                for seed in 0..6u64 {
-                    let mut rng = Lcg::new(0x127 + seed);
+                for seed in 0..6 {
+                    let mut rng = Lcg::new(0x127 + seed as u64);
                     let (mut db, mut c) = (open(1, 0), Box::new(C::new()));
-                    let seats = [1, 3, SLOTS as usize + 1][seed as usize % 3];
+                    let seats = [1, 3, SLOTS as usize + 1][seed % 3];
                     let mut node_of: Vec<u32> = (1..).take(seats).collect();
-                    let mut next_node = 1 + node_of.len() as u32;
+                    let mut next_node = node_of[seats - 1] + 1;
                     let mut model = Model::new();
                     let mut mixes = 0;
                     let ranges = seed >= 3;
                     let mut wall = 1000;
-                    for round in 0..600u32 {
+                    for round in 0..rounds(600) {
                         let seat = rng.next_bounded(seats);
                         if rng.next_bounded(4) == 0 {
                             node_of[seat] = next_node;
@@ -282,14 +295,14 @@ macro_rules! shape {
             /// greatest node id wins, however their tables were merged.
             #[test]
             fn nodes_that_share_keys_have_one_winner() {
-                for seed in 0..6u64 {
-                    let mut rng = Lcg::new(0x1270 + seed);
+                for seed in 0..6 {
+                    let mut rng = Lcg::new(0x1270 + seed as u64);
                     let (mut db, mut c) = (open(1, 0), Box::new(C::new()));
-                    let nodes = [2, SLOTS as usize, 3 * SLOTS as usize][seed as usize % 3];
+                    let nodes = [2, SLOTS as usize, 3 * SLOTS as usize][seed % 3];
                     let mut newest: BTreeMap<Vec<u8>, (u32, Vec<u8>)> = BTreeMap::new();
                     let mut wall = 1000;
-                    for round in 0..400u32 {
-                        let node = 1 + rng.next_bounded(nodes) as u32;
+                    for round in 0..rounds(400) {
+                        let node = 1 + as_id(rng.next_bounded(nodes));
                         for _ in 0..=rng.next_bounded(8) {
                             let k = key(rng.next_bounded(POOL));
                             let v = format!("r{round}");
@@ -430,7 +443,7 @@ mod rules {
         fill(&mut db, &mut c);
         for more in 40..60 {
             block_on(db.put(&key(more), b"v")).unwrap();
-            seal(&mut db, &mut c, more as u32, 2000 + more as u64);
+            seal(&mut db, &mut c, as_id(more), 2000 + more as u64);
         }
         let rdels: u32 = db.manifest().tables().iter().map(|t| t.rdel_blocks).sum();
         assert_eq!(rdels, 0, "the tombstones went");
@@ -463,7 +476,7 @@ mod rules {
             block_on(to.put(&key(n), b"replica")).unwrap();
             // The entry's wall is `1000 + n`, whatever the table's is.
             let wall = if i % 2 == 0 { 999 + n } else { 1001 + n };
-            seal(&mut to, &mut tc, 500 + n as u32, wall as u64);
+            seal(&mut to, &mut tc, 500 + as_id(n), wall as u64);
         }
         let mut attached = block_on(to.ingest_table(&plan.sealed(), db.device(), base));
         if matches!(attached, Err(Error::NeedsCompaction | Error::RegionFull)) {
@@ -509,7 +522,7 @@ mod rules {
             block_on(db.put(&key(node), b"v")).unwrap();
             let done = block_on(db.flush()).and_then(|()| {
                 let id = db.tables(0).unwrap().last().unwrap().id;
-                block_on(db.stamp_table(id, node as u32, 1000 + node as u64)).unwrap();
+                block_on(db.stamp_table(id, as_id(node), 1000 + node as u64)).unwrap();
                 settle(&mut db, &mut c)
             });
             let mut v = [0u8; VAL];
@@ -527,7 +540,7 @@ mod rules {
         settle(&mut db, &mut c).unwrap();
         for node in 40..80 {
             block_on(db.put(&key(node), b"v")).unwrap();
-            seal(&mut db, &mut c, node as u32, 1000 + node as u64);
+            seal(&mut db, &mut c, as_id(node), 1000 + node as u64);
         }
         assert_eq!(get(&db, b"k").unwrap(), b"two");
     }
