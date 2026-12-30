@@ -99,6 +99,9 @@ may hold any node's versions, so it is always looked in for the key
   snapshot sees only one of the versions, or if a range tombstone is
   newer than the snapshot. `compact_step` then returns `RegionFull`
   until the snapshot is released.
+- So can the memtable, in a store that ingested later writes of its own
+  node: a mix may not drop what hides an older version there. Flushing
+  the memtable ends that.
 - A merge that drops the losing nodes' versions can change a later read
   only where a node's walls run backwards, as any merge could
   (ADR-0094).

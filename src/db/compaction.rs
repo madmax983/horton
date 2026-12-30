@@ -305,11 +305,13 @@ impl<
     /// with range tombstones waits until they can go, since a mixed table
     /// holds none: the job applies them to the mixed tables it merges, so
     /// every reader must see them, and nothing else in their range may be
-    /// older. Of the bottom tables in one range, the one with the least
+    /// older, in a table or, of the store's own node, in the memtable. Of
+    /// the bottom tables in one range, the one with the least
     /// `(seal_wall, node_id)` is ready first, and then the next.
     fn mix_ready(&self, t: &TableRef<KEY_MAX>) -> bool {
         t.rdel_blocks == 0
             || (t.max_seq < self.oldest_snapshot_seq()
+                && (t.node_id != self.cfg.node_id || t.max_seq < self.unflushed_from())
                 && (0..LEVELS)
                     .flat_map(|l| {
                         self.manifest
@@ -340,6 +342,17 @@ impl<
             && (self.is_small(t)
                 || Self::of_node(bottom, MIXED_NODE)
                     .any(|m| ranges_overlap(t.first_key, t.last_key, m.first_key, m.last_key)))
+    }
+
+    /// No version still to be flushed has a lower sequence.
+    fn unflushed_from(&self) -> u64 {
+        if self.awaits_room {
+            // The memtable does not hold the log yet: every record in it
+            // is above the flush floor.
+            self.manifest.flushed_seq().saturating_add(1)
+        } else {
+            self.table.min_seq()
+        }
     }
 
     /// Whether the bottom level wants tables of several nodes mixed. The
@@ -998,13 +1011,7 @@ impl<
         // The memtable: same-node folds into `same_min`; a foreign one is
         // newer than any table, so no tombstone hides anything in it.
         if self.cfg.node_id == c.job_node || c.writes_mixed() {
-            same_min = if self.awaits_room {
-                // The memtable does not hold the log yet: every record in
-                // it is above the flush floor.
-                self.manifest.flushed_seq().saturating_add(1)
-            } else {
-                self.table.min_seq()
-            };
+            same_min = self.unflushed_from();
         }
         for t in self.manifest.tables() {
             let in_job = c.inputs[..c.n_src].iter().any(|i| i.tref.id == t.id)

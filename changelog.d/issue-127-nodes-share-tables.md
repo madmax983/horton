@@ -7,6 +7,10 @@
   compaction now merges small bottom tables of several nodes into mixed
   tables. Tables must be stamped to take part, and a live snapshot can
   hold a merge back until it is released.
+- **`get` and a scan could disagree after a store ingested a later write
+  of its own node's** (ADR-0094's rule, missed in one case). `get` let the
+  memtable's older version of the key hold back another node's winning
+  one. Both now return the winner.
 
 ### Changed
 

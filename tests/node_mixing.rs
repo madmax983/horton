@@ -601,6 +601,123 @@ mod rules {
         assert_eq!(v[..n], want[..], "reverse scan");
     }
 
+    /// A fresh primary's one table, after `skip` earlier writes.
+    fn primary(node: u32, wall: u64, skip: usize, does: &Does, at: &[u8]) -> Store {
+        let mut db = open_as(node);
+        for _ in 0..skip {
+            block_on(db.put(at, b"skipped")).unwrap();
+        }
+        match does {
+            Does::Put(v) => block_on(db.put(at, v.as_bytes())),
+            Does::Delete => block_on(db.delete(at)),
+            Does::DeleteTo(end) => block_on(db.delete_range(at, end)),
+        }
+        .unwrap();
+        block_on(db.flush()).unwrap();
+        let id = db.tables(0).unwrap()[0].id;
+        assert!(block_on(db.stamp_table(id, node, wall)).unwrap());
+        db
+    }
+
+    /// Ships `from`'s level 0 table; false when the replica has no room.
+    fn deliver(to: &mut Store, c: &mut C, from: &Store) -> bool {
+        let plan = from.archive_plan(0, from.tables(0).unwrap()[0].id).unwrap();
+        let base = plan.table.first_block;
+        for _ in 0..2 {
+            match block_on(to.ingest_table(&plan.sealed(), from.device(), base)) {
+                Ok(_) => return true,
+                Err(Error::NeedsCompaction | Error::RegionFull) => match settle(to, c) {
+                    Ok(()) | Err(Error::RegionFull) => {}
+                    Err(e) => panic!("compact: {e:?}"),
+                },
+                Err(e) => panic!("ingest: {e:?}"),
+            }
+        }
+        false
+    }
+
+    fn put(v: &str) -> Does {
+        Does::Put(v.into())
+    }
+
+    fn scan_one(db: &Store, k: &[u8]) -> Option<Vec<u8>> {
+        let (mut kb, mut v) = ([0u8; KEY], [0u8; VAL]);
+        let mut scan = Scan::new(db);
+        block_on(scan.seek(k, None, u64::MAX)).unwrap();
+        let hit = block_on(scan.next(&mut kb, &mut v)).unwrap();
+        hit.filter(|&(n, _)| kb[..n] == *k)
+            .map(|(_, n)| v[..n].to_vec())
+    }
+
+    /// The memtable outranks other nodes only while it holds its node's
+    /// newest version. An ingested later one, with a table's wall, may
+    /// lose to them, whatever their ids and sequences.
+    #[test]
+    fn a_superseded_memtable_does_not_outrank_other_nodes() {
+        for other in [1, 3] {
+            for (wall, want) in [(800, "own"), (1000, "other")] {
+                let (mut db, mut c) = (open_as(2), Box::new(C::new()));
+                for _ in 0..3 {
+                    block_on(db.put(b"k", b"early")).unwrap();
+                }
+                assert!(deliver(
+                    &mut db,
+                    &mut c,
+                    &primary(2, 900, 5, &put("own"), b"k")
+                ));
+                assert!(deliver(
+                    &mut db,
+                    &mut c,
+                    &primary(other, wall, 0, &put("other"), b"k")
+                ));
+                let want = Some(want.as_bytes().to_vec());
+                assert_eq!(get(&db, b"k"), want, "get, node {other} at {wall}");
+                assert_eq!(scan_one(&db, b"k"), want, "scan, node {other} at {wall}");
+            }
+        }
+    }
+
+    /// While the memtable holds an older version of the store's own node,
+    /// a mix may not drop what hides it: a range tombstone, or a later
+    /// version of the node that loses to another's.
+    #[test]
+    fn a_mix_does_not_uncover_the_memtable() {
+        for hides_all in [true, false] {
+            let (mut db, mut c) = (open_as(2), Box::new(C::new()));
+            block_on(db.put(b"k000", b"early")).unwrap();
+            let want = if hides_all {
+                let rdel = Does::DeleteTo(b"k001".to_vec());
+                assert!(deliver(
+                    &mut db,
+                    &mut c,
+                    &primary(2, 900, 3, &rdel, b"k000")
+                ));
+                None
+            } else {
+                assert!(deliver(
+                    &mut db,
+                    &mut c,
+                    &primary(2, 900, 3, &put("own"), b"k000")
+                ));
+                assert!(deliver(
+                    &mut db,
+                    &mut c,
+                    &primary(3, 950, 0, &put("other"), b"k000")
+                ));
+                Some(b"other".to_vec())
+            };
+            for node in 10..60 {
+                let from = primary(as_id(node), 1000 + node as u64, 0, &put("v"), &key(node));
+                let more = deliver(&mut db, &mut c, &from);
+                assert_eq!(get(&db, b"k000"), want, "node {node}");
+                assert_eq!(scan_one(&db, b"k000"), want, "node {node}");
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+
     /// A snapshot that sees one node's version and not the other's keeps
     /// the two from mixing, and says so; releasing it lets them.
     #[test]

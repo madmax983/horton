@@ -1357,6 +1357,21 @@ impl<
         self.n_snapshots > 0 && several && tied().any(|c| c.seq > self.oldest_snapshot)
     }
 
+    /// Whether dropping all but the winner `win` for the key at cursor
+    /// `best` could drop a version of the store's own node that an older
+    /// one in the memtable is waiting behind. The memtable's outranks
+    /// every other node's version, so it would come out.
+    fn uncovers_memtable(&self, best: usize, win: Option<usize>) -> bool {
+        let b = &self.cursors[best];
+        win.is_none_or(|w| self.cursors[w].origin.node != self.own_node)
+            && self.cursors[..self.n_cursors()].iter().any(|c| {
+                c.live
+                    && c.key[..c.key_len] == b.key[..b.key_len]
+                    && c.origin.node == self.own_node
+                    && c.seq > self.outside_same_min
+            })
+    }
+
     /// The origin and sequence of the newest range tombstone that hides
     /// older versions of the key at cursor `best` in a job that writes
     /// mixed tables. One source at most has range tombstones, all older
@@ -1529,6 +1544,9 @@ impl<
                         return Err(Error::RegionFull);
                     }
                     let win = Self::node_winner(&self.cursors[..n], best, cover);
+                    if self.uncovers_memtable(best, win) {
+                        return Err(Error::RegionFull);
+                    }
                     hidden = win.is_none();
                     head = win.unwrap_or(best);
                     self.key_node = self.cursors[head].origin.node;

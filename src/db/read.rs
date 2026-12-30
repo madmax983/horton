@@ -438,18 +438,31 @@ impl<
         decomp: &mut [u8; BLOCK],
         exclude: Option<u32>,
     ) -> Result<(), Error<R::Error>> {
-        // The winner so far: its version, and the table that holds its
-        // value. The memtable's versions are its node's newest.
+        // What the memtable holds. It wins at once, unless a table may
+        // hold a later version of its own node's (an ingested one). Then
+        // that version stands for the node, with the table's wall, and
+        // the other nodes' count again.
         let mem = if version_gt(acc.cover_ver, acc.best_ver) {
             acc.cover_ver
         } else {
             acc.best_ver
         };
-        let mut winner = mem;
+        let superseded = |t: &TableRef<KEY_MAX>| {
+            (t.node_id == mem.node || t.is_mixed())
+                && t.max_seq > mem.seq
+                && Some(t.id) != exclude
+                && t.covers(key)
+        };
+        if mem.seq > 0 && !self.manifest.tables().iter().any(superseded) {
+            return Ok(());
+        }
+        // The winner so far: its version, and the table that holds its
+        // value.
+        let mut winner = Version::ZERO;
         let mut value_in: Option<&TableRef<KEY_MAX>> = None;
         let mut from_table = false;
         let mixed = self
-            .in_mixed(key, max_seq, mem.seq, scratch, decomp, exclude)
+            .in_mixed(key, max_seq, scratch, decomp, exclude)
             .await?;
         let in_mixed = || mixed.0.iter().chain(&mixed.1).flatten();
         let mut node = None;
@@ -464,6 +477,13 @@ impl<
                     _ => Some((m.ver.node, m.ver.wall)),
                 };
             }
+            // The memtable counts as a table of its node, newer than any.
+            if mem.seq > 0
+                && node.is_none_or(|a| a < mem.node)
+                && next.is_none_or(|(n, _)| mem.node <= n)
+            {
+                next = Some((mem.node, u64::MAX));
+            }
             let Some((n, wall)) = next else {
                 break;
             };
@@ -472,7 +492,6 @@ impl<
             if !version_gt(Version::table(n, wall, u64::MAX), winner) {
                 continue;
             }
-            // The memtable holds its own node's newest versions, as a rule.
             let mut newest = if n == mem.node { mem } else { Version::ZERO };
             let mut holder = None;
             for m in in_mixed().filter(|m| m.ver.node == n) {
@@ -508,7 +527,7 @@ impl<
             if version_gt(newest, winner) {
                 winner = newest;
                 value_in = holder;
-                from_table = true;
+                from_table = newest != mem;
             }
         }
         if !from_table {
@@ -531,13 +550,11 @@ impl<
 
     /// What each mixed table holds for the key: which node's version it
     /// is, only the entry says (ADR-0092). One table at most covers the
-    /// key in each level below level 0. A version of the memtable's, at
-    /// `floor`, outranks every other node's, and its own node's older ones.
+    /// key in each level below level 0.
     async fn in_mixed(
         &self,
         key: &[u8],
         max_seq: u64,
-        floor: u64,
         scratch: &mut [u8; BLOCK],
         decomp: &mut [u8; BLOCK],
         exclude: Option<u32>,
@@ -545,11 +562,7 @@ impl<
         let mut mixed = ([None; TABLES], [None; LEVELS]);
         for li in 0..LEVELS {
             for (i, tref) in self.manifest.level(li).unwrap_or(&[]).iter().enumerate() {
-                if !tref.is_mixed()
-                    || Some(tref.id) == exclude
-                    || tref.max_seq <= floor
-                    || !tref.covers(key)
-                {
+                if !tref.is_mixed() || Some(tref.id) == exclude || !tref.covers(key) {
                     continue;
                 }
                 let (Some(point), _) = self
