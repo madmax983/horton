@@ -108,7 +108,9 @@ may hold any node's versions, so it is always looked in for the key
 - A shape whose largest entry leaves no 12 bytes free in a block, or
   with one level, does not mix. Such a store keeps the old limit.
 - Archives carry mixed tables, and `ingest_table` takes them with their
-  origins. An older build refuses the footer.
+  origins. An older build refuses the footer. The descriptor of a mixed
+  table names no node, so two stores' tables can share one: `ingest_table`
+  compares the data blocks before it calls a delivery a retry.
 
 ## Alternatives
 

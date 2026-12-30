@@ -384,10 +384,16 @@ mod rules {
     /// One key a node, until a mixed table holds some of them. Returns
     /// the number of nodes.
     fn fill(db: &mut Store, c: &mut C) -> u32 {
+        fill_as(db, c, 0)
+    }
+
+    /// [`fill`], by nodes whose ids are `above` higher.
+    fn fill_as(db: &mut Store, c: &mut C, above: u32) -> u32 {
         for node in 1..40 {
             let k = key(node as usize);
-            block_on(db.put(&k, format!("n{node}").as_bytes())).unwrap();
-            seal(db, c, node, 1000 + u64::from(node));
+            let v = format!("n{:04}", node + above);
+            block_on(db.put(&k, v.as_bytes())).unwrap();
+            seal(db, c, node + above, 1000 + u64::from(node));
             if find_mixed(db).is_some_and(|(_, t)| t.entry_count >= 4) {
                 return node;
             }
@@ -488,7 +494,7 @@ mod rules {
         let check = |to: &Store| {
             for (i, &n) in held.iter().enumerate() {
                 let want = if i % 2 == 0 {
-                    format!("n{n}")
+                    format!("n{n:04}")
                 } else {
                     "replica".into()
                 };
@@ -505,6 +511,52 @@ mod rules {
         for &n in &held {
             assert_eq!(get(&db, &key(n)), None, "key {n}");
         }
+    }
+
+    /// Two stores' mixed tables can agree on every descriptor field and
+    /// hold other nodes' versions: only one with the same content is a
+    /// retry.
+    #[test]
+    fn mixed_tables_of_two_stores_with_one_descriptor_both_attach() {
+        let ship = |to: &mut Store, from: &Store| {
+            let (level, t) = find_mixed(from).unwrap();
+            let plan = from.archive_plan(level, t.id).unwrap();
+            let base = plan.table.first_block;
+            block_on(to.ingest_table(&plan.sealed(), from.device(), base)).unwrap()
+        };
+        let (mut low, mut high) = (open(), open());
+        fill_as(&mut low, &mut Box::new(C::new()), 0);
+        fill_as(&mut high, &mut Box::new(C::new()), 1000);
+        let (a, b) = (find_mixed(&low).unwrap().1, find_mixed(&high).unwrap().1);
+        assert_eq!(
+            (
+                a.first_key,
+                a.last_key,
+                a.block_count,
+                a.max_seq,
+                a.seal_wall
+            ),
+            (
+                b.first_key,
+                b.last_key,
+                b.block_count,
+                b.max_seq,
+                b.seal_wall
+            ),
+        );
+        let mut to = open();
+        let first = ship(&mut to, &low);
+        let second = ship(&mut to, &high);
+        assert!(first.attached && second.attached);
+        for (from, id) in [(&low, first.id), (&high, second.id)] {
+            let again = ship(&mut to, from);
+            assert_eq!((again.id, again.attached), (id, false));
+        }
+        assert_eq!(
+            get(&to, a.first_key.as_slice()),
+            get(&high, a.first_key.as_slice())
+        );
+        to.check_invariants().unwrap();
     }
 
     /// A snapshot that sees one node's version and not the other's keeps
