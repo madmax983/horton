@@ -95,7 +95,9 @@ pub use device::{BlockDevice, RECOVERY_READS};
 pub use diff::{Delta, Diff, SortedEntries};
 pub use error::Error;
 pub use fingerprint::Fingerprint;
-pub use manifest::{KeyBound, MANIFEST_MAGIC, Manifest, ManifestEdit, ManifestLayout, TableRef};
+pub use manifest::{
+    KeyBound, MANIFEST_MAGIC, MIXED_NODE, Manifest, ManifestEdit, ManifestLayout, TableRef,
+};
 pub use memtable::{Entry as MemTableEntry, MemTable};
 pub use scan::{RevScan, RevScanState, Scan, ScanBlock, ScanState};
 pub use slots::{MAX_SLOTS, SlotMap};

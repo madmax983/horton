@@ -89,6 +89,8 @@ struct Seen {
     mid_job: u64,
     /// Merge quanta run without the `Db`.
     detached: u64,
+    /// Held views compared over tables that several nodes share.
+    mixed: u64,
 }
 
 macro_rules! harness {
@@ -222,7 +224,12 @@ macro_rules! harness {
                             }
                         }
                     }
-                    flushed.unwrap_or_else(|e| panic!("{:?}: flush {e:?}", self.case));
+                    flushed.unwrap_or_else(|e| {
+                        for (l,t) in (0..8).flat_map(|l| self.db.level_tables(l).unwrap_or(&[]).iter().map(move |t|(l,t))) {
+                            eprintln!("L{l} {t:?}");
+                        }
+                        panic!("{:?}: flush {e:?} pending {}", self.case, self.db.compaction_pending())
+                    });
                     let Some(t) = self.db.level_tables(0).unwrap().last().copied() else {
                         return;
                     };
@@ -281,6 +288,9 @@ macro_rules! harness {
                 /// Every view against its model, by the three read paths.
                 fn check(&mut self) {
                     self.seen.held_views += self.held.len() as u64;
+                    if self.db.manifest().tables().iter().any(|t| t.is_mixed()) {
+                        self.seen.mixed += self.held.len() as u64;
+                    }
                     if self.jobs() > 0 {
                         self.seen.mid_job += self.held.len() as u64;
                     }
@@ -371,10 +381,12 @@ macro_rules! harness {
     };
 }
 
-// The default 4 levels of 4 tables, and 4 levels of 2 with three merge
-// cursors. One table a level is left out: two nodes fill it (#127).
+// The default 4 levels of 4 tables, 4 levels of 2 with three merge
+// cursors, and 4 levels of one table, where two nodes already have to
+// share mixed tables (#127, ADR-0092).
 harness!(slots16,);
 harness!(slots8, , tables_per_level: 2, compaction_cursors: 3);
+harness!(slots4, , tables_per_level: 1, compaction_cursors: 2);
 
 /// Node counts, region sizes, TTL on and off, few and many snapshots.
 fn matrix(run: fn(Case, u32) -> Seen, lanes: bool) -> Seen {
@@ -391,7 +403,7 @@ fn matrix(run: fn(Case, u32) -> Seen, lanes: bool) -> Seen {
     let seeds: u64 = seeds.unwrap_or(1);
     let mut all = Seen::default();
     for seed in 0x5000..0x5000 + seeds {
-        for nodes in 1..=3 {
+        for nodes in [1, 2, 3, 15, 30] {
             for (mult, ttl) in [(2, false), (2, true), (4, false), (4, true)] {
                 for max_held in [2, 8] {
                     if debug && (nodes, mult, ttl, max_held) != (3, 2, true, 8) {
@@ -410,6 +422,7 @@ fn matrix(run: fn(Case, u32) -> Seen, lanes: bool) -> Seen {
                     all.held_views += seen.held_views;
                     all.mid_job += seen.mid_job;
                     all.detached += seen.detached;
+                    all.mixed += seen.mixed;
                 }
             }
         }
@@ -438,4 +451,16 @@ fn snapshots_hold_across_detached_lanes_16_slots() {
 fn snapshots_hold_across_detached_lanes_8_slots() {
     let seen = matrix(slots8::run, true);
     assert!(seen.mid_job > 0 && seen.detached > 0, "{seen:?}");
+}
+
+#[test]
+fn snapshots_hold_across_multi_node_jobs_4_slots() {
+    let seen = matrix(slots4::run, false);
+    assert!(seen.mixed > 0, "{seen:?}");
+}
+
+#[test]
+fn snapshots_hold_across_detached_lanes_4_slots() {
+    let seen = matrix(slots4::run, true);
+    assert!(seen.mixed > 0 && seen.detached > 0, "{seen:?}");
 }

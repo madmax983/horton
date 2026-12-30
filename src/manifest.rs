@@ -338,15 +338,28 @@ pub struct TableRef<const KEY_MAX: usize> {
     /// (`0` = unstamped — a legacy table, or one the host has not stamped
     /// yet). Replicas order same-key versions across primaries by
     /// (`seal_wall`, `node_id`); see the `version` module.
+    ///
+    /// [`MIXED_NODE`] marks a mixed table, which holds versions of several
+    /// nodes and names the origin of each beside it (ADR-0092).
     pub node_id: u32,
     /// Wall-clock (seconds) the host observed when this table sealed:
     /// the replica LWW merge's recency half. `0` = unstamped (sorts below
     /// every stamped table). A compaction output inherits the maximum
     /// over its inputs, and a later stamp of one of them raises it; a
     /// flush starts at `0` until the host stamps it (see
-    /// `Db::stamp_table`).
+    /// `Db::stamp_table`). In a mixed table it is the greatest wall any
+    /// of its versions may name.
     pub seal_wall: u64,
 }
+
+/// The [`node_id`](TableRef::node_id) of a mixed table: one that holds
+/// versions of several nodes, each beside its own origin (ADR-0092). No
+/// node may have this id.
+///
+/// Among the tables of a level a mixed table counts as this node's: the
+/// mixed tables of a level below level 0 are disjoint and in key order,
+/// and any other node's table may lie over them (ADR-0067).
+pub const MIXED_NODE: u32 = u32::MAX;
 
 impl<const KEY_MAX: usize> TableRef<KEY_MAX> {
     /// Whether this table's sequence range meets `(min, max)`, that of
@@ -357,6 +370,12 @@ impl<const KEY_MAX: usize> TableRef<KEY_MAX> {
     /// lower than the flush's (ADR-0076).
     pub(crate) const fn may_share_versions(&self, (min, max): (u64, u64)) -> bool {
         self.min_seq <= max && min <= self.max_seq
+    }
+
+    /// Whether this is a mixed table (see [`MIXED_NODE`]).
+    #[must_use]
+    pub const fn is_mixed(&self) -> bool {
+        self.node_id == MIXED_NODE
     }
 
     /// An empty (zero) reference, used for array initialization.
@@ -526,18 +545,29 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         &self.flat()[..self.live()]
     }
 
-    /// Whether tables of more than one node are live. Only then can a key
-    /// have versions of several nodes, which a read merges node by node
-    /// (ADR-0094).
+    /// Whether versions of more than one node may be live: tables of two
+    /// nodes, or a mixed one. Only then can a key have versions of several
+    /// nodes, which a read merges node by node (ADR-0094).
     pub(crate) fn has_several_nodes(&self) -> bool {
         let mut tables = self.tables().iter();
         tables
             .next()
-            .is_some_and(|first| tables.any(|t| t.node_id != first.node_id))
+            .is_some_and(|first| first.is_mixed() || tables.any(|t| t.node_id != first.node_id))
     }
 
-    /// The first node after `after`, in id order, with a table that
-    /// covers `key`, and the greatest wall of its tables there: nothing
+    /// The mixed tables that cover `key`, all but `exclude`.
+    pub(crate) fn mixed_over<'a>(
+        &'a self,
+        key: &'a [u8],
+        exclude: Option<u32>,
+    ) -> impl Iterator<Item = &'a TableRef<KEY_MAX>> {
+        self.tables()
+            .iter()
+            .filter(move |t| t.is_mixed() && Some(t.id) != exclude && t.covers(key))
+    }
+
+    /// The first node after `after`, in id order, with a table of its own
+    /// that covers `key` (mixed tables are not counted), and the greatest wall of its tables there: nothing
     /// the node holds for `key` in them ranks above it. The table
     /// `exclude` is left out. Repeated from `None`, this visits every
     /// such node once.
@@ -549,7 +579,8 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
     ) -> Option<(u32, u64)> {
         let mut next: Option<(u32, u64)> = None;
         for t in self.tables() {
-            if after.is_some_and(|a| t.node_id <= a)
+            if t.is_mixed()
+                || after.is_some_and(|a| t.node_id <= a)
                 || next.is_some_and(|(n, _)| t.node_id > n)
                 || Some(t.id) == exclude
                 || !t.covers(key)
@@ -564,12 +595,19 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
         next
     }
 
-    /// Whether tables of more than one node cover `key`.
+    /// Whether the tables that cover `key` may hold versions of it of more
+    /// than one node. A mixed table holds one node's versions of a key, so
+    /// one alone does not.
     pub(crate) fn several_nodes_over(&self, key: &[u8], exclude: Option<u32>) -> bool {
-        self.has_several_nodes()
-            && self
-                .next_node_over(key, None, exclude)
-                .is_some_and(|(n, _)| self.next_node_over(key, Some(n), exclude).is_some())
+        if !self.has_several_nodes() {
+            return false;
+        }
+        let mixed = self.mixed_over(key, exclude).take(2).count();
+        let first = self.next_node_over(key, None, exclude);
+        mixed > 1
+            || first.is_some_and(|(n, _)| {
+                mixed > 0 || self.next_node_over(key, Some(n), exclude).is_some()
+            })
     }
 
     /// Pool entries still free.
@@ -1121,7 +1159,14 @@ impl<const LEVELS: usize, const TABLES: usize, const KEY_MAX: usize>
                 return Err(corrupt());
             }
             for i in 0..count {
-                out.flat_mut()[total + i] = Self::decode_tableref(src).await?;
+                let t = Self::decode_tableref(src).await?;
+                // A mixed table came with the digest: in an older image
+                // the id is a node's, whose tables name no origins. Never
+                // read one as the other (ADR-0092).
+                if t.is_mixed() && (!has_digest || t.seal_wall == 0 || t.rdel_blocks != 0) {
+                    return Err(corrupt());
+                }
+                out.flat_mut()[total + i] = t;
             }
             out.counts[li] = count;
             total += count;
@@ -2215,5 +2260,66 @@ impl<D: BlockDevice, const BLOCK: usize> BodySource<D::Error> for BlockSource<'_
             done += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyBound, MIXED_NODE, Manifest, ManifestEdit, TableRef};
+    use crate::Error;
+
+    type M = Manifest<2, 2, 8>;
+
+    fn tref(node_id: u32, seal_wall: u64, rdel_blocks: u32) -> TableRef<8> {
+        TableRef {
+            id: 1,
+            first_block: 10,
+            block_count: 5,
+            first_key: KeyBound::from_slice(b"a").unwrap(),
+            last_key: KeyBound::from_slice(b"z").unwrap(),
+            entry_count: 1,
+            bloom_blocks: 1,
+            rdel_blocks,
+            node_id,
+            seal_wall,
+            ..TableRef::EMPTY
+        }
+    }
+
+    /// The table read back from a manifest that holds it, with a layout
+    /// digest (as a `Db` commits) or without (as before v0.23).
+    fn read_back(t: TableRef<8>, digest: Option<u32>) -> Result<TableRef<8>, Error<()>> {
+        let mut m = M::new();
+        m.add_table_to_level::<()>(1, t).unwrap();
+        let mut block = [0u8; 512];
+        m.encode_view_block::<(), 512>(&ManifestEdit::EMPTY, 1, digest, 0, &mut block)
+            .unwrap();
+        M::decode::<(), 512>(&block).map(|m| m.tables()[0])
+    }
+
+    /// ADR-0092: an older image may hold a table stamped with the id that
+    /// marks a mixed table now. Its entries name no origins, so it must be
+    /// refused, never read as one; and so must a mixed table that breaks
+    /// its own rules.
+    #[test]
+    fn a_mixed_table_decodes_only_where_one_can_be() {
+        let mixed = read_back(tref(MIXED_NODE, 7, 0), Some(9)).unwrap();
+        assert!(mixed.is_mixed());
+        for (t, digest) in [
+            (tref(MIXED_NODE, 7, 0), None),
+            (tref(MIXED_NODE, 0, 0), Some(9)),
+            (tref(MIXED_NODE, 7, 1), Some(9)),
+        ] {
+            let got = read_back(t, digest);
+            assert!(matches!(got, Err(Error::CorruptManifest)), "{t:?} {got:?}");
+        }
+        // The same tables of any other node are fine.
+        for (wall, rdels, digest) in [(7, 0, None), (0, 0, Some(9)), (7, 1, Some(9))] {
+            assert!(
+                !read_back(tref(MIXED_NODE - 1, wall, rdels), digest)
+                    .unwrap()
+                    .is_mixed()
+            );
+        }
     }
 }

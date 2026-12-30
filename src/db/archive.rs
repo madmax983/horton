@@ -7,7 +7,7 @@ use crate::cache::CachePort;
 use crate::compact::{EntryStream, ranges_overlap};
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{KeyBound, ManifestEdit, TableRef};
+use crate::manifest::{KeyBound, MIXED_NODE, ManifestEdit, TableRef};
 use crate::model::model_archive_reveals;
 use crate::sstable;
 /// A plan to archive (upload, then forget) one sealed `SSTable`.
@@ -267,6 +267,12 @@ impl<
         if R::BLOCK != BLOCK {
             return Err(Error::BadBufferLen);
         }
+        // A mixed table's versions name their own origins: it has a wall
+        // over them all, and no range tombstones (ADR-0092).
+        let mixed = sealed.node_id == MIXED_NODE;
+        if mixed && (sealed.seal_wall == 0 || sealed.rdel_blocks != 0) {
+            return Err(Error::CorruptBlock { id: src_base });
+        }
         // Idempotency: a descriptor attaches once while its copy is
         // live. The source id plays no part: ids are per database.
         if let Some(existing) = self.manifest.tables().iter().find(|t| sealed.describes(t)) {
@@ -326,6 +332,7 @@ impl<
         if reader.entry_count() != u64::from(sealed.entry_count)
             || reader.rdel_blocks() != sealed.rdel_blocks
             || reader.min_seq() != sealed.min_seq
+            || reader.is_mixed() != mixed
         {
             return Err(Error::CorruptBlock { id: footer });
         }
@@ -459,7 +466,8 @@ impl<
     ///
     /// [`Error::StampConflict`] when the table is already stamped with a
     /// *different* origin — table ids are never reused, so this is a
-    /// caller bug — or when claiming a legacy table below level 0 would
+    /// caller bug — when it is a mixed table or `node_id` is
+    /// [`MIXED_NODE`](crate::MIXED_NODE), or when claiming a legacy table below level 0 would
     /// make it overlap `node_id`'s tables in its level, or sit out of key
     /// order among them (ADR-0067); stamp tables while they are at level
     /// 0. [`Error::Device`] on I/O failure.
@@ -473,6 +481,11 @@ impl<
         let Some(cur) = self.manifest.find_table(table_id) else {
             return Ok(false);
         };
+        // A mixed table's versions have their origins, and no node has
+        // the id that marks one (ADR-0092).
+        if cur.is_mixed() || node_id == MIXED_NODE {
+            return Err(Error::StampConflict { id: table_id });
+        }
         if cur.node_id == node_id && cur.seal_wall == seal_wall {
             return Ok(true);
         }

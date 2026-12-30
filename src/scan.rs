@@ -24,7 +24,7 @@ use crate::compress::Inflate;
 use crate::db::Db;
 use crate::device::BlockDevice;
 use crate::error::Error;
-use crate::manifest::{Manifest, TableRef};
+use crate::manifest::{MIXED_NODE, Manifest, TableRef};
 use crate::memtable::MemTable;
 use crate::points::{POINT_LEN, point_at, table_of};
 use crate::sstable;
@@ -199,8 +199,19 @@ impl<
     /// The next node after `after` with something that may cover `key`,
     /// and the greatest wall its versions there can have. The memtable
     /// counts as a table of the store's own node, newer than any other.
-    fn next_node_over(&self, key: &[u8], after: Option<u32>) -> Option<(u32, u64)> {
-        let next = self.manifest.next_node_over(key, after, None);
+    /// `mixed` is the first such node the scan's heads in mixed tables
+    /// have a version of `key` from, with its greatest wall there.
+    fn next_node_over(
+        &self,
+        key: &[u8],
+        after: Option<u32>,
+        mixed: Option<(u32, u64)>,
+    ) -> Option<(u32, u64)> {
+        let next = match (self.manifest.next_node_over(key, after, None), mixed) {
+            (Some((n, w)), Some((m, v))) if n == m => Some((n, w.max(v))),
+            (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
         let own = self.node_id;
         if after.is_none_or(|a| a < own) && next.is_none_or(|(n, _)| own <= n) {
             return Some((own, u64::MAX));
@@ -1651,6 +1662,8 @@ struct Head<const KEY_MAX: usize> {
     tombstone: bool,
     val_len: usize,
     expire_at: u64,
+    /// The version's own origin, in a mixed table.
+    origin: Option<sstable::Origin>,
     /// The entry's offset in its block.
     off: usize,
     /// The offset just past it.
@@ -1670,6 +1683,7 @@ impl<const KEY_MAX: usize> Head<KEY_MAX> {
             tombstone: e.tombstone,
             val_len: e.val.len(),
             expire_at: e.expire_at,
+            origin: e.origin,
             off,
             next: e.next,
         })
@@ -2021,17 +2035,14 @@ fn search_heads<const BLOCK: usize>(
 
 /// The key length and the end of the entry whose header lies at `off`
 /// in `b`, read from the header alone (the caller has checked it is
-/// final). The end counts a TTL entry's expiry.
+/// final). The end counts what follows the value (see
+/// [`sstable::op_tail`]).
 fn header_span<const BLOCK: usize>(b: &[u8; BLOCK], off: usize) -> (usize, usize) {
     let h = &b[off..off + sstable::ENTRY_HEADER];
     let kl = usize::from(u16::from_le_bytes([h[0], h[1]]));
     let vl = usize::from(u16::from_le_bytes([h[2], h[3]]));
-    let ttl = if h[12] == crate::wal::Op::PutTtl.to_u8() {
-        8
-    } else {
-        0
-    };
-    (kl, off + sstable::ENTRY_HEADER + kl + vl + ttl)
+    let tail = sstable::op_tail(h[12]);
+    (kl, off + sstable::ENTRY_HEADER + kl + vl + tail)
 }
 
 /// How many entries [`seek_linear`] steps over by their headers between
@@ -2060,7 +2071,6 @@ fn skip_below<const BLOCK: usize>(
     };
     // Bytes the decode has made final; the walk reads no others.
     let upto = p.upto.min(end);
-    let ttl = crate::wal::Op::PutTtl.to_u8();
     let (mut floor, mut off, mut stepped) = (from, from, 0usize);
     // The last entry stepped over since the floor that lies wholly in
     // the prefix: its header and key offset and its key's length.
@@ -2078,7 +2088,7 @@ fn skip_below<const BLOCK: usize>(
             // it, and leaves it to the whole block.
             return floor;
         }
-        let next = hdr + kl + vl + if header[12] == ttl { 8 } else { 0 };
+        let next = hdr + kl + vl + sstable::op_tail(header[12]);
         if next > upto {
             break;
         }
@@ -2658,10 +2668,13 @@ fn value_at<E, const BLOCK: usize>(
 struct ScanCursor<const KEY_MAX: usize> {
     /// Owning table's manifest id: first half of the block-cache key.
     table_id: u32,
-    /// Replica-merge origin of the owning table (see [`crate::version`]).
+    /// Replica-merge origin of the owning table (see [`crate::version`]);
+    /// in a mixed table, of the head entry (ADR-0092).
     node_id: u32,
-    /// Seal wall-clock (seconds) of the owning table.
+    /// Seal wall-clock (seconds) that goes with it.
     seal_wall: u64,
+    /// The owning table's node: [`MIXED_NODE`] for a mixed one.
+    table_node: u32,
     first_block: u64,
     data_blocks: u64,
     block_idx: u64,
@@ -2697,6 +2710,10 @@ impl<const KEY_MAX: usize> ScanCursor<KEY_MAX> {
         self.tombstone = h.tombstone;
         self.val_len = h.val_len;
         self.expire_at = h.expire_at;
+        if let Some(o) = h.origin {
+            self.node_id = o.node;
+            self.seal_wall = o.wall;
+        }
         self.off = h.off;
         self.next = h.next;
         self.live = true;
@@ -2709,6 +2726,7 @@ impl<const KEY_MAX: usize> ScanCursor<KEY_MAX> {
             table_id: 0,
             node_id: 0,
             seal_wall: 0,
+            table_node: 0,
             first_block: 0,
             data_blocks: 0,
             block_idx: 0,
@@ -3188,7 +3206,11 @@ impl<
                 // order (ADR-0094).
                 newest = Newest::none(min_src);
                 let mut node = None;
-                while let Some((n, wall)) = self.src.next_node_over(wkey, node) {
+                loop {
+                    let mixed = self.next_mixed_node(total, wkey, node);
+                    let Some((n, wall)) = self.src.next_node_over(wkey, node, mixed) else {
+                        break;
+                    };
                     node = Some(n);
                     // Not one version of this node can win.
                     if !version_gt(Version::table(n, wall, u64::MAX), newest.ver) {
@@ -3448,6 +3470,7 @@ impl<
             table_id: tref.id,
             node_id: tref.node_id,
             seal_wall: tref.seal_wall,
+            table_node: tref.node_id,
             first_block: data_first,
             data_blocks,
             block_idx,
@@ -3683,6 +3706,31 @@ impl<
         newest
     }
 
+    /// The first node after `after`, in id order, that a head on `key` in
+    /// a mixed table names, and the greatest wall such heads give it
+    /// (ADR-0092).
+    fn next_mixed_node(&self, total: usize, key: &[u8], after: Option<u32>) -> Option<(u32, u64)> {
+        let cursors = self.k.cursors.as_flattened();
+        let mut next: Option<(u32, u64)> = None;
+        for src in 1..=total {
+            let (li, ti) = self.cursor_pos(src);
+            let c = &cursors[self.level_base[li] + ti];
+            if c.table_node != MIXED_NODE
+                || !c.live
+                || c.key[..c.key_len] != *key
+                || after.is_some_and(|a| c.node_id <= a)
+                || next.is_some_and(|(n, _)| c.node_id > n)
+            {
+                continue;
+            }
+            next = match next {
+                Some((n, wall)) if n == c.node_id => Some((n, wall.max(c.seal_wall))),
+                _ => Some((c.node_id, c.seal_wall)),
+            };
+        }
+        next
+    }
+
     /// The head entry's version under the replica LWW merge rule: the
     /// memtable's versions are the node's own newest; table heads carry
     /// their table's origin.
@@ -3714,10 +3762,13 @@ impl<
 struct RevCursor<const KEY_MAX: usize> {
     /// Owning table's manifest id: first half of the block-cache key.
     table_id: u32,
-    /// Replica-merge origin of the owning table (see [`crate::version`]).
+    /// Replica-merge origin of the owning table (see [`crate::version`]);
+    /// in a mixed table, of the head entry (ADR-0092).
     node_id: u32,
-    /// Seal wall-clock (seconds) of the owning table.
+    /// Seal wall-clock (seconds) that goes with it.
     seal_wall: u64,
+    /// The owning table's node: [`MIXED_NODE`] for a mixed one.
+    table_node: u32,
     first_block: u64,
     block_idx: u64,
     block_id: u64,
@@ -3742,6 +3793,7 @@ impl<const KEY_MAX: usize> RevCursor<KEY_MAX> {
             table_id: 0,
             node_id: 0,
             seal_wall: 0,
+            table_node: 0,
             first_block: 0,
             block_idx: 0,
             block_id: 0,
@@ -3786,8 +3838,18 @@ impl<const KEY_MAX: usize> RevCursor<KEY_MAX> {
 /// cursor per table. No allocation, no hidden buffering.
 ///
 /// A reverse block head: key bytes, key length, sequence number,
-/// tombstone flag, value length, expiry tick, and entry offset.
-type RevHead<const KEY_MAX: usize> = ([u8; KEY_MAX], usize, u64, bool, usize, u64, usize);
+/// tombstone flag, value length, expiry tick, entry offset, and origin (in
+/// a mixed table).
+type RevHead<const KEY_MAX: usize> = (
+    [u8; KEY_MAX],
+    usize,
+    u64,
+    bool,
+    usize,
+    u64,
+    usize,
+    Option<sstable::Origin>,
+);
 /// A reverse block head plus its block location: head, block id, entries
 /// end, and block index within the table.
 type RevHeadAt<const KEY_MAX: usize> = (
@@ -3798,6 +3860,7 @@ type RevHeadAt<const KEY_MAX: usize> = (
     usize,
     u64,
     usize,
+    Option<sstable::Origin>,
     u64,
     usize,
     u64,
@@ -4196,7 +4259,11 @@ impl<
                 // order (ADR-0094).
                 newest = Newest::none(max_src);
                 let mut node = None;
-                while let Some((n, wall)) = self.src.next_node_over(wkey, node) {
+                loop {
+                    let mixed = self.next_mixed_node(total, wkey, node);
+                    let Some((n, wall)) = self.src.next_node_over(wkey, node, mixed) else {
+                        break;
+                    };
                     node = Some(n);
                     // Not one version of this node can win.
                     if !version_gt(Version::table(n, wall, u64::MAX), newest.ver) {
@@ -4403,6 +4470,7 @@ impl<
             table_id: tref.id,
             node_id: tref.node_id,
             seal_wall: tref.seal_wall,
+            table_node: tref.node_id,
             first_block: data_first,
             block_idx,
             block_id: bid,
@@ -4518,13 +4586,16 @@ impl<
                     // need not share the first key. Following the run is
                     // what keeps a backward walker from settling on a
                     // stale version it met first.
-                    let (key, klen, seq, tomb, vlen, exp, off) = h;
-                    let (key, klen, seq, tomb, vlen, exp, off, bid, end, idx) = if at_first {
+                    let (key, klen, seq, tomb, vlen, exp, off, origin) = h;
+                    let (key, klen, seq, tomb, vlen, exp, off, origin, bid, end, idx) = if at_first
+                    {
                         self.resolve_run(tid, first, idx, &key[..klen], max_seq)
                             .await?
-                            .unwrap_or((key, klen, seq, tomb, vlen, exp, off, bid, end, idx))
+                            .unwrap_or((
+                                key, klen, seq, tomb, vlen, exp, off, origin, bid, end, idx,
+                            ))
                     } else {
-                        (key, klen, seq, tomb, vlen, exp, off, bid, end, idx)
+                        (key, klen, seq, tomb, vlen, exp, off, origin, bid, end, idx)
                     };
                     let c = &mut self.k.cursors.as_flattened_mut()[self.level_base[li] + ti];
                     c.key = key;
@@ -4533,6 +4604,10 @@ impl<
                     c.tombstone = tomb;
                     c.val_len = vlen;
                     c.expire_at = exp;
+                    if let Some(o) = origin {
+                        c.node_id = o.node;
+                        c.seal_wall = o.wall;
+                    }
                     c.off = off;
                     c.block_id = bid;
                     c.end = end;
@@ -4623,7 +4698,7 @@ impl<
                 break;
             };
             best = Some((
-                hit.0, hit.1, hit.2, hit.3, hit.4, hit.5, hit.6, pbid, pend, pidx,
+                hit.0, hit.1, hit.2, hit.3, hit.4, hit.5, hit.6, hit.7, pbid, pend, pidx,
             ));
             // The run can only straddle further while it starts at this
             // block's first key.
@@ -4801,6 +4876,31 @@ impl<
             }
         }
         newest
+    }
+
+    /// The first node after `after`, in id order, that a head on `key` in
+    /// a mixed table names, and the greatest wall such heads give it
+    /// (ADR-0092).
+    fn next_mixed_node(&self, total: usize, key: &[u8], after: Option<u32>) -> Option<(u32, u64)> {
+        let cursors = self.k.cursors.as_flattened();
+        let mut next: Option<(u32, u64)> = None;
+        for src in 1..=total {
+            let (li, ti) = self.cursor_pos(src);
+            let c = &cursors[self.level_base[li] + ti];
+            if c.table_node != MIXED_NODE
+                || !c.live
+                || c.key[..c.key_len] != *key
+                || after.is_some_and(|a| c.node_id <= a)
+                || next.is_some_and(|(n, _)| c.node_id > n)
+            {
+                continue;
+            }
+            next = match next {
+                Some((n, wall)) if n == c.node_id => Some((n, wall.max(c.seal_wall))),
+                _ => Some((c.node_id, c.seal_wall)),
+            };
+        }
+        next
     }
 
     /// The head entry's version under the replica LWW merge rule: the
@@ -5000,6 +5100,7 @@ fn walk_regions_rev<E, const BLOCK: usize, const KEY_MAX: usize>(
                         entry.val.len(),
                         entry.expire_at,
                         off,
+                        entry.origin,
                     ));
                 }
             }

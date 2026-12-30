@@ -69,8 +69,11 @@ pub enum Error<E> {
     /// data or set [`purge_before`](crate::Compaction::purge_before) (on
     /// every lane's scratch, if you step two lanes), then
     /// call [`request_compaction`](crate::Db::request_compaction) and
-    /// compact; archive tables; or configure a larger table region. Reads
-    /// keep working.
+    /// compact; archive tables; or configure a larger table region. In a
+    /// store with tables of several nodes, also
+    /// [stamp](crate::Db::stamp_table) every table and release snapshots:
+    /// either can keep nodes from sharing a table (ADR-0092). Reads keep
+    /// working.
     RegionFull,
     /// All eight snapshot slots are in use. **Remedy:** release a snapshot
     /// with [`Db::release_snapshot`](crate::Db::release_snapshot).
@@ -135,7 +138,9 @@ pub enum Error<E> {
     /// caller bug — the stamper disagrees with itself about when (or as
     /// whom) the table sealed. Also refused: claiming a legacy table
     /// below level 0 that would overlap the claiming node's tables in its
-    /// level (ADR-0067). Nothing was read or written.
+    /// level (ADR-0067), stamping a mixed table, and stamping as
+    /// [`MIXED_NODE`](crate::MIXED_NODE) (ADR-0092). Nothing was read or
+    /// written.
     StampConflict {
         /// The conflicting table id.
         id: u32,

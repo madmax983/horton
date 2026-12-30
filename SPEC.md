@@ -252,6 +252,8 @@ Every block is `BLOCK` bytes ending in a CRC32 of its payload.
   compaction outputs) store their data blocks raw (ADR-0030); a table
   moved down whole, or ingested, keeps its blocks as they are. A block
   says which it is, so the setting is not part of the format.
+  In a mixed table (ADR-0092) every entry has bit 7 of `op` set and
+  ends in its origin, `node u32 | wall u64`, after any expiry.
 - **Compressed data block:** `stream | zero fill | n × (s u16 | t u16 |
   b u16) | n u16 | flag u16`, where the flag is bit 15 and the stream's
   length `clen`. The stream is one LZ77 stream of the logical block
@@ -299,7 +301,8 @@ Every block is `BLOCK` bytes ending in a CRC32 of its payload.
 - **Footer:** `magic u64 = "hrtsst05" | index_block u64 | bloom_block u64
   | entry_count u64 | k u8 | rdel_blocks u32 | min_seq u64 |
   bloom_len u32`. The bloom section is `[bloom_block, index_block)`,
-  and must be exactly the blocks `bloom_len` bytes of filter fill.
+  and must be exactly the blocks `bloom_len` bytes of filter fill. A
+  mixed table's magic is `"hrtmix05"`; it has no rdel blocks.
 
 A CRC failure on an index, data, or rdel block is `CorruptBlock`
 everywhere, never "absent" (which would let an older version win). The
@@ -335,7 +338,12 @@ shared by the levels. L0 holds at most `TABLES` refs, oldest first;
 in a deeper level the tables of one origin node are disjoint and in key
 order, in any share of the pool. Tables of different nodes (replica
 merging, §4.9) may overlap there; reads rank every covering table by
-version, so placement never changes an answer (ADR-0067).
+version, so placement never changes an answer (ADR-0067). A ref whose
+node is `MIXED_NODE` (`u32::MAX`, no node's id) is a **mixed table**:
+its entries name their own origins, all its versions of one key are one
+node's, and its wall is the greatest of theirs. To the level rules the
+mixed tables are one more node's (ADR-0092). One without a wall, with
+rdel blocks, or in a copy older than `hrtman12` is `CorruptManifest`.
 
 Storage (format `hrtman12`, ADR-0011, ADR-0086): two or more **copies**
 (`ManifestLayout::pair` or `ManifestLayout::ring`), each
@@ -425,6 +433,14 @@ an open request has work.
   sources, targets and neighbours share one origin node, and its
   targets are that node's tables its range overlaps; other nodes'
   tables there stay where they are (ADR-0067).
+- **Mixing nodes** (ADR-0092): under pressure, when no level above wants
+  a job, stamped bottom tables of several nodes that are small or
+  overlap a mixed table merge with the mixed tables in their range into
+  mixed tables. Of a key several nodes wrote, the winner's versions are
+  kept. A table with range tombstones joins once every snapshot sees
+  them and nothing else in its range is older; the job applies them, one
+  such table at a time. The job runs alone. A snapshot that sees only
+  some of the nodes' versions of a key makes it `RegionFull`.
 - **The last free slot** (ADR-0052): no commit leaves the region without
   a free slot unless the job has not grown it. A regular job's commit
   that would is dropped and the job ends; what it committed stays.

@@ -17,6 +17,9 @@
 //!   key | val`, then restart offsets (`u16` each, one every 16 entries),
 //!   then the restart count (`u16`). Restart offsets make a block
 //!   binary-searchable without a full scan.
+//!   An entry with an expiry stores it after the value (`u64`). In a
+//!   mixed table (below) every entry then ends in the origin of its
+//!   version, `node u32 | wall u64`, and its `op` has bit 7 set.
 //! - Bloom blocks: a bit array in 64-byte buckets, at most `BLOOM_BYTES`
 //!   long. A key hashes (hand-rolled splitmix64 over an Fx fold) to one
 //!   bucket, and its `k` probes (stored in the footer) are double-hashed
@@ -38,6 +41,12 @@
 //!   min_seq u64 | bloom_len u32`. The rdel section is `[bloom_block -
 //!   rdel_blocks, bloom_block)`; the bloom section is `[bloom_block,
 //!   index_block)`.
+//!
+//! A *mixed* table (ADR-0092) holds versions of several nodes. It differs
+//! in two things: each entry names its own origin, and the footer magic is
+//! "hrtmix05", so that a build without mixed tables refuses one whole. All
+//! versions of one key in a mixed table are one node's, newest first, and
+//! it has no range tombstones.
 //!
 //! A failed CRC is [`Error::CorruptBlock`] for footer, index, data, and
 //! range-tombstone blocks: corruption is never silent, and never reads as
@@ -79,6 +88,40 @@ use crate::wal::Op;
 /// reader binary-searches it: ADR-0034). A foreign magic is
 /// [`Error::CorruptBlock`], never a misparse.
 pub const SSTABLE_MAGIC: u64 = u64::from_le_bytes(*b"hrtsst05");
+
+/// Footer magic of a mixed table (ADR-0092): ASCII "hrtmix05". The layout
+/// is [`SSTABLE_MAGIC`]'s but for the origin each entry ends in.
+pub(crate) const MIXED_MAGIC: u64 = u64::from_le_bytes(*b"hrtmix05");
+
+/// Set in the op byte of an entry that ends in its [`Origin`].
+const ORIGIN_BIT: u8 = 0x80;
+
+/// Bytes of a stored [`Origin`]: `node u32 | wall u64`.
+pub(crate) const ORIGIN_LEN: usize = 12;
+
+/// Where one version in a mixed table came from: the node that wrote it,
+/// and the seal wall-clock of the table it was mixed in from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) node: u32,
+    pub(crate) wall: u64,
+}
+
+/// Bytes an entry with op byte `op` stores after its value: the expiry of
+/// a TTL put, the origin of a mixed table's entry.
+#[inline]
+pub(crate) const fn op_tail(op: u8) -> usize {
+    let ttl = if op & !ORIGIN_BIT == Op::PutTtl.to_u8() {
+        8
+    } else {
+        0
+    };
+    if op & ORIGIN_BIT == 0 {
+        ttl
+    } else {
+        ttl + ORIGIN_LEN
+    }
+}
 
 /// Bytes of a footer block that carry fields; the rest is zero padding.
 const FOOTER_LEN: usize = 49;
@@ -199,6 +242,10 @@ fn entry_fits<const BLOCK: usize>(payload: usize, entries: u64, elen: usize) -> 
 /// Largest restart tail a data block can carry: 128 restart offsets, the
 /// restart count, and the CRC.
 pub(crate) const MAX_DATA_TAIL: usize = 128 * 2 + 2 + CRC_LEN;
+
+/// Smallest restart tail of a data block: one restart offset, the restart
+/// count, and the CRC.
+pub(crate) const MIN_DATA_TAIL: usize = 2 + 2 + CRC_LEN;
 
 /// Largest offset a restart (data block) or an index stride offset can
 /// name: they are `u16` (ADR-0045).
@@ -1066,6 +1113,8 @@ pub struct TableWriter<
     /// seal past it is refused, so a table can never outgrow the run its
     /// caller reserved (see [`with_block_limit`](Self::with_block_limit)).
     data_limit: u64,
+    /// The entries pushed end in their origins: a mixed table (ADR-0092).
+    mixed: bool,
 }
 
 impl<const BLOCK: usize, const BLOOM_BYTES: usize, const KEY_MAX: usize>
@@ -1149,6 +1198,7 @@ where
             max_seq: 0,
             min_seq: u64::MAX,
             data_limit: u64::MAX,
+            mixed: false,
         }
     }
 
@@ -1175,6 +1225,7 @@ where
         self.max_seq = 0;
         self.min_seq = u64::MAX;
         self.data_limit = u64::MAX;
+        self.mixed = false;
     }
 
     /// Caps the data blocks this table may seal, on a writer already in
@@ -1251,7 +1302,20 @@ where
         e: SstEntry<'_>,
         compress: Option<&mut Compressor<'_, BLOCK>>,
     ) -> Result<PushOutcome, Error<D::Error>> {
+        self.push_from(device, e, None, compress).await
+    }
+
+    /// [`push`](Self::push) of an entry that ends in `origin`, for a mixed
+    /// table (ADR-0092): every entry of a table has one, or none does.
+    pub(crate) async fn push_from<D: BlockDevice>(
+        &mut self,
+        device: &mut D,
+        e: SstEntry<'_>,
+        origin: Option<Origin>,
+        compress: Option<&mut Compressor<'_, BLOCK>>,
+    ) -> Result<PushOutcome, Error<D::Error>> {
         let (elen, kl, vl) = entry_sizes::<D::Error>(&e)?;
+        let elen = elen + if origin.is_some() { ORIGIN_LEN } else { 0 };
         if e.key.len() > KEY_MAX {
             return Err(Error::KeyTooLarge {
                 len: e.key.len(),
@@ -1295,7 +1359,8 @@ where
         } else {
             Op::Put
         }
-        .to_u8();
+        .to_u8()
+            | if origin.is_some() { ORIGIN_BIT } else { 0 };
         let ko = p + ENTRY_HEADER;
         data[ko..ko + e.key.len()].copy_from_slice(e.key);
         // Tombstones store no value bytes.
@@ -1304,6 +1369,13 @@ where
         if ttl {
             let eo = ko + e.key.len() + vlen;
             data[eo..eo + 8].copy_from_slice(&e.expire_at.to_le_bytes());
+        }
+        if let Some(o) = origin {
+            // The entry's last bytes.
+            let end = p + elen;
+            data[end - ORIGIN_LEN..end - 8].copy_from_slice(&o.node.to_le_bytes());
+            data[end - 8..end].copy_from_slice(&o.wall.to_le_bytes());
+            self.mixed = true;
         }
         if self.block_first_len == 0 {
             self.block_first[..e.key.len()].copy_from_slice(e.key);
@@ -1483,7 +1555,12 @@ where
         // rdel_blocks | min_seq | bloom_len.
         let footer_id = index_id.checked_add(1).ok_or(Error::TableTooLarge)?;
         self.data.borrow_mut().fill(0);
-        self.data.borrow_mut()[0..8].copy_from_slice(&SSTABLE_MAGIC.to_le_bytes());
+        let magic = if self.mixed {
+            MIXED_MAGIC
+        } else {
+            SSTABLE_MAGIC
+        };
+        self.data.borrow_mut()[0..8].copy_from_slice(&magic.to_le_bytes());
         self.data.borrow_mut()[8..16].copy_from_slice(&index_id.to_le_bytes());
         self.data.borrow_mut()[16..24].copy_from_slice(&bloom_id.to_le_bytes());
         self.data.borrow_mut()[24..32].copy_from_slice(&self.entry_count.to_le_bytes());
@@ -2017,6 +2094,8 @@ pub(crate) struct ParsedDataEntry<'a> {
     pub(crate) tombstone: bool,
     /// Absolute expiry tick; 0 = no expiry.
     pub(crate) expire_at: u64,
+    /// Where the version came from, in a mixed table.
+    pub(crate) origin: Option<Origin>,
     pub(crate) next: usize,
 }
 
@@ -2045,6 +2124,7 @@ pub(crate) fn parse_data_entry<E, const BLOCK: usize>(
         seq: entry.seq,
         tombstone,
         expire_at: entry.expire_at,
+        origin: entry.origin,
         next,
     })
 }
@@ -2168,7 +2248,7 @@ pub(crate) async fn relocate_table<D: BlockDevice, const BLOCK: usize>(
             .try_into()
             .map_err(|_| Error::CorruptBlock { id: footer_id })?,
     );
-    if magic != SSTABLE_MAGIC {
+    if magic != SSTABLE_MAGIC && magic != MIXED_MAGIC {
         return Err(Error::CorruptBlock { id: footer_id });
     }
     let old_index = u64::from_le_bytes(
@@ -2552,6 +2632,8 @@ struct ParsedEntry<'a> {
     op: Op,
     /// For [`Op::PutTtl`]: the absolute expiry tick; 0 otherwise.
     expire_at: u64,
+    /// Where the version came from, in a mixed table.
+    origin: Option<Origin>,
 }
 
 /// Parses the entry at `off`: `(entry, next_offset)`.
@@ -2571,7 +2653,8 @@ fn data_entry_parse(payload: &[u8], off: usize) -> Result<(ParsedEntry<'_>, usiz
     ));
     let seq_bytes = slice_at(payload, off + 4, 8)?;
     let seq = u64::from_le_bytes(seq_bytes.try_into().map_err(|_| ())?);
-    let op = Op::from_u8(slice_at(payload, off + 12, 1)?[0]).ok_or(())?;
+    let op_byte = slice_at(payload, off + 12, 1)?[0];
+    let op = Op::from_u8(op_byte & !ORIGIN_BIT).ok_or(())?;
     let key = slice_at(payload, off + ENTRY_HEADER, kl)?;
     let val = slice_at(payload, off + ENTRY_HEADER + kl, vl)?;
     let mut next = off
@@ -2589,6 +2672,17 @@ fn data_entry_parse(payload: &[u8], off: usize) -> Result<(ParsedEntry<'_>, usiz
     } else {
         0
     };
+    let origin = if op_byte & ORIGIN_BIT == 0 {
+        None
+    } else {
+        let node = slice_at(payload, next, 4)?.try_into().map_err(|_| ())?;
+        let wall = slice_at(payload, next + 4, 8)?.try_into().map_err(|_| ())?;
+        next = next.checked_add(ORIGIN_LEN).ok_or(())?;
+        Some(Origin {
+            node: u32::from_le_bytes(node),
+            wall: u64::from_le_bytes(wall),
+        })
+    };
     if next > payload.len() {
         return Err(());
     }
@@ -2599,6 +2693,7 @@ fn data_entry_parse(payload: &[u8], off: usize) -> Result<(ParsedEntry<'_>, usiz
             seq,
             op,
             expire_at,
+            origin,
         },
         next,
     ))
@@ -2611,9 +2706,10 @@ enum DataHit {
         len: usize,
         seq: u64,
         expire_at: u64,
+        origin: Option<Origin>,
     },
-    /// Deletion marker: sequence number.
-    Tombstone(u64),
+    /// Deletion marker: sequence number and origin.
+    Tombstone(u64, Option<Origin>),
 }
 
 /// What one data block contributed to a point lookup. A key's version run
@@ -2756,7 +2852,10 @@ fn data_lookup<E>(
 /// of `key` visible at `max_seq`: its value copied out, or a tombstone.
 fn data_hit<E>(entry: &ParsedEntry<'_>, val_buf: &mut [u8]) -> Result<BlockOutcome, Error<E>> {
     if entry.op == Op::Delete {
-        return Ok(BlockOutcome::Hit(DataHit::Tombstone(entry.seq)));
+        return Ok(BlockOutcome::Hit(DataHit::Tombstone(
+            entry.seq,
+            entry.origin,
+        )));
     }
     let len = entry.val.len();
     let dst = val_buf
@@ -2767,6 +2866,7 @@ fn data_hit<E>(entry: &ParsedEntry<'_>, val_buf: &mut [u8]) -> Result<BlockOutco
         len,
         seq: entry.seq,
         expire_at: entry.expire_at,
+        origin: entry.origin,
     }))
 }
 
@@ -2828,8 +2928,8 @@ fn data_lookup_inflating<E, const BLOCK: usize>(
             // The end of the entries: padding or the restart offsets.
             break;
         }
-        let ttl = if head[12] == Op::PutTtl.to_u8() { 8 } else { 0 };
-        if !ready(&mut inflate, out, off + ENTRY_HEADER + kl + vl + ttl)? {
+        let tail = op_tail(head[12]);
+        if !ready(&mut inflate, out, off + ENTRY_HEADER + kl + vl + tail)? {
             break;
         }
         let Ok((entry, next)) = data_entry_parse(&out[..inflate.done()], off) else {
@@ -3016,13 +3116,13 @@ fn probe_head(
     let h = &out[head..head + ENTRY_HEADER];
     let kl = usize::from(u16::from_le_bytes([h[0], h[1]]));
     let vl = usize::from(u16::from_le_bytes([h[2], h[3]]));
-    let ttl = if h[12] == Op::PutTtl.to_u8() { 8 } else { 0 };
+    let tail = op_tail(h[12]);
     if kl == 0
         || !dec.ready(
             body,
             clen,
             out,
-            head + ENTRY_HEADER + kl + vl + ttl,
+            head + ENTRY_HEADER + kl + vl + tail,
             0,
             check,
         )?
@@ -3137,12 +3237,12 @@ fn data_lookup_points<E, const BLOCK: usize>(
             if kl == 0 {
                 break;
             }
-            let ttl = if head[12] == Op::PutTtl.to_u8() { 8 } else { 0 };
+            let tail = op_tail(head[12]);
             match main.ready(
                 body,
                 clen,
                 out,
-                off + ENTRY_HEADER + kl + vl + ttl,
+                off + ENTRY_HEADER + kl + vl + tail,
                 INFLATE_STEP,
                 check,
             ) {
@@ -3545,6 +3645,8 @@ pub struct TableReader<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES
     rdel_blocks: u32,
     /// Lowest sequence number in the table, from the verified footer.
     min_seq: u64,
+    /// The table is a mixed one (ADR-0092).
+    mixed: bool,
 }
 
 impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
@@ -3595,6 +3697,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
             rdel_first,
             rdel_blocks: tref.rdel_blocks,
             min_seq: tref.min_seq,
+            mixed: tref.is_mixed(),
         })
     }
 
@@ -3649,7 +3752,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
                 .try_into()
                 .map_err(|_| Error::CorruptBlock { id: footer_block })?,
         );
-        if magic != SSTABLE_MAGIC {
+        if magic != SSTABLE_MAGIC && magic != MIXED_MAGIC {
             return Err(Error::CorruptBlock { id: footer_block });
         }
         let index_block = u64::from_le_bytes(
@@ -3711,7 +3814,14 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
             rdel_first,
             rdel_blocks,
             min_seq,
+            mixed: magic == MIXED_MAGIC,
         })
+    }
+
+    /// Whether this is a mixed table: each entry names its own origin
+    /// (ADR-0092).
+    pub(crate) const fn is_mixed(&self) -> bool {
+        self.mixed
     }
 
     /// Range-tombstone blocks in this table (0 when the table has no
@@ -3890,6 +4000,21 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
         val_buf: &mut [u8],
         max_seq: u64,
     ) -> Result<Lookup, Error<D::Error>> {
+        self.lookup_origin_at(scratch, decomp, key, val_buf, max_seq)
+            .await
+            .map(|(found, _)| found)
+    }
+
+    /// [`lookup_at`](Self::lookup_at), with the origin the version found
+    /// names: `Some` in a mixed table only.
+    pub(crate) async fn lookup_origin_at(
+        &self,
+        scratch: &mut [u8; BLOCK],
+        decomp: &mut [u8; BLOCK],
+        key: &[u8],
+        val_buf: &mut [u8],
+        max_seq: u64,
+    ) -> Result<(Lookup, Option<Origin>), Error<D::Error>> {
         let device = self.device;
         // Bloom gate (advisory: a corrupt bloom block just disables the
         // optimization, never the lookup; a device error is still an
@@ -3922,7 +4047,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
                         .get(range)
                         .is_some_and(|bucket| !probe.matches(bucket, self.k))
                     {
-                        return Ok(Lookup::Missing);
+                        return Ok((Lookup::Missing, None));
                     }
                 }
                 Err(Error::CorruptBlock { .. }) => {}
@@ -3942,7 +4067,7 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
         )
         .await?
         else {
-            return Ok(Lookup::Missing);
+            return Ok((Lookup::Missing, None));
         };
         // Data blocks are contiguous, so the run walk below only moves
         // forward, and `remaining` keeps it inside the table's data blocks.
@@ -3967,22 +4092,26 @@ impl<'d, D: BlockDevice, const BLOCK: usize, const BLOOM_BYTES: usize>
                     len,
                     seq,
                     expire_at,
+                    origin,
                 }) => {
-                    return Ok(Lookup::Value {
+                    let found = Lookup::Value {
                         len,
                         seq,
                         expire_at,
-                    });
+                    };
+                    return Ok((found, origin));
                 }
-                BlockOutcome::Hit(DataHit::Tombstone(seq)) => return Ok(Lookup::Tombstone { seq }),
+                BlockOutcome::Hit(DataHit::Tombstone(seq, origin)) => {
+                    return Ok((Lookup::Tombstone { seq }, origin));
+                }
                 // A larger key was seen: later blocks only hold larger keys.
-                BlockOutcome::Absent => return Ok(Lookup::Missing),
+                BlockOutcome::Absent => return Ok((Lookup::Missing, None)),
                 // The block ended inside (or before) the key's run: the next
                 // data block may continue it.
                 BlockOutcome::Truncated => {
                     remaining = remaining.saturating_sub(1);
                     if remaining == 0 {
-                        return Ok(Lookup::Missing);
+                        return Ok((Lookup::Missing, None));
                     }
                     block_id = block_id
                         .checked_add(1)
@@ -5062,8 +5191,9 @@ mod partial_inflate_tests {
                 len,
                 seq,
                 expire_at,
+                ..
             })) => format!("value {seq} {expire_at} {:?}", &val[..*len]),
-            Ok(BlockOutcome::Hit(DataHit::Tombstone(seq))) => format!("tombstone {seq}"),
+            Ok(BlockOutcome::Hit(DataHit::Tombstone(seq, _))) => format!("tombstone {seq}"),
             Ok(BlockOutcome::Absent) => "absent".into(),
             Ok(BlockOutcome::Truncated) => "truncated".into(),
             Err(e) => format!("error {e:?}"),
@@ -5144,6 +5274,78 @@ mod partial_inflate_tests {
         }
         let done = block_on(w.finish(&mut dev, cs.as_mut())).unwrap();
         (dev, done.data_blocks)
+    }
+
+    /// ADR-0092: every entry of a mixed table reads back with its own
+    /// origin, at every view, through raw and compressed blocks; the
+    /// other entries' tables have none, and the footers tell them apart.
+    #[test]
+    fn a_mixed_table_gives_back_every_origin() {
+        use super::{Lookup, Origin, TableReader};
+
+        // A key's versions are one node's.
+        let origin = |key: &[u8]| {
+            let n = u32::from(key[7]) * 0x0101 + u32::from(key[6]);
+            Origin {
+                node: n,
+                wall: u64::MAX - u64::from(n),
+            }
+        };
+        for compressible in [false, true] {
+            let rows = table_rows::<BLOCK>(700, compressible);
+            let mut footers = Vec::new();
+            for mixed in [false, true] {
+                let mut dev = Ram(std::vec![[0u8; BLOCK]; 512]);
+                let mut w = TableWriter::<BLOCK, 64, 32>::new(0, 3);
+                let mut scratch = CompressScratch::<BLOCK>::new();
+                let mut stage = [0u8; BLOCK];
+                let mut cs = compressible.then_some(Compressor {
+                    scratch: &mut scratch,
+                    out: &mut stage,
+                });
+                for (key, val, seq, tomb, expire) in &rows {
+                    let e = SstEntry {
+                        key,
+                        val: if *tomb { &[] } else { val },
+                        seq: *seq,
+                        tombstone: *tomb,
+                        expire_at: *expire,
+                    };
+                    let from = mixed.then(|| origin(key));
+                    block_on(w.push_from(&mut dev, e, from, cs.as_mut())).unwrap();
+                }
+                let done = block_on(w.finish(&mut dev, cs.as_mut())).unwrap();
+                let footer = done.data_blocks + 2;
+                footers.push(dev.0[usize::try_from(footer).unwrap()][..8].to_vec());
+                let (mut raw, mut decomp) = ([0u8; BLOCK], [0u8; BLOCK]);
+                let r = block_on(TableReader::<_, BLOCK, 64>::open(&dev, &mut raw, footer));
+                let r = r.unwrap();
+                assert_eq!(r.is_mixed(), mixed);
+                let mut buf = std::vec![0u8; 4096];
+                for (key, val, seq, tomb, expire) in &rows {
+                    let got = r.lookup_origin_at(&mut raw, &mut decomp, key, &mut buf, *seq);
+                    let (found, from) = block_on(got).unwrap();
+                    assert_eq!(from, mixed.then(|| origin(key)), "{key:?} at {seq}");
+                    match found {
+                        Lookup::Value {
+                            len,
+                            seq: s,
+                            expire_at,
+                        } => {
+                            assert!(!tomb);
+                            assert_eq!((s, expire_at), (*seq, *expire));
+                            assert_eq!(&buf[..len], &val[..]);
+                        }
+                        Lookup::Tombstone { seq: s } => assert!(*tomb && s == *seq),
+                        Lookup::Missing => panic!("{key:?} at {seq} is missing"),
+                    }
+                }
+            }
+            assert_ne!(
+                footers[0], footers[1],
+                "an older build refuses the mixed one"
+            );
+        }
     }
 
     /// ADR-0054: a writer building its index in a lent block writes the
