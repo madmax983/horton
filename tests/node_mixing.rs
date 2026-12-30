@@ -345,8 +345,15 @@ mod rules {
     type Store = Box<S<Dev>>;
 
     fn open() -> Store {
+        open_as(0)
+    }
+
+    fn open_as(node: u32) -> Store {
         let blocks = S::<Dev>::MIN_DEVICE_BLOCKS * 8;
-        let mut db = Box::new(S::new(Dev::new(), Config::whole_device(blocks)));
+        let mut db = Box::new(S::new(
+            Dev::new(),
+            Config::whole_device(blocks).with_node_id(node),
+        ));
         block_on(db.open()).unwrap();
         db
     }
@@ -557,6 +564,41 @@ mod rules {
             get(&high, a.first_key.as_slice())
         );
         to.check_invariants().unwrap();
+    }
+
+    /// A mixed table brings a store its own node's later write, while the
+    /// memtable holds an earlier one: every read takes the later.
+    #[test]
+    fn a_mixed_table_can_be_newer_than_the_memtable() {
+        let (mut db, mut c) = (open(), Box::new(C::new()));
+        fill(&mut db, &mut c);
+        let (level, t) = find_mixed(&db).unwrap();
+        let k = t.last_key.as_slice();
+        let want = get(&db, k).unwrap();
+        let node: u32 = core::str::from_utf8(&want[1..]).unwrap().parse().unwrap();
+        let mut own = open_as(node);
+        assert_eq!(block_on(own.put(k, b"early")).unwrap(), 1);
+        let plan = db.archive_plan(level, t.id).unwrap();
+        let base = plan.table.first_block;
+        block_on(own.ingest_table(&plan.sealed(), db.device(), base)).unwrap();
+        assert_eq!(get(&own, k), Some(want.clone()), "get");
+        let mut v = [0u8; VAL];
+        let mut probe = MemProbe::<KEY, VAL>::new();
+        own.probe_memtable_into(k, u64::MAX, &mut probe).unwrap();
+        let manifest = *own.manifest();
+        let tables =
+            horton::TableView::<_, 4096, 16, 24, 4, 2, 256>::new(own.device(), &manifest, None);
+        let n = block_on(tables.resolve(&probe, &mut ReadScratch::new(), &mut v, 0));
+        assert_eq!(n.unwrap().map(|n| &v[..n]), Some(&want[..]), "detached");
+        let mut kb = [0u8; KEY];
+        let mut scan = Scan::new(&own);
+        block_on(scan.seek(k, None, u64::MAX)).unwrap();
+        let (_, n) = block_on(scan.next(&mut kb, &mut v)).unwrap().unwrap();
+        assert_eq!(v[..n], want[..], "scan");
+        let mut scan = RevScan::new(&own);
+        block_on(scan.seek_prev(k, None, u64::MAX)).unwrap();
+        let (_, n) = block_on(scan.prev(&mut kb, &mut v)).unwrap().unwrap();
+        assert_eq!(v[..n], want[..], "reverse scan");
     }
 
     /// A snapshot that sees one node's version and not the other's keeps

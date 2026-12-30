@@ -659,9 +659,13 @@ impl<
     ) -> Result<(), Error<R::Error>> {
         // Both prunes are exact: the table's keys all lie within its bounds,
         // and no entry here can carry a version above the table's
-        // `(node, wall, max_seq)` bound.
+        // `(node, wall, max_seq)` bound. In a mixed table that bound holds
+        // against other nodes; one of its entries may also be a later one
+        // of the best version's own node (ADR-0092).
         let bound = Version::table(tref.node_id, tref.seal_wall, tref.max_seq);
-        if !tref.covers(key) || !version_gt(bound, acc.best_ver) {
+        let may_win =
+            version_gt(bound, acc.best_ver) || (tref.is_mixed() && tref.max_seq > acc.best_ver.seq);
+        if !tref.covers(key) || !may_win {
             return Ok(());
         }
         let reader = self.reader(tref)?;
