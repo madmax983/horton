@@ -592,12 +592,13 @@ table whose tombstones still hide a value anywhere, or that holds a
 value with an expiry over an older value that outlives it: a missing key
 never turns into an older value, at any `now` (ADR-0079). A key the
 table only overwrote reads as its older version again. `ingest_table`
-copies a sealed table in, verifies and relocates it, and grafts it at
-L0 (ADR-0005) under a fresh id of the receiving database's own: tables
-from several primaries collide on their ids. A live table matching
-every descriptor field but the id is a retry, and nothing is attached;
-a mixed table's data blocks must match too, since its descriptor names no
-node (ADR-0067, ADR-0092). The sequence counter resumes above the table.
+copies a sealed table in, verifies and relocates it, syncs it, and only
+then grafts it at L0 (ADR-0005) in a manifest commit, under a fresh id of
+the receiving database's own: tables from several primaries collide on
+their ids. A live table matching every descriptor field but the id is a
+retry, and nothing is attached; a mixed table's data blocks must match
+too, since its descriptor names no node (ADR-0067, ADR-0092). The
+sequence counter resumes above the table.
 
 Compaction drops a tombstone with the versions it hid, so a table
 attached after a later delete was compacted brings the deleted key back.
