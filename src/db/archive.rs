@@ -339,6 +339,11 @@ impl<
             self.get_scratch.get_mut(),
         )
         .await?;
+        // The copy is durable before the manifest commit makes it visible:
+        // a device may land its cached writes in any order.
+        poll_fn(|cx| self.wal.device_mut().poll_flush(cx))
+            .await
+            .map_err(Error::Device)?;
         // Validate the relocated copy: footer magic/CRC plus the
         // descriptor's entry count.
         let footer = base
